@@ -2,6 +2,10 @@
 //!
 //! The canonical text form is `Ctrl+Alt+Shift+Win+Key` (modifiers in that order), for example
 //! `Alt+F10`. Parsing is case-insensitive and accepts a few aliases (`Control`, `Menu`, `Super`).
+//!
+//! A [`Hotkey`] holds exactly what `RegisterHotKey` is given: the virtual-key code Windows
+//! reports for the key press. That is why the numeric keypad has its own keys (`Num1` is not
+//! `1`) and why the Pause key pressed with Ctrl is `Break` (Windows reports `VK_CANCEL` then).
 
 use std::fmt;
 use std::str::FromStr;
@@ -87,7 +91,15 @@ impl Key {
         // F13..F24: no keyboard driver or game uses these by default.
         (0x7C..=0x87).contains(&self.0)
     }
+
+    /// A top-row letter or digit: the keys that type a character together with AltGr.
+    fn is_letter_or_digit(self) -> bool {
+        (0x41..=0x5A).contains(&self.0) || (0x30..=0x39).contains(&self.0)
+    }
 }
+
+const VK_CANCEL: u16 = 0x03;
+const VK_PAUSE: u16 = 0x13;
 
 /// Supported keys and their canonical names (virtual-key code, name).
 pub const KEY_NAMES: &[(u16, &str)] = &[
@@ -176,7 +188,8 @@ pub const KEY_NAMES: &[(u16, &str)] = &[
     (0x1B, "Escape"),
     (0x09, "Tab"),
     (0x08, "Backspace"),
-    (0x13, "Pause"),
+    (VK_PAUSE, "Pause"),
+    (VK_CANCEL, "Break"),
     (0x2C, "PrintScreen"),
     (0x91, "ScrollLock"),
 ];
@@ -189,7 +202,14 @@ pub struct Hotkey {
 }
 
 impl Hotkey {
+    /// The Pause key reports `VK_CANCEL` ("Break") while Ctrl is held and `VK_PAUSE` otherwise,
+    /// so the other pairing can never be pressed; it is replaced by the one that can.
     pub const fn new(modifiers: Modifiers, key: Key) -> Self {
+        let key = match (key.0, modifiers.contains(Modifiers::CTRL)) {
+            (VK_PAUSE, true) => Key(VK_CANCEL),
+            (VK_CANCEL, false) => Key(VK_PAUSE),
+            _ => key,
+        };
         Self { modifiers, key }
     }
 
@@ -255,7 +275,7 @@ impl FromStr for Hotkey {
             }
         }
         let key = key.ok_or(ParseError::MissingKey)?;
-        Ok(Self { modifiers, key })
+        Ok(Self::new(modifiers, key))
     }
 }
 
@@ -366,6 +386,18 @@ pub fn check(hotkey: Hotkey) -> Verdict {
             "Kısayol en az bir Ctrl, Alt veya Win tuşu içermeli (F13–F24 hariç).".to_owned(),
         );
     }
+    if m.contains(Modifiers::CTRL)
+        && m.contains(Modifiers::ALT)
+        && !m.contains(Modifiers::WIN)
+        && hotkey.key.is_letter_or_digit()
+    {
+        // On the Turkish Q layout (and most European ones) AltGr is Ctrl+Alt.
+        let key = hotkey.key.name();
+        return Verdict::Warning(format!(
+            "{text}: Ctrl+Alt, AltGr tuşuyla aynıdır. Bu kısayol AltGr+{key} ile karakter \
+             yazarken de çalışır (ör. AltGr+Q = @) ve o karakter yazılamaz."
+        ));
+    }
     if m.contains(Modifiers::WIN) && clash(&text).is_none() {
         return Verdict::Warning(format!(
             "{text}: Win tuşlu kısayolların çoğu Windows tarafından kullanılır."
@@ -419,9 +451,54 @@ mod tests {
     #[test]
     fn every_key_name_round_trips() {
         for (vk, name) in KEY_NAMES {
-            let h = hk(&format!("Ctrl+{name}"));
+            // Pause and Break are the same key; which one it is follows from Ctrl.
+            let modifier = if *vk == VK_PAUSE { "Alt" } else { "Ctrl" };
+            let h = hk(&format!("{modifier}+{name}"));
             assert_eq!(h.key.vk(), *vk);
             assert_eq!(hk(&h.to_string()), h);
+        }
+    }
+
+    #[test]
+    fn numpad_keys_are_not_the_digit_row() {
+        let numpad = Hotkey::new(Modifiers::ALT, Key::from_vk(0x61).unwrap());
+        let digit = Hotkey::new(Modifiers::ALT, Key::from_vk(0x31).unwrap());
+        assert_eq!(numpad.to_string(), "Alt+Num1");
+        assert_eq!(digit.to_string(), "Alt+1");
+        assert_ne!(numpad, digit);
+        assert_eq!(hk("Alt+Num1"), numpad);
+    }
+
+    #[test]
+    fn pause_with_ctrl_is_break() {
+        // What the keyboard sends: VK_CANCEL with Ctrl, VK_PAUSE without.
+        assert_eq!(hk("Ctrl+Pause").key.vk(), VK_CANCEL);
+        assert_eq!(hk("Ctrl+Pause").to_string(), "Ctrl+Break");
+        assert_eq!(hk("Ctrl+Shift+Break").key.vk(), VK_CANCEL);
+        assert_eq!(hk("Alt+Break").to_string(), "Alt+Pause");
+        assert_eq!(hk("Alt+Pause").key.vk(), VK_PAUSE);
+    }
+
+    #[test]
+    fn altgr_combinations_are_warned_about() {
+        for text in ["Ctrl+Alt+Q", "Ctrl+Alt+2", "Ctrl+Alt+Shift+E"] {
+            assert!(
+                matches!(check(hk(text)), Verdict::Warning(w) if w.contains("AltGr")),
+                "{text}"
+            );
+        }
+        // Keys that type nothing with AltGr, and combinations AltGr does not produce.
+        for text in [
+            "Ctrl+Alt+F11",
+            "Ctrl+Alt+Num1",
+            "Ctrl+Q",
+            "Alt+Q",
+            "Ctrl+Shift+Q",
+        ] {
+            assert!(
+                !matches!(check(hk(text)), Verdict::Warning(w) if w.contains("AltGr")),
+                "{text}"
+            );
         }
     }
 

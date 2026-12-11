@@ -1,5 +1,5 @@
 //! Notification-area icon: three generated icons, tooltip, balloon, re-creation after Explorer
-//! restarts.
+//! restarts, and re-adding whenever an update shows that the shell no longer has the icon.
 #![expect(unsafe_code, reason = "Shell_NotifyIcon and GDI FFI")]
 
 use windows::Win32::Foundation::HWND;
@@ -99,7 +99,7 @@ fn create_icon(kind: IconKind, size: u32) -> anyhow::Result<OwnedIcon> {
 }
 
 fn small_icon_size() -> u32 {
-    // SAFETY: plain calls.
+    // SAFETY: both functions take only integer arguments and return an integer; no pointers.
     let px = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForSystem()) };
     u32::try_from(px).ok().filter(|&p| p > 0).unwrap_or(16)
 }
@@ -179,7 +179,7 @@ impl Tray {
         // SAFETY: `nid` is fully initialised with a correct cbSize and our own window.
         let added = unsafe { Shell_NotifyIconW(NIM_ADD, &raw const nid) }.as_bool();
         nid.Anonymous.uVersion = NOTIFYICON_VERSION_4;
-        // SAFETY: as above.
+        // SAFETY: `nid` is fully initialised with a correct cbSize and our own window.
         let versioned = unsafe { Shell_NotifyIconW(NIM_SETVERSION, &raw const nid) }.as_bool();
         if added && versioned {
             tracing::info!("tray icon added");
@@ -202,7 +202,7 @@ impl Tray {
 
     pub fn remove(&self) {
         let nid = self.data(NOTIFY_ICON_DATA_FLAGS(0));
-        // SAFETY: as in `add`.
+        // SAFETY: `nid` is fully initialised with a correct cbSize and our own window.
         let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &raw const nid) };
     }
 
@@ -213,10 +213,20 @@ impl Tray {
         self.state = state;
         tip.clone_into(&mut self.tip);
         tracing::info!(?state, tip = tip.replace('\n', " | "), "tray icon updated");
+        self.refresh();
+    }
+
+    /// Sends the icon and tooltip to the shell again. If the shell does not know the icon any
+    /// more (it restarted and the `TaskbarCreated` broadcast did not reach us, or the icon could
+    /// not be added at start-up because the task bar was not there yet), it is added again.
+    /// Also called after a display change.
+    pub fn refresh(&self) {
         let nid = self.data(NIF_ICON | NIF_TIP | NIF_SHOWTIP);
-        // SAFETY: as in `add`.
-        if !unsafe { Shell_NotifyIconW(NIM_MODIFY, &raw const nid) }.as_bool() {
-            tracing::warn!("tray icon update failed");
+        // SAFETY: `nid` is fully initialised with a correct cbSize and our own window.
+        let modified = unsafe { Shell_NotifyIconW(NIM_MODIFY, &raw const nid) }.as_bool();
+        if !modified {
+            tracing::warn!("tray icon was gone; adding it again");
+            self.add();
         }
     }
 
@@ -227,7 +237,7 @@ impl Tray {
         copy_wide(&mut nid.szInfoTitle, title);
         copy_wide(&mut nid.szInfo, text);
         nid.dwInfoFlags = NIIF_WARNING | NIIF_NOSOUND;
-        // SAFETY: as in `add`.
+        // SAFETY: `nid` is fully initialised with a correct cbSize and our own window.
         let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &raw const nid) };
     }
 }

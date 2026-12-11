@@ -6,6 +6,10 @@
 //! video. If the exclusion cannot be set the notice is not shown at all: a missing notice is
 //! harmless, one burnt into a recording is not.
 //!
+//! It is also not shown while something fills the primary monitor (a full-screen game that game
+//! detection did not recognise, a film, a presentation): a topmost window appearing over that
+//! is exactly the disturbance this application must not cause.
+//!
 //! Each notice lives on its own short-lived thread with its own message loop, so it works the
 //! same from the tray process and from the diagnostics mode, and an idle process has no window
 //! and no timer.
@@ -22,14 +26,18 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
+use windows::Win32::UI::Shell::{
+    QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
-    GetWindowTextW, HTTRANSPARENT, LWA_ALPHA, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
-    SPI_GETWORKAREA, SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    SetLayeredWindowAttributes, SetTimer, SetWindowDisplayAffinity, ShowWindow,
-    SystemParametersInfoW, WDA_EXCLUDEFROMCAPTURE, WM_CLOSE, WM_DESTROY, WM_NCHITTEST, WM_PAINT,
-    WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_STYLE, GetClassNameW,
+    GetClientRect, GetForegroundWindow, GetMessageW, GetShellWindow, GetSystemMetrics,
+    GetWindowLongW, GetWindowRect, GetWindowTextW, HTTRANSPARENT, LWA_ALPHA, MSG, PostMessageW,
+    PostQuitMessage, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, SW_SHOWNOACTIVATE,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetLayeredWindowAttributes, SetTimer,
+    SetWindowDisplayAffinity, ShowWindow, SystemParametersInfoW, WDA_EXCLUDEFROMCAPTURE, WM_CLOSE,
+    WM_DESTROY, WM_NCHITTEST, WM_PAINT, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -72,12 +80,87 @@ fn position(work_right: i32, work_top: i32, width: i32, margin: i32) -> (i32, i3
     (work_right - width - margin, work_top + margin)
 }
 
-/// `RC_NOTICE_AT=X,Y` puts the notice's top-left corner there (desktop pixels). Only for
-/// tests, which must keep their windows off the monitor the user is working on.
+/// `RC_NOTICE_AT=X,Y` (only in a `diagnostics` build) puts the notice's top-left corner there
+/// (desktop pixels). Only for tests, which must keep their windows off the monitor the user is
+/// working on.
 fn test_position() -> Option<(i32, i32)> {
-    let text = std::env::var("RC_NOTICE_AT").ok()?;
-    let (x, y) = text.split_once(',')?;
-    Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
+    #[cfg(feature = "diagnostics")]
+    {
+        let text = std::env::var("RC_NOTICE_AT").ok()?;
+        let (x, y) = text.split_once(',')?;
+        Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        None
+    }
+}
+
+/// `RC_NOTICE_CAPTURABLE=1` (only in a `diagnostics` build) leaves the window capturable. Only
+/// for the measurement that proves the exclusion is what keeps the notice out of recordings.
+fn test_capturable() -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        std::env::var_os("RC_NOTICE_CAPTURABLE").is_some()
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        false
+    }
+}
+
+/// Whether a window with this rectangle covers a primary monitor of `width` x `height` (which
+/// always has its top-left corner at the desktop origin).
+fn covers_primary(window: &RECT, width: i32, height: i32) -> bool {
+    window.left <= 0 && window.top <= 0 && window.right >= width && window.bottom >= height
+}
+
+/// Whether the foreground window is a borderless window filling the primary monitor. The
+/// desktop itself and ordinary (captioned) windows, maximised or not, do not count.
+fn foreground_fills_primary() -> bool {
+    // SAFETY: GetForegroundWindow and GetShellWindow take no arguments and return a handle or
+    // null; the handle is only passed to query functions that tolerate a stale handle.
+    let (foreground, shell) = unsafe { (GetForegroundWindow(), GetShellWindow()) };
+    if foreground.is_invalid() || foreground == shell {
+        return false;
+    }
+    let mut class = [0u16; 64];
+    let mut rect = RECT::default();
+    // SAFETY: `class` and `rect` are live, writable locals of the sizes passed; a stale
+    // `foreground` handle makes each call fail, which is handled as "not full screen".
+    let (class_len, style, size) = unsafe {
+        let class_len = GetClassNameW(foreground, &mut class);
+        if GetWindowRect(foreground, &raw mut rect).is_err() {
+            return false;
+        }
+        (
+            class_len,
+            GetWindowLongW(foreground, GWL_STYLE),
+            (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)),
+        )
+    };
+    let class = class
+        .get(..usize::try_from(class_len).unwrap_or(0))
+        .map(String::from_utf16_lossy)
+        .unwrap_or_default();
+    // The desktop's icon layer is a full-monitor window too.
+    if class == "WorkerW" || class == "Progman" {
+        return false;
+    }
+    let captioned = style.cast_unsigned() & WS_CAPTION.0 == WS_CAPTION.0;
+    !captioned && covers_primary(&rect, size.0, size.1)
+}
+
+/// Whether the shell reports, or the foreground window shows, that something fills the primary
+/// monitor right now.
+fn fullscreen_in_front() -> bool {
+    // SAFETY: SHQueryUserNotificationState takes no input and returns its state by value.
+    let state = unsafe { SHQueryUserNotificationState() };
+    let busy = matches!(
+        state,
+        Ok(QUNS_BUSY | QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE)
+    );
+    busy || foreground_fills_primary()
 }
 
 fn register_class() -> bool {
@@ -115,8 +198,15 @@ fn run(text: &str) -> windows::core::Result<()> {
         (GetDpiForSystem(), work)
     };
     let (width, height) = (scale(WIDTH, dpi), scale(HEIGHT, dpi));
-    let (x, y) = test_position()
-        .unwrap_or_else(|| position(work.right, work.top, width, scale(MARGIN, dpi)));
+    let (x, y) = match test_position() {
+        Some(at) => at,
+        None if fullscreen_in_front() => {
+            tracing::info!(text, "notice not shown: a full-screen window is in front");
+            return Ok(());
+        }
+        // Computed for every notice, so a changed resolution or task bar is picked up.
+        None => position(work.right, work.top, width, scale(MARGIN, dpi)),
+    };
     // SAFETY: creating a window of the class registered above; the strings outlive the call.
     let hwnd = unsafe {
         CreateWindowExW(
@@ -134,9 +224,7 @@ fn run(text: &str) -> windows::core::Result<()> {
             None,
         )?
     };
-    // `RC_NOTICE_CAPTURABLE=1` leaves the window capturable. Only for the measurement that
-    // proves the exclusion is what keeps the notice out of recordings.
-    let capturable = std::env::var_os("RC_NOTICE_CAPTURABLE").is_some();
+    let capturable = test_capturable();
     // SAFETY: `hwnd` is this thread's live window.
     let excluded = unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) };
     if let Err(error) = excluded
@@ -187,6 +275,8 @@ fn run(text: &str) -> windows::core::Result<()> {
     Ok(())
 }
 
+// SAFETY: only ever called by Windows as the window procedure of the class registered in
+// `register_class`, on the thread that created the window, with that window's handle.
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_PAINT => {
@@ -268,5 +358,23 @@ mod tests {
         assert_eq!(scale(220, 144), 330);
         // Top-right corner of a 2560-wide work area.
         assert_eq!(position(2560, 0, 220, 24), (2316, 24));
+    }
+
+    #[test]
+    fn only_a_window_over_the_whole_primary_monitor_counts_as_full_screen() {
+        let rect = |left, top, right, bottom| RECT {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        assert!(covers_primary(&rect(0, 0, 2560, 1440), 2560, 1440));
+        // Borderless windows are often a few pixels larger than the monitor.
+        assert!(covers_primary(&rect(-8, -8, 2568, 1448), 2560, 1440));
+        // Maximised above a visible task bar.
+        assert!(!covers_primary(&rect(-8, -8, 2568, 1400), 2560, 1440));
+        // Full screen on the second monitor.
+        assert!(!covers_primary(&rect(2560, 0, 4608, 1152), 2560, 1440));
+        assert!(!covers_primary(&rect(100, 100, 900, 700), 2560, 1440));
     }
 }

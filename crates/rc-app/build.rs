@@ -31,9 +31,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     );
     let rc_path = out_dir.join("app.rc");
     std::fs::write(&rc_path, rc)?;
-    // The settings window's toolkit (winit/glutin) imports OpenGL and DWM, and sounds use winmm.
-    // Delay-loading keeps these DLLs out of the background process until something calls them.
-    for dll in ["OPENGL32.dll", "dwmapi.dll", "winmm.dll"] {
+    // The settings window's toolkit (winit/glutin) imports OpenGL and DWM and its hotkey capture
+    // uses comctl32's window subclassing; sounds use winmm. Delay-loading keeps these DLLs out
+    // of the background process until something calls them.
+    for dll in ["OPENGL32.dll", "dwmapi.dll", "winmm.dll", "comctl32.dll"] {
         println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{dll}");
     }
     println!("cargo:rustc-link-arg-bins=delayimp.lib");

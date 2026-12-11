@@ -29,13 +29,21 @@ fn known_folder(id: &GUID) -> anyhow::Result<PathBuf> {
     ))
 }
 
-/// `RC_DATA_DIR`: when set, the settings file, the logs and the default output folder live
-/// in that folder instead of the user's profile, and autostart is left alone. For tests of
-/// the real application that must not touch the user's settings or Videos library.
+/// `RC_DATA_DIR` (only in a `diagnostics` build): when set, the settings file, the logs and the
+/// default output folder live in that folder instead of the user's profile, and autostart is
+/// left alone. For tests of the real application that must not touch the user's settings or
+/// Videos library.
 pub fn test_data_dir() -> Option<PathBuf> {
-    std::env::var_os("RC_DATA_DIR")
-        .filter(|dir| !dir.is_empty())
-        .map(PathBuf::from)
+    #[cfg(feature = "diagnostics")]
+    {
+        std::env::var_os("RC_DATA_DIR")
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from)
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        None
+    }
 }
 
 /// `%APPDATA%\RecordAndClip\config.toml`

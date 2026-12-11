@@ -21,6 +21,10 @@ pub const REPLAY_MAX_SECONDS: u32 = 600;
 pub const CLIPS_SUBFOLDER: &str = "Klipler";
 pub const RECORDINGS_SUBFOLDER: &str = "Kayıtlar";
 
+/// Settings that no longer exist. A file that still has them loads without a complaint; they
+/// disappear the next time the file is saved.
+const RETIRED_KEYS: [&str; 1] = ["start_elevated"];
+
 const FILE_HEADER: &str = "# Record and Clip settings. Edit with the settings window; unknown or invalid\n\
 # values fall back to defaults and the original file is kept as config.bad-*.toml.\n\n";
 
@@ -56,9 +60,6 @@ pub struct Config {
     /// Root output folder; clips and recordings go in subfolders.
     pub output_folder: PathBuf,
     pub start_with_windows: bool,
-    /// Start elevated at log-on through a scheduled task, so hotkeys also work while an elevated
-    /// game has focus. Opt-in; only meaningful together with `start_with_windows`.
-    pub start_elevated: bool,
     pub feedback_sounds: bool,
     pub capture_cursor: bool,
     pub quality: Quality,
@@ -77,7 +78,6 @@ impl Config {
             hotkey_toggle_recording: Hotkey::default_toggle_recording(),
             output_folder: default_output,
             start_with_windows: true,
-            start_elevated: false,
             feedback_sounds: true,
             capture_cursor: true,
             quality: Quality::Medium,
@@ -121,6 +121,19 @@ impl Config {
             }
         }
         problems
+    }
+
+    /// Checks that clips and recordings can really be written: creates both folders, then
+    /// creates and deletes a small file in each. Only the settings window calls this, before it
+    /// saves; it touches the disk and may take long on a folder that is slow to answer.
+    pub fn probe_output(&self) -> std::io::Result<()> {
+        for dir in [self.clips_folder(), self.recordings_folder()] {
+            fs::create_dir_all(&dir)?;
+            let probe = dir.join(format!(".rc-write-test-{}.tmp", std::process::id()));
+            fs::File::create(&probe)?;
+            fs::remove_file(&probe)?;
+        }
+        Ok(())
     }
 
     /// Serializes to TOML with a short header comment.
@@ -198,7 +211,6 @@ pub fn parse_lenient(text: &str, defaults: &Config) -> (Config, Vec<String>) {
     field!(hotkey_toggle_recording);
     field!(output_folder);
     field!(start_with_windows);
-    field!(start_elevated);
     field!(feedback_sounds);
     field!(capture_cursor);
     field!(quality);
@@ -206,7 +218,7 @@ pub fn parse_lenient(text: &str, defaults: &Config) -> (Config, Vec<String>) {
     field!(never_game);
 
     for key in table.keys() {
-        if !known.contains(&key.as_str()) {
+        if !known.contains(&key.as_str()) && !RETIRED_KEYS.contains(&key.as_str()) {
             issues.push(format!("Bilinmeyen ayar `{key}` yok sayıldı."));
         }
     }
@@ -385,7 +397,6 @@ mod tests {
         assert_eq!(d.hotkey_save_clip.to_string(), "Alt+F10");
         assert_eq!(d.hotkey_toggle_recording.to_string(), "Alt+F9");
         assert!(d.start_with_windows && d.feedback_sounds && d.capture_cursor);
-        assert!(!d.start_elevated);
         assert_eq!(d.quality, Quality::Medium);
         assert!(d.validate().is_empty());
         assert!(d.clips_folder().ends_with("Klipler"));
@@ -453,6 +464,17 @@ mod tests {
     }
 
     #[test]
+    fn a_retired_setting_is_ignored_without_a_complaint() {
+        for value in ["true", "false", "\"yes\""] {
+            let text = format!("start_elevated = {value}\nreplay_seconds = 30\n");
+            let (c, issues) = parse_lenient(&text, &defaults());
+            assert!(issues.is_empty(), "{issues:?}");
+            assert_eq!(c.replay_seconds, 30);
+            assert!(!c.to_toml().unwrap().contains("start_elevated"));
+        }
+    }
+
+    #[test]
     fn syntax_error_gives_defaults() {
         let (c, issues) = parse_lenient("replay_seconds = = 3\n[[[", &defaults());
         assert_eq!(c, defaults());
@@ -510,6 +532,26 @@ mod tests {
 
         save(&path, &c).unwrap();
         assert_eq!(load(&path, &defaults()).config, c);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_output_folder_is_probed_by_writing_to_it() {
+        let dir = temp_dir("probe");
+        let mut c = defaults();
+        c.output_folder = dir.join("new").join("deeper");
+        c.probe_output().unwrap();
+        // Both folders now exist and the test files are gone.
+        for sub in [c.clips_folder(), c.recordings_folder()] {
+            assert_eq!(fs::read_dir(&sub).unwrap().count(), 0, "{}", sub.display());
+        }
+        // A path that runs through a file can never become a folder.
+        let file = dir.join("a-file");
+        fs::write(&file, b"x").unwrap();
+        c.output_folder = file.join("below");
+        assert!(c.probe_output().is_err());
+        c.output_folder = file;
+        assert!(c.probe_output().is_err());
         fs::remove_dir_all(&dir).unwrap();
     }
 
