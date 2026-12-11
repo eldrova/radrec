@@ -1,0 +1,525 @@
+//! User configuration: typed model, defaults, validation, lenient loading and atomic saving.
+//!
+//! Loading never fails: a missing file gives defaults, a damaged file gives defaults with the
+//! original copied to a backup first, and a file with some bad fields keeps every good field and
+//! falls back per field. The caller gets the list of problems to show the user.
+
+use std::fs;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+
+use anyhow::Context as _;
+use serde::{Deserialize, Serialize};
+
+use crate::hotkey::{self, Hotkey, Verdict};
+
+/// Replay lengths the settings window offers as one-click presets, in seconds.
+pub const REPLAY_PRESETS: [u32; 5] = [15, 30, 60, 120, 300];
+pub const REPLAY_MIN_SECONDS: u32 = 5;
+pub const REPLAY_MAX_SECONDS: u32 = 600;
+
+pub const CLIPS_SUBFOLDER: &str = "Klipler";
+pub const RECORDINGS_SUBFOLDER: &str = "Kayıtlar";
+
+const FILE_HEADER: &str = "# Record and Clip settings. Edit with the settings window; unknown or invalid\n\
+# values fall back to defaults and the original file is kept as config.bad-*.toml.\n\n";
+
+/// Encoder quality level. The exact meaning is defined after encoder tuning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Quality {
+    Low,
+    #[default]
+    Medium,
+    High,
+}
+
+impl Quality {
+    pub const ALL: [Self; 3] = [Self::Low, Self::Medium, Self::High];
+
+    /// User-facing label.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Low => "Düşük (küçük dosya)",
+            Self::Medium => "Dengeli",
+            Self::High => "Yüksek",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Config {
+    /// Length of the replay buffer and of saved clips, in seconds.
+    pub replay_seconds: u32,
+    pub hotkey_save_clip: Hotkey,
+    pub hotkey_toggle_recording: Hotkey,
+    /// Root output folder; clips and recordings go in subfolders.
+    pub output_folder: PathBuf,
+    pub start_with_windows: bool,
+    /// Start elevated at log-on through a scheduled task, so hotkeys also work while an elevated
+    /// game has focus. Opt-in; only meaningful together with `start_with_windows`.
+    pub start_elevated: bool,
+    pub feedback_sounds: bool,
+    pub capture_cursor: bool,
+    pub quality: Quality,
+    /// Executable names (e.g. `game.exe`) always treated as games.
+    pub always_game: Vec<String>,
+    /// Executable names never treated as games.
+    pub never_game: Vec<String>,
+}
+
+impl Config {
+    /// Defaults, given the default output folder (which depends on the user's Videos library).
+    pub fn with_defaults(default_output: PathBuf) -> Self {
+        Self {
+            replay_seconds: 60,
+            hotkey_save_clip: Hotkey::default_save_clip(),
+            hotkey_toggle_recording: Hotkey::default_toggle_recording(),
+            output_folder: default_output,
+            start_with_windows: true,
+            start_elevated: false,
+            feedback_sounds: true,
+            capture_cursor: true,
+            quality: Quality::Medium,
+            always_game: Vec::new(),
+            never_game: Vec::new(),
+        }
+    }
+
+    pub fn clips_folder(&self) -> PathBuf {
+        self.output_folder.join(CLIPS_SUBFOLDER)
+    }
+
+    pub fn recordings_folder(&self) -> PathBuf {
+        self.output_folder.join(RECORDINGS_SUBFOLDER)
+    }
+
+    /// Validates the whole configuration. Returns user-facing (Turkish) messages; empty means valid.
+    pub fn validate(&self) -> Vec<String> {
+        let mut problems = Vec::new();
+        if !(REPLAY_MIN_SECONDS..=REPLAY_MAX_SECONDS).contains(&self.replay_seconds) {
+            problems.push(format!(
+                "Kayıt süresi {REPLAY_MIN_SECONDS} ile {REPLAY_MAX_SECONDS} saniye arasında olmalı."
+            ));
+        }
+        for h in [self.hotkey_save_clip, self.hotkey_toggle_recording] {
+            if let Verdict::Rejected(msg) = hotkey::check(h) {
+                problems.push(msg);
+            }
+        }
+        if let Verdict::Rejected(msg) =
+            hotkey::check_pair(self.hotkey_save_clip, self.hotkey_toggle_recording)
+        {
+            problems.push(msg);
+        }
+        if !self.output_folder.is_absolute() {
+            problems.push("Kayıt klasörü tam bir yol olmalı (ör. D:\\Videolar).".to_owned());
+        }
+        for name in self.always_game.iter().chain(&self.never_game) {
+            if normalize_exe_name(name).is_none() {
+                problems.push(format!("Geçersiz program adı: {name}"));
+            }
+        }
+        problems
+    }
+
+    /// Serializes to TOML with a short header comment.
+    pub fn to_toml(&self) -> anyhow::Result<String> {
+        let body = toml::to_string_pretty(self).context("serializing config")?;
+        Ok(format!("{FILE_HEADER}{body}"))
+    }
+}
+
+/// Normalizes an executable name for the game lists: trimmed, lower case, must be a bare file name
+/// ending in `.exe`. Returns `None` if the name is not usable.
+pub fn normalize_exe_name(name: &str) -> Option<String> {
+    let trimmed = name.trim();
+    let lower = trimmed.to_lowercase();
+    let valid = lower.len() > 4
+        && lower.ends_with(".exe")
+        && !lower.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|']);
+    valid.then_some(lower)
+}
+
+/// Adds a name to a game list if it is valid and not already present. Returns whether it was added.
+pub fn add_exe_name(list: &mut Vec<String>, name: &str) -> bool {
+    match normalize_exe_name(name) {
+        Some(n) if !list.contains(&n) => {
+            list.push(n);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// What loading produced.
+#[derive(Debug)]
+pub struct LoadOutcome {
+    pub config: Config,
+    /// User-facing descriptions of what was wrong with the file; empty if it was clean or absent.
+    pub issues: Vec<String>,
+    /// Where the damaged original was copied, if it was.
+    pub backup: Option<PathBuf>,
+}
+
+/// Parses config text leniently. Every field that is missing or invalid takes its default; each
+/// invalid or unknown entry is reported. Never fails.
+pub fn parse_lenient(text: &str, defaults: &Config) -> (Config, Vec<String>) {
+    let mut issues = Vec::new();
+    let table: toml::Table = match text.parse() {
+        Ok(t) => t,
+        Err(e) => {
+            let first_line = e.to_string().lines().next().unwrap_or_default().to_owned();
+            issues.push(format!(
+                "Ayar dosyası okunamadı, varsayılanlar kullanılıyor ({first_line})."
+            ));
+            return (defaults.clone(), issues);
+        }
+    };
+
+    let mut cfg = defaults.clone();
+    let mut known = Vec::new();
+    macro_rules! field {
+        ($name:ident) => {{
+            let key = stringify!($name);
+            known.push(key);
+            if let Some(value) = table.get(key) {
+                match value.clone().try_into() {
+                    Ok(v) => cfg.$name = v,
+                    Err(e) => {
+                        issues.push(format!("`{key}` geçersiz, varsayılan kullanılıyor ({e})."))
+                    }
+                }
+            }
+        }};
+    }
+    field!(replay_seconds);
+    field!(hotkey_save_clip);
+    field!(hotkey_toggle_recording);
+    field!(output_folder);
+    field!(start_with_windows);
+    field!(start_elevated);
+    field!(feedback_sounds);
+    field!(capture_cursor);
+    field!(quality);
+    field!(always_game);
+    field!(never_game);
+
+    for key in table.keys() {
+        if !known.contains(&key.as_str()) {
+            issues.push(format!("Bilinmeyen ayar `{key}` yok sayıldı."));
+        }
+    }
+
+    repair(&mut cfg, defaults, &mut issues);
+    (cfg, issues)
+}
+
+/// Fixes values that parsed but are out of range, recording each repair.
+fn repair(cfg: &mut Config, defaults: &Config, issues: &mut Vec<String>) {
+    let clamped = cfg
+        .replay_seconds
+        .clamp(REPLAY_MIN_SECONDS, REPLAY_MAX_SECONDS);
+    if clamped != cfg.replay_seconds {
+        issues.push(format!(
+            "Kayıt süresi {} sn izin verilen aralıkta değil, {clamped} sn yapıldı.",
+            cfg.replay_seconds
+        ));
+        cfg.replay_seconds = clamped;
+    }
+    for (hk, default, label) in [
+        (
+            &mut cfg.hotkey_save_clip,
+            defaults.hotkey_save_clip,
+            "klip kaydetme",
+        ),
+        (
+            &mut cfg.hotkey_toggle_recording,
+            defaults.hotkey_toggle_recording,
+            "kayıt",
+        ),
+    ] {
+        if let Verdict::Rejected(msg) = hotkey::check(*hk) {
+            issues.push(format!(
+                "{label} kısayolu kullanılamaz ({msg}), varsayılana dönüldü."
+            ));
+            *hk = default;
+        }
+    }
+    if matches!(
+        hotkey::check_pair(cfg.hotkey_save_clip, cfg.hotkey_toggle_recording),
+        Verdict::Rejected(_)
+    ) {
+        issues.push("İki kısayol aynıydı, varsayılanlara dönüldü.".to_owned());
+        cfg.hotkey_save_clip = defaults.hotkey_save_clip;
+        cfg.hotkey_toggle_recording = defaults.hotkey_toggle_recording;
+    }
+    if cfg.output_folder.as_os_str().is_empty() || !cfg.output_folder.is_absolute() {
+        if !cfg.output_folder.as_os_str().is_empty() {
+            issues.push("Kayıt klasörü tam bir yol değildi, varsayılan kullanılıyor.".to_owned());
+        }
+        cfg.output_folder.clone_from(&defaults.output_folder);
+    }
+    for list in [&mut cfg.always_game, &mut cfg.never_game] {
+        let original = std::mem::take(list);
+        for name in &original {
+            if !add_exe_name(list, name) && normalize_exe_name(name).is_none() {
+                issues.push(format!("Geçersiz program adı `{name}` çıkarıldı."));
+            }
+        }
+    }
+}
+
+/// Loads the config file at `path`. See the module docs for the fallback rules.
+pub fn load(path: &Path, defaults: &Config) -> LoadOutcome {
+    let bytes = match fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return LoadOutcome {
+                config: defaults.clone(),
+                issues: Vec::new(),
+                backup: None,
+            };
+        }
+        Err(e) => {
+            tracing::warn!(path = %path.display(), error = %e, "cannot read config, using defaults");
+            return LoadOutcome {
+                config: defaults.clone(),
+                issues: vec![format!(
+                    "Ayar dosyası okunamadı ({e}), varsayılanlar kullanılıyor."
+                )],
+                backup: None,
+            };
+        }
+    };
+    let (config, mut issues) = match std::str::from_utf8(&bytes) {
+        Ok(text) => parse_lenient(text.trim_start_matches('\u{feff}'), defaults),
+        Err(_) => (
+            defaults.clone(),
+            vec!["Ayar dosyası UTF-8 değil, varsayılanlar kullanılıyor.".to_owned()],
+        ),
+    };
+    let backup = if issues.is_empty() {
+        None
+    } else {
+        for issue in &issues {
+            tracing::warn!(issue = %issue, "config problem");
+        }
+        match backup_damaged(path, &bytes) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                tracing::error!(error = %e, "could not back up damaged config");
+                issues.push("Bozuk ayar dosyasının yedeği alınamadı.".to_owned());
+                None
+            }
+        }
+    };
+    LoadOutcome {
+        config,
+        issues,
+        backup,
+    }
+}
+
+/// Copies a damaged file next to itself as `config.bad-<hash>.toml`. The name depends on the
+/// content, so the same damaged file is backed up once however often it is loaded.
+fn backup_damaged(path: &Path, bytes: &[u8]) -> anyhow::Result<PathBuf> {
+    let dir = path.parent().context("config path has no parent")?;
+    let backup = dir.join(format!("config.bad-{:016x}.toml", fnv1a(bytes)));
+    if !backup.exists() {
+        fs::write(&backup, bytes).with_context(|| format!("writing {}", backup.display()))?;
+        tracing::info!(backup = %backup.display(), "backed up damaged config");
+    }
+    Ok(backup)
+}
+
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+        (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// Writes the config atomically: temp file in the same folder, flushed to disk, then renamed over
+/// the old file (`MoveFileExW` with replace semantics, via `std::fs::rename`).
+pub fn save(path: &Path, config: &Config) -> anyhow::Result<()> {
+    let problems = config.validate();
+    anyhow::ensure!(
+        problems.is_empty(),
+        "invalid config: {}",
+        problems.join("; ")
+    );
+    let dir = path.parent().context("config path has no parent")?;
+    fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let text = config.to_toml()?;
+    let tmp = path.with_extension("toml.tmp");
+    {
+        let mut f =
+            fs::File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))?;
+    tracing::info!(path = %path.display(), "config saved");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn defaults() -> Config {
+        Config::with_defaults(PathBuf::from(r"C:\Users\Test\Videos\Record and Clip"))
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rc-app-test-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn defaults_match_spec() {
+        let d = defaults();
+        assert_eq!(d.replay_seconds, 60);
+        assert_eq!(d.hotkey_save_clip.to_string(), "Alt+F10");
+        assert_eq!(d.hotkey_toggle_recording.to_string(), "Alt+F9");
+        assert!(d.start_with_windows && d.feedback_sounds && d.capture_cursor);
+        assert!(!d.start_elevated);
+        assert_eq!(d.quality, Quality::Medium);
+        assert!(d.validate().is_empty());
+        assert!(d.clips_folder().ends_with("Klipler"));
+    }
+
+    #[test]
+    fn round_trip_through_toml() {
+        let mut c = defaults();
+        c.replay_seconds = 120;
+        c.hotkey_save_clip = "Ctrl+Alt+F11".parse().unwrap();
+        c.quality = Quality::High;
+        c.always_game = vec!["game.exe".into()];
+        c.never_game = vec!["obs64.exe".into(), "chrome.exe".into()];
+        let text = c.to_toml().unwrap();
+        let (back, issues) = parse_lenient(&text, &defaults());
+        assert!(issues.is_empty(), "{issues:?}");
+        assert_eq!(back, c);
+        assert!(text.contains("hotkey_save_clip = \"Ctrl+Alt+F11\""));
+        assert!(text.contains("quality = \"high\""));
+    }
+
+    #[test]
+    fn missing_fields_take_defaults_silently() {
+        let (c, issues) = parse_lenient("replay_seconds = 30\n", &defaults());
+        assert!(issues.is_empty());
+        assert_eq!(c.replay_seconds, 30);
+        assert_eq!(c.hotkey_save_clip, defaults().hotkey_save_clip);
+    }
+
+    #[test]
+    fn bad_fields_fall_back_individually() {
+        let text = r#"
+            replay_seconds = "lots"
+            hotkey_save_clip = "Alt+Banana"
+            hotkey_toggle_recording = "Ctrl+Shift+F9"
+            quality = "ultra"
+            capture_cursor = false
+            mystery = 1
+            always_game = ["Game.EXE", "notes.txt", "game.exe"]
+        "#;
+        let (c, issues) = parse_lenient(text, &defaults());
+        assert_eq!(c.replay_seconds, 60);
+        assert_eq!(c.hotkey_save_clip.to_string(), "Alt+F10");
+        assert_eq!(c.hotkey_toggle_recording.to_string(), "Ctrl+Shift+F9");
+        assert_eq!(c.quality, Quality::Medium);
+        assert!(!c.capture_cursor);
+        assert_eq!(c.always_game, vec!["game.exe".to_owned()]);
+        // replay, hotkey, quality, unknown key, bad exe name
+        assert_eq!(issues.len(), 5, "{issues:?}");
+    }
+
+    #[test]
+    fn out_of_range_values_are_repaired() {
+        let text =
+            "replay_seconds = 9999\nhotkey_save_clip = \"Alt+F4\"\noutput_folder = \"relative\"\n";
+        let (c, issues) = parse_lenient(text, &defaults());
+        assert_eq!(c.replay_seconds, REPLAY_MAX_SECONDS);
+        assert_eq!(c.hotkey_save_clip, defaults().hotkey_save_clip);
+        assert_eq!(c.output_folder, defaults().output_folder);
+        assert_eq!(issues.len(), 3, "{issues:?}");
+
+        let (c, issues) = parse_lenient("hotkey_save_clip = \"Alt+F9\"\n", &defaults());
+        assert_eq!(issues.len(), 1);
+        assert_ne!(c.hotkey_save_clip, c.hotkey_toggle_recording);
+    }
+
+    #[test]
+    fn syntax_error_gives_defaults() {
+        let (c, issues) = parse_lenient("replay_seconds = = 3\n[[[", &defaults());
+        assert_eq!(c, defaults());
+        assert_eq!(issues.len(), 1);
+    }
+
+    #[test]
+    fn exe_name_normalization() {
+        assert_eq!(
+            normalize_exe_name("  Cyberpunk2077.EXE "),
+            Some("cyberpunk2077.exe".into())
+        );
+        assert_eq!(normalize_exe_name("oyun.exe"), Some("oyun.exe".into()));
+        assert_eq!(normalize_exe_name(".exe"), None);
+        assert_eq!(normalize_exe_name(r"C:\Games\x.exe"), None);
+        assert_eq!(normalize_exe_name("x.bat"), None);
+    }
+
+    #[test]
+    fn save_then_load_and_damaged_file_is_backed_up() {
+        let dir = temp_dir("save");
+        let path = dir.join("config.toml");
+
+        let missing = load(&path, &defaults());
+        assert_eq!(missing.config, defaults());
+        assert!(missing.issues.is_empty() && missing.backup.is_none());
+
+        let mut c = defaults();
+        c.replay_seconds = 300;
+        save(&path, &c).unwrap();
+        assert!(!path.with_extension("toml.tmp").exists());
+        let loaded = load(&path, &defaults());
+        assert_eq!(loaded.config, c);
+        assert!(loaded.issues.is_empty());
+
+        let garbage = b"\xff\xfe not toml at all [[[";
+        fs::write(&path, garbage).unwrap();
+        let damaged = load(&path, &defaults());
+        assert_eq!(damaged.config, defaults());
+        let backup = damaged.backup.unwrap();
+        assert_eq!(fs::read(&backup).unwrap(), garbage);
+        // The user's file itself is untouched until they save.
+        assert_eq!(fs::read(&path).unwrap(), garbage);
+        // Loading the same damaged file again does not create a second backup.
+        let again = load(&path, &defaults());
+        assert_eq!(again.backup.as_ref(), Some(&backup));
+        let backups = fs::read_dir(&dir).unwrap().filter(|e| {
+            e.as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("config.bad-")
+        });
+        assert_eq!(backups.count(), 1);
+
+        save(&path, &c).unwrap();
+        assert_eq!(load(&path, &defaults()).config, c);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn save_rejects_invalid_config() {
+        let dir = temp_dir("invalid");
+        let mut c = defaults();
+        c.replay_seconds = 1;
+        assert!(save(&dir.join("config.toml"), &c).is_err());
+        assert!(!dir.join("config.toml").exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}

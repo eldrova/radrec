@@ -1,0 +1,533 @@
+//! Global hotkeys: `RegisterHotKey` plus a raw-input fallback.
+//!
+//! A foreground window that registered raw keyboard input with `RIDEV_NOHOTKEYS` (some games do)
+//! suppresses `WM_HOTKEY` for everybody. To still work there, this window also registers for raw
+//! keyboard input with `RIDEV_INPUTSINK`, which delivers `WM_INPUT` for every keystroke even when
+//! it is not in the foreground. It is a documented, per-process input registration: no hook DLL,
+//! nothing injected, and unlike a low-level keyboard hook it cannot delay other programs' input.
+//!
+//! Both paths usually see the same key press, so the raw path waits [`RAW_GRACE`] before acting
+//! and stands down if `WM_HOTKEY` arrives in that window; the hotkey path ignores a press the raw
+//! path already acted on. The raw path is only armed for combinations that `RegisterHotKey`
+//! accepted, so a combination owned by another program is not stolen.
+//!
+//! Limitation: Windows delivers neither `WM_HOTKEY` nor `WM_INPUT` to this process while a window
+//! of a more privileged (elevated) process has focus. See `elevation.rs`.
+#![expect(unsafe_code, reason = "hotkey and raw input FFI")]
+
+use std::time::{Duration, Instant};
+
+use windows::Win32::Foundation::{ERROR_HOTKEY_ALREADY_REGISTERED, HWND, LPARAM};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey,
+    VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+};
+use windows::Win32::UI::Input::{
+    GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT,
+    RIDEV_INPUTSINK, RIDEV_REMOVE, RIM_TYPEKEYBOARD, RegisterRawInputDevices,
+};
+use windows::Win32::UI::WindowsAndMessaging::{KillTimer, RI_KEY_BREAK, SetTimer};
+
+use crate::hotkey::{Hotkey, Modifiers};
+
+/// How long the raw path waits for `WM_HOTKEY` before acting on its own.
+pub const RAW_GRACE: Duration = Duration::from_millis(40);
+/// A press acted on by one path is ignored by the other for this long.
+const DEDUP_WINDOW: Duration = Duration::from_millis(300);
+
+const TIMER_BASE: usize = 0x5200;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    SaveClip,
+    ToggleRecording,
+}
+
+impl Action {
+    const ALL: [Self; 2] = [Self::SaveClip, Self::ToggleRecording];
+
+    fn index(self) -> usize {
+        match self {
+            Self::SaveClip => 0,
+            Self::ToggleRecording => 1,
+        }
+    }
+
+    fn hotkey_id(self) -> i32 {
+        match self {
+            Self::SaveClip => 1,
+            Self::ToggleRecording => 2,
+        }
+    }
+
+    fn timer_id(self) -> usize {
+        TIMER_BASE + self.index()
+    }
+
+    /// User-facing name.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SaveClip => "klip kaydetme",
+            Self::ToggleRecording => "kayıt başlatma/durdurma",
+        }
+    }
+}
+
+/// Which path delivered a press; for logging.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Path {
+    Hotkey,
+    RawInput,
+}
+
+/// Pure de-duplication state between the two paths. Times are passed in for testability.
+#[derive(Debug, Default)]
+pub struct Deduper {
+    pending: [bool; 2],
+    last_fired: [Option<Instant>; 2],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HotkeyDecision {
+    /// Act now; if `cancel_timer`, stop the raw path's pending timer.
+    Fire {
+        cancel_timer: bool,
+    },
+    Ignore,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RawDecision {
+    StartTimer,
+    Ignore,
+}
+
+impl Deduper {
+    fn recently_fired(&self, i: usize, now: Instant) -> bool {
+        self.last_fired[i].is_some_and(|t| now.saturating_duration_since(t) < DEDUP_WINDOW)
+    }
+
+    pub fn on_hotkey(&mut self, action: Action, now: Instant) -> HotkeyDecision {
+        let i = action.index();
+        if self.pending[i] {
+            self.pending[i] = false;
+            self.last_fired[i] = Some(now);
+            return HotkeyDecision::Fire { cancel_timer: true };
+        }
+        if self.recently_fired(i, now) {
+            return HotkeyDecision::Ignore;
+        }
+        self.last_fired[i] = Some(now);
+        HotkeyDecision::Fire {
+            cancel_timer: false,
+        }
+    }
+
+    pub fn on_raw_press(&mut self, action: Action, now: Instant) -> RawDecision {
+        let i = action.index();
+        if self.pending[i] || self.recently_fired(i, now) {
+            return RawDecision::Ignore;
+        }
+        self.pending[i] = true;
+        RawDecision::StartTimer
+    }
+
+    /// The grace timer expired: act if `WM_HOTKEY` did not arrive meanwhile.
+    pub fn on_timer(&mut self, action: Action, now: Instant) -> bool {
+        let i = action.index();
+        if std::mem::take(&mut self.pending[i]) {
+            self.last_fired[i] = Some(now);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Binding {
+    action: Action,
+    hotkey: Hotkey,
+    registered: bool,
+    /// Raw path: the binding's key is currently held down (to ignore auto-repeat).
+    held: bool,
+}
+
+/// Owns the hotkey registrations of the background window.
+#[derive(Debug)]
+pub struct Hotkeys {
+    hwnd: HWND,
+    bindings: Vec<Binding>,
+    raw_registered: bool,
+    suspended: bool,
+    dedup: Deduper,
+}
+
+impl Hotkeys {
+    pub fn new(hwnd: HWND) -> Self {
+        Self {
+            hwnd,
+            bindings: Vec::new(),
+            raw_registered: false,
+            suspended: false,
+            dedup: Deduper::default(),
+        }
+    }
+
+    /// Replaces the bindings. Returns user-facing problems (e.g. a combination taken by another
+    /// program); the remaining bindings still work.
+    pub fn apply(&mut self, save_clip: Hotkey, toggle_recording: Hotkey) -> Vec<String> {
+        self.unregister_all();
+        self.bindings = vec![
+            Binding {
+                action: Action::SaveClip,
+                hotkey: save_clip,
+                registered: false,
+                held: false,
+            },
+            Binding {
+                action: Action::ToggleRecording,
+                hotkey: toggle_recording,
+                registered: false,
+                held: false,
+            },
+        ];
+        if self.suspended {
+            Vec::new()
+        } else {
+            self.register_all()
+        }
+    }
+
+    pub fn suspend(&mut self) {
+        if !self.suspended {
+            self.suspended = true;
+            self.unregister_all();
+            tracing::info!("hotkeys suspended");
+        }
+    }
+
+    pub fn resume(&mut self) -> Vec<String> {
+        if !self.suspended {
+            return Vec::new();
+        }
+        self.suspended = false;
+        tracing::info!("hotkeys resumed");
+        self.register_all()
+    }
+
+    fn register_all(&mut self) -> Vec<String> {
+        let mut problems = Vec::new();
+        for b in &mut self.bindings {
+            let modifiers = HOT_KEY_MODIFIERS(b.hotkey.modifiers.win32_bits()) | MOD_NOREPEAT;
+            // SAFETY: `hwnd` is our live window on this (its owning) thread; the id is unique to it.
+            match unsafe {
+                RegisterHotKey(
+                    Some(self.hwnd),
+                    b.action.hotkey_id(),
+                    modifiers,
+                    u32::from(b.hotkey.key.vk()),
+                )
+            } {
+                Ok(()) => {
+                    b.registered = true;
+                    tracing::info!(action = ?b.action, hotkey = %b.hotkey, "hotkey registered");
+                }
+                Err(e) => {
+                    b.registered = false;
+                    let message = if e.code() == ERROR_HOTKEY_ALREADY_REGISTERED.to_hresult() {
+                        format!(
+                            "{} kısayolu başka bir program tarafından kullanılıyor; {} kısayolu çalışmayacak. Ayarlardan başka bir kısayol seçin.",
+                            b.hotkey,
+                            b.action.label()
+                        )
+                    } else {
+                        format!("{} kısayolu kaydedilemedi ({}).", b.hotkey, e.message())
+                    };
+                    tracing::warn!(action = ?b.action, hotkey = %b.hotkey, error = %e, "hotkey registration failed");
+                    problems.push(message);
+                }
+            }
+        }
+        if self.bindings.iter().any(|b| b.registered) {
+            self.register_raw();
+        }
+        problems
+    }
+
+    fn unregister_all(&mut self) {
+        for b in &mut self.bindings {
+            if std::mem::take(&mut b.registered) {
+                // SAFETY: unregisters an id we registered on this window and thread.
+                if let Err(e) = unsafe { UnregisterHotKey(Some(self.hwnd), b.action.hotkey_id()) } {
+                    tracing::warn!(error = %e, "UnregisterHotKey failed");
+                }
+            }
+            b.held = false;
+        }
+        for a in Action::ALL {
+            // SAFETY: killing a timer that may not exist is harmless.
+            let _ = unsafe { KillTimer(Some(self.hwnd), a.timer_id()) };
+        }
+        self.dedup.reset();
+        self.unregister_raw();
+    }
+
+    fn register_raw(&mut self) {
+        if self.raw_registered {
+            return;
+        }
+        let device = RAWINPUTDEVICE {
+            usUsagePage: 0x01, // generic desktop
+            usUsage: 0x06,     // keyboard
+            dwFlags: RIDEV_INPUTSINK,
+            hwndTarget: self.hwnd,
+        };
+        // SAFETY: one fully initialised RAWINPUTDEVICE with a correct struct size; the target is
+        // our own window.
+        match unsafe { RegisterRawInputDevices(&[device], raw_device_size()) } {
+            Ok(()) => {
+                self.raw_registered = true;
+                tracing::info!("raw keyboard input fallback registered");
+            }
+            Err(e) => tracing::warn!(error = %e, "raw keyboard input fallback unavailable"),
+        }
+    }
+
+    fn unregister_raw(&mut self) {
+        if !std::mem::take(&mut self.raw_registered) {
+            return;
+        }
+        let device = RAWINPUTDEVICE {
+            usUsagePage: 0x01,
+            usUsage: 0x06,
+            dwFlags: RIDEV_REMOVE,
+            hwndTarget: HWND::default(),
+        };
+        // SAFETY: as in `register_raw`; RIDEV_REMOVE requires a null target window.
+        if let Err(e) = unsafe { RegisterRawInputDevices(&[device], raw_device_size()) } {
+            tracing::warn!(error = %e, "removing raw keyboard input failed");
+        }
+    }
+
+    /// `WM_HOTKEY`. Returns the action to perform, if any.
+    pub fn on_wm_hotkey(&mut self, id: usize) -> Option<Action> {
+        let action = Action::ALL
+            .into_iter()
+            .find(|a| usize::try_from(a.hotkey_id()).ok() == Some(id))?;
+        match self.dedup.on_hotkey(action, Instant::now()) {
+            HotkeyDecision::Fire { cancel_timer } => {
+                if cancel_timer {
+                    // SAFETY: killing our own timer on our own window.
+                    let _ = unsafe { KillTimer(Some(self.hwnd), action.timer_id()) };
+                }
+                tracing::info!(?action, path = ?Path::Hotkey, "hotkey pressed");
+                Some(action)
+            }
+            HotkeyDecision::Ignore => None,
+        }
+    }
+
+    /// `WM_INPUT`. May start a grace timer; never acts directly.
+    pub fn on_wm_input(&mut self, lparam: LPARAM) {
+        if self.suspended || !self.raw_registered {
+            return;
+        }
+        let Some((vk, key_up)) = read_raw_key(lparam) else {
+            return;
+        };
+        let mut start = Vec::new();
+        for b in self
+            .bindings
+            .iter_mut()
+            .filter(|b| b.registered && b.hotkey.key.vk() == vk)
+        {
+            if key_up {
+                b.held = false;
+                continue;
+            }
+            if std::mem::replace(&mut b.held, true) {
+                continue; // auto-repeat
+            }
+            if current_modifiers() == b.hotkey.modifiers {
+                start.push(b.action);
+            }
+        }
+        for action in start {
+            if self.dedup.on_raw_press(action, Instant::now()) == RawDecision::StartTimer {
+                let grace = u32::try_from(RAW_GRACE.as_millis()).unwrap_or(40);
+                // SAFETY: timer on our own window, delivered as WM_TIMER to this thread.
+                unsafe { SetTimer(Some(self.hwnd), action.timer_id(), grace, None) };
+            }
+        }
+    }
+
+    /// `WM_TIMER`. Returns the action if the raw path should act.
+    pub fn on_wm_timer(&mut self, timer_id: usize) -> Option<Action> {
+        let action = Action::ALL.into_iter().find(|a| a.timer_id() == timer_id)?;
+        // SAFETY: one-shot use of our own timer.
+        let _ = unsafe { KillTimer(Some(self.hwnd), timer_id) };
+        if self.dedup.on_timer(action, Instant::now()) {
+            tracing::info!(?action, path = ?Path::RawInput, "hotkey pressed (WM_HOTKEY was suppressed)");
+            Some(action)
+        } else {
+            None
+        }
+    }
+
+    pub fn is_timer(timer_id: usize) -> bool {
+        Action::ALL.iter().any(|a| a.timer_id() == timer_id)
+    }
+
+    /// Hotkey text for menus, e.g. `Alt+F10`.
+    pub fn text(&self, action: Action) -> Option<String> {
+        self.bindings
+            .iter()
+            .find(|b| b.action == action)
+            .map(|b| b.hotkey.to_string())
+    }
+}
+
+impl Drop for Hotkeys {
+    fn drop(&mut self) {
+        self.unregister_all();
+    }
+}
+
+fn raw_device_size() -> u32 {
+    u32::try_from(std::mem::size_of::<RAWINPUTDEVICE>()).unwrap_or(0)
+}
+
+/// Reads a keyboard `WM_INPUT` packet: (virtual key, is key-up).
+fn read_raw_key(lparam: LPARAM) -> Option<(u16, bool)> {
+    let mut raw = RAWINPUT::default();
+    let mut size = u32::try_from(std::mem::size_of::<RAWINPUT>()).ok()?;
+    let header = u32::try_from(std::mem::size_of::<RAWINPUTHEADER>()).ok()?;
+    // SAFETY: `lparam` of WM_INPUT is an HRAWINPUT valid during this message; `raw` is writable
+    // for `size` bytes, which is the largest packet a keyboard produces.
+    let n = unsafe {
+        GetRawInputData(
+            HRAWINPUT(lparam.0 as *mut _),
+            RID_INPUT,
+            Some((&raw mut raw).cast()),
+            &raw mut size,
+            header,
+        )
+    };
+    if n == u32::MAX || raw.header.dwType != RIM_TYPEKEYBOARD.0 {
+        return None;
+    }
+    // SAFETY: dwType says the union holds keyboard data.
+    let kb = unsafe { raw.data.keyboard };
+    if kb.VKey == 0xFF {
+        return None; // fake key used for escape sequences
+    }
+    Some((kb.VKey, u32::from(kb.Flags) & RI_KEY_BREAK != 0))
+}
+
+fn key_down(vk: u16) -> bool {
+    // SAFETY: plain call; the high bit of the result is the "currently down" state.
+    let state = unsafe { GetAsyncKeyState(i32::from(vk)) };
+    state < 0
+}
+
+fn current_modifiers() -> Modifiers {
+    let mut m = Modifiers::NONE;
+    if key_down(VK_CONTROL.0) {
+        m = m.union(Modifiers::CTRL);
+    }
+    if key_down(VK_MENU.0) {
+        m = m.union(Modifiers::ALT);
+    }
+    if key_down(VK_SHIFT.0) {
+        m = m.union(Modifiers::SHIFT);
+    }
+    if key_down(VK_LWIN.0) || key_down(VK_RWIN.0) {
+        m = m.union(Modifiers::WIN);
+    }
+    m
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hotkey_first_then_raw_fires_once() {
+        let mut d = Deduper::default();
+        let t = Instant::now();
+        assert_eq!(
+            d.on_hotkey(Action::SaveClip, t),
+            HotkeyDecision::Fire {
+                cancel_timer: false
+            }
+        );
+        assert_eq!(
+            d.on_raw_press(Action::SaveClip, t + Duration::from_millis(2)),
+            RawDecision::Ignore
+        );
+    }
+
+    #[test]
+    fn raw_first_then_hotkey_fires_once_without_waiting() {
+        let mut d = Deduper::default();
+        let t = Instant::now();
+        assert_eq!(d.on_raw_press(Action::SaveClip, t), RawDecision::StartTimer);
+        assert_eq!(
+            d.on_hotkey(Action::SaveClip, t + Duration::from_millis(1)),
+            HotkeyDecision::Fire { cancel_timer: true }
+        );
+        // A timer message already queued before KillTimer must not fire again.
+        assert!(!d.on_timer(Action::SaveClip, t + Duration::from_millis(40)));
+    }
+
+    #[test]
+    fn suppressed_hotkey_fires_via_raw_path() {
+        let mut d = Deduper::default();
+        let t = Instant::now();
+        assert_eq!(
+            d.on_raw_press(Action::ToggleRecording, t),
+            RawDecision::StartTimer
+        );
+        assert!(d.on_timer(Action::ToggleRecording, t + RAW_GRACE));
+        // Second press later fires again.
+        let t2 = t + Duration::from_secs(1);
+        assert_eq!(
+            d.on_raw_press(Action::ToggleRecording, t2),
+            RawDecision::StartTimer
+        );
+        assert!(d.on_timer(Action::ToggleRecording, t2 + RAW_GRACE));
+    }
+
+    #[test]
+    fn actions_are_independent() {
+        let mut d = Deduper::default();
+        let t = Instant::now();
+        assert_eq!(
+            d.on_hotkey(Action::SaveClip, t),
+            HotkeyDecision::Fire {
+                cancel_timer: false
+            }
+        );
+        assert_eq!(
+            d.on_hotkey(Action::ToggleRecording, t),
+            HotkeyDecision::Fire {
+                cancel_timer: false
+            }
+        );
+        assert_eq!(
+            d.on_hotkey(Action::SaveClip, t + Duration::from_millis(10)),
+            HotkeyDecision::Ignore
+        );
+        assert_eq!(
+            d.on_hotkey(Action::SaveClip, t + Duration::from_millis(500)),
+            HotkeyDecision::Fire {
+                cancel_timer: false
+            }
+        );
+    }
+}
