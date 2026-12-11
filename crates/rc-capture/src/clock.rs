@@ -93,10 +93,10 @@ impl SlotTimer {
     }
 
     fn with_flags(flags: u32) -> Result<Self, Error> {
+        let access = TIMER_ALL_ACCESS.0;
         // SAFETY: no pointers are passed (anonymous timer, default security).
-        let handle =
-            unsafe { CreateWaitableTimerExW(None, PCWSTR::null(), flags, TIMER_ALL_ACCESS.0) }
-                .context("CreateWaitableTimerExW")?;
+        let created = unsafe { CreateWaitableTimerExW(None, PCWSTR::null(), flags, access) };
+        let handle = created.context("CreateWaitableTimerExW")?;
         Ok(Self { handle })
     }
 
@@ -114,10 +114,10 @@ impl SlotTimer {
             // Bound the wait so a timer that somehow never fires cannot hang
             // the pipeline: the loop re-checks the clock either way.
             let timeout_ms = u32::try_from(remaining / 10_000 + 100).unwrap_or(u32::MAX - 1);
+            let due_time = &raw const relative;
             // SAFETY: `self.handle` is a live timer handle owned by `self`
-            // and `relative` outlives the call.
-            let armed =
-                unsafe { SetWaitableTimer(self.handle, &raw const relative, 0, None, None, false) };
+            // and `due_time` points at `relative`, which outlives the call.
+            let armed = unsafe { SetWaitableTimer(self.handle, due_time, 0, None, None, false) };
             let waited = match armed {
                 // SAFETY: `self.handle` is a live, waitable handle.
                 Ok(()) => (unsafe { WaitForSingleObject(self.handle, timeout_ms) }) != WAIT_FAILED,

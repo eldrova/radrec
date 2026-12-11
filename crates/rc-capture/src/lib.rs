@@ -16,6 +16,9 @@
 //!    time), takes the captured frame, converts it to NV12 in two draw
 //!    calls and returns a pooled texture handle. When nothing new was
 //!    captured the previous handle is returned again and no GPU work is done.
+//!    A caller that falls behind gets the overdue slots at once, as repeats
+//!    where that costs no picture; one that stays slower than the slot rate
+//!    gets a new picture with every call.
 //!
 //! The picture in slot `n` is the screen as it was at the first update after
 //! slot `n - 1` was served, so video runs about half a frame to one frame
@@ -43,10 +46,19 @@
 //! Display mode changes, the secure desktop, monitor sleep and a closed
 //! capture item never stop the slot clock: the last good frame (or black) is
 //! repeated and the session is rebuilt in the background of the same thread.
+//! A session that delivers nothing for 20 seconds is replaced as well: that
+//! is what a session that died silently looks like, and also a screen that
+//! does not change, for which the replacement is invisible.
 //! The one outage that cannot be hidden is device removal, because the
-//! encoder's device dies with it: `next_frame` returns [`Error::DeviceLost`]
-//! until the application calls [`MonitorCapture::replace_device`] with a new
-//! [`GraphicsDevice`], after which the slot sequence continues.
+//! encoder's device dies with it: `next_frame` returns [`Error::DeviceLost`],
+//! once per slot and never faster, until the application calls
+//! [`MonitorCapture::replace_device`] with a new [`GraphicsDevice`], after
+//! which the slot sequence continues.
+//!
+//! # The captured monitor
+//!
+//! Always the primary monitor, except that the environment variable
+//! [`MONITOR_OVERRIDE`] can point tests at another one.
 
 #![expect(
     unsafe_code,
@@ -57,16 +69,18 @@ mod capture;
 mod clock;
 mod convert;
 mod device;
+mod pacing;
 mod pool;
+mod priority;
 mod readback;
 mod session;
 
 pub use capture::{
-    Border, CaptureConfig, CursorCapture, Fault, Frame, GpuTiming, MonitorCapture, PacingThread,
-    SlotInfo, Stats, Tuning,
+    Border, CaptureConfig, CursorCapture, Fault, FirstSlot, Frame, GpuTiming, MonitorCapture,
+    PacingThread, SlotInfo, Stats, Tuning,
 };
 pub use clock::{epoch_now, qpc_ticks};
-pub use device::GraphicsDevice;
+pub use device::{GraphicsDevice, MONITOR_OVERRIDE};
 pub use pool::SharedTexture;
 pub use readback::{Nv12Image, read_nv12};
 

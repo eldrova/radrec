@@ -10,13 +10,13 @@ use windows::Win32::Graphics::Direct3D::{D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST, 
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_ASYNC_GETDATA_DONOTFLUSH, D3D11_BIND_CONSTANT_BUFFER, D3D11_BUFFER_DESC,
     D3D11_COMPARISON_NEVER, D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT, D3D11_QUERY,
-    D3D11_QUERY_DATA_TIMESTAMP_DISJOINT, D3D11_QUERY_DESC, D3D11_QUERY_TIMESTAMP,
-    D3D11_QUERY_TIMESTAMP_DISJOINT, D3D11_SAMPLER_DESC, D3D11_TEXTURE_ADDRESS_CLAMP,
-    D3D11_USAGE_DEFAULT, D3D11_VIEWPORT, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext,
-    ID3D11PixelShader, ID3D11Query, ID3D11SamplerState, ID3D11ShaderResourceView,
-    ID3D11VertexShader,
+    D3D11_QUERY_DATA_TIMESTAMP_DISJOINT, D3D11_QUERY_DESC, D3D11_QUERY_EVENT,
+    D3D11_QUERY_TIMESTAMP, D3D11_QUERY_TIMESTAMP_DISJOINT, D3D11_SAMPLER_DESC,
+    D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT, D3D11_VIEWPORT, ID3D11Buffer, ID3D11Device,
+    ID3D11DeviceContext, ID3D11PixelShader, ID3D11Query, ID3D11SamplerState,
+    ID3D11ShaderResourceView, ID3D11VertexShader,
 };
-use windows::core::{PCSTR, s};
+use windows::core::{BOOL, PCSTR, s};
 
 use crate::capture::GpuTiming;
 use crate::device::GraphicsDevice;
@@ -99,7 +99,21 @@ pub(crate) struct Converter {
     out_width: u32,
     out_height: u32,
     timer: Option<GpuTimer>,
+    /// Event queries, one issued after each conversion in turn, that tell
+    /// when the GPU has finished it.
+    finished: Vec<ID3D11Query>,
+    next_finished: usize,
 }
+
+/// Names one conversion for [`Converter::is_finished`]. Valid until
+/// [`FINISHED_QUERIES`] later conversions have been issued.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ConversionId(usize);
+
+/// More than twice the number of conversions whose source frames can be
+/// outstanding at once (a frame pool has at most 8 buffers), so a query is
+/// never reissued while someone still asks about its previous use.
+const FINISHED_QUERIES: usize = 20;
 
 impl Converter {
     pub(crate) fn new(
@@ -165,6 +179,9 @@ impl Converter {
             GpuTiming::Off => None,
             GpuTiming::On => Some(GpuTimer::new(device)?),
         };
+        let finished = (0..FINISHED_QUERIES)
+            .map(|_| create_query(device, D3D11_QUERY_EVENT))
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
             immediate: graphics.context().clone(),
             deferred: deferred.ok_or_else(|| missing("CreateDeferredContext"))?,
@@ -177,6 +194,8 @@ impl Converter {
             out_width,
             out_height,
             timer,
+            finished,
+            next_finished: 0,
         })
     }
 
@@ -194,15 +213,16 @@ impl Converter {
 
     /// Converts `source` (a BGRA8 texture of `src_width` x `src_height`) into
     /// `target`, scaling to fit with black bars when the sizes differ, then
-    /// flushes so the work is queued on the GPU before the caller releases
-    /// the source.
+    /// flushes so the work is queued on the GPU. The source must not be
+    /// changed by anyone until [`is_finished`](Self::is_finished) says the
+    /// GPU has read it.
     pub(crate) fn convert(
         &mut self,
         source: &[Option<ID3D11ShaderResourceView>; 1],
         src_width: u32,
         src_height: u32,
         target: &PoolSlot,
-    ) -> Result<(), Error> {
+    ) -> Result<ConversionId, Error> {
         let rect = fit(src_width, src_height, self.out_width, self.out_height);
         if self.params_rect != Some(rect) {
             self.upload_params(rect);
@@ -269,9 +289,30 @@ impl Converter {
         if let Some(timer) = &mut self.timer {
             timer.end(&self.immediate);
         }
+        let id = ConversionId(self.next_finished);
+        self.next_finished = (self.next_finished + 1) % FINISHED_QUERIES;
+        if let Some(query) = self.finished.get(id.0) {
+            // SAFETY: the query is a live object of the context's device.
+            // An event query has no `Begin`; `End` marks this point in the
+            // command stream.
+            unsafe { self.immediate.End(query) };
+        }
         // SAFETY: plain call on the live immediate context.
         unsafe { self.immediate.Flush() };
-        Ok(())
+        Ok(id)
+    }
+
+    /// True once the GPU has executed everything a conversion drew, and so
+    /// no longer reads its source. Never waits and never flushes: the
+    /// conversion was flushed when it was issued.
+    pub(crate) fn is_finished(&self, id: ConversionId) -> bool {
+        let Some(query) = self.finished.get(id.0) else {
+            return true;
+        };
+        // An event query reports TRUE once the GPU has passed it and leaves
+        // the value untouched (FALSE) until then. A failing call means the
+        // device is gone: nothing will read the source any more.
+        query_data::<BOOL>(&self.immediate, query).is_none_or(BOOL::as_bool)
     }
 
     /// GPU time of the most recent conversion whose timing has been read

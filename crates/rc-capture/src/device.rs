@@ -1,6 +1,8 @@
 //! The Direct3D 11 device shared by capture and the encoder.
 
-use windows::Win32::Foundation::{HMODULE, POINT};
+use std::sync::OnceLock;
+
+use windows::Win32::Foundation::{FALSE, HMODULE, LPARAM, POINT, RECT, TRUE};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
 };
@@ -11,13 +13,16 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ERROR_NOT_FOUND, IDXGIAdapter1, IDXGIFactory1,
 };
-use windows::Win32::Graphics::Gdi::{HMONITOR, MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
-use windows::core::Interface;
+use windows::Win32::Graphics::Gdi::{
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
+    MONITORINFOEXW, MonitorFromPoint,
+};
+use windows::core::{BOOL, Interface};
 
 use crate::{Context, Error, is_device_lost_code};
 
 /// A Direct3D 11 device and its immediate context on the adapter that drives
-/// the primary monitor.
+/// the captured monitor (the primary one; see [`MONITOR_OVERRIDE`]).
 ///
 /// Created with BGRA and video support and with multithread protection on, so
 /// the capture thread and the encoder's threads may all use the immediate
@@ -30,11 +35,12 @@ pub struct GraphicsDevice {
 }
 
 impl GraphicsDevice {
-    /// Creates the device on the adapter whose output is the primary monitor.
+    /// Creates the device on the adapter whose output is the captured
+    /// monitor.
     ///
     /// # Errors
     ///
-    /// [`Error::NoPrimaryAdapter`] when no adapter output matches the primary
+    /// [`Error::NoPrimaryAdapter`] when no adapter output matches that
     /// monitor (for example during a driver restart), or the failing DXGI /
     /// Direct3D call.
     pub fn new() -> Result<Self, Error> {
@@ -105,15 +111,99 @@ impl GraphicsDevice {
     }
 }
 
+/// Environment variable that makes this crate capture another monitor than
+/// the primary one. It holds a display device name such as `\\.\DISPLAY2`.
+/// For tests on a machine whose primary monitor is in use; the recorder
+/// itself always captures the primary monitor.
+pub const MONITOR_OVERRIDE: &str = "RC_CAPTURE_MONITOR";
+
+/// The monitor this crate captures: the one [`MONITOR_OVERRIDE`] names when
+/// it is set and that display is attached, otherwise the primary monitor.
+/// The only place the target monitor is decided.
+pub(crate) fn target_monitor() -> HMONITOR {
+    static OVERRIDE: OnceLock<Option<String>> = OnceLock::new();
+    let wanted = OVERRIDE.get_or_init(|| {
+        let name = std::env::var(MONITOR_OVERRIDE).ok()?;
+        let name = name.trim();
+        (!name.is_empty()).then(|| name.to_owned())
+    });
+    if let Some(name) = wanted {
+        if let Some(monitor) = find_monitor(name) {
+            return monitor;
+        }
+        static WARNED: OnceLock<()> = OnceLock::new();
+        WARNED.get_or_init(|| {
+            tracing::warn!(
+                wanted = %name,
+                "{MONITOR_OVERRIDE} names no attached display; capturing the primary monitor"
+            );
+        });
+    }
+    primary_monitor()
+}
+
 /// The primary monitor: the one whose top-left corner is the desktop origin.
-pub(crate) fn primary_monitor() -> HMONITOR {
+fn primary_monitor() -> HMONITOR {
     // SAFETY: no pointers are passed; with MONITOR_DEFAULTTOPRIMARY the call
     // always returns a monitor handle.
     unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) }
 }
 
+/// The display device name of a monitor (`\\.\DISPLAY1`), or an empty
+/// string when the handle is no longer valid.
+pub(crate) fn monitor_name(monitor: HMONITOR) -> String {
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = u32::try_from(size_of::<MONITORINFOEXW>()).unwrap_or(0);
+    // SAFETY: `info` is a live MONITORINFOEXW whose first field is the
+    // MONITORINFO the call writes through, and `cbSize` tells the system the
+    // larger structure is there. An invalid handle only makes the call fail.
+    let known = unsafe { GetMonitorInfoW(monitor, (&raw mut info).cast::<MONITORINFO>()) };
+    if !known.as_bool() {
+        return String::new();
+    }
+    let length = info
+        .szDevice
+        .iter()
+        .position(|unit| *unit == 0)
+        .unwrap_or(info.szDevice.len());
+    String::from_utf16_lossy(info.szDevice.get(..length).unwrap_or_default())
+}
+
+/// The attached monitor with the given display device name.
+fn find_monitor(name: &str) -> Option<HMONITOR> {
+    struct Search<'a> {
+        name: &'a str,
+        found: Option<HMONITOR>,
+    }
+
+    // SAFETY: the contract of this callback is that `data` holds the address
+    // of a live `Search` nobody else is using. Its only caller is
+    // `EnumDisplayMonitors` below, which is given exactly that.
+    unsafe extern "system" fn visit(monitor: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
+        let search = std::ptr::with_exposed_provenance_mut::<Search>(data.0.cast_unsigned());
+        // SAFETY: `data` is the address of the `Search` that `find_monitor`
+        // passed to `EnumDisplayMonitors`, which calls back on the same
+        // thread before it returns, so the value is alive and not otherwise
+        // borrowed.
+        let search = unsafe { &mut *search };
+        if monitor_name(monitor).eq_ignore_ascii_case(search.name) {
+            search.found = Some(monitor);
+            return FALSE;
+        }
+        TRUE
+    }
+
+    let mut search = Search { name, found: None };
+    let data = LPARAM((&raw mut search).expose_provenance().cast_signed());
+    // SAFETY: `visit` matches the callback signature and only dereferences
+    // `data`, which points at `search` for the whole (synchronous) call. The
+    // result is not checked: stopping the enumeration early reports failure.
+    let _ = unsafe { EnumDisplayMonitors(None, None, Some(visit), data) };
+    search.found
+}
+
 fn primary_adapter() -> Result<IDXGIAdapter1, Error> {
-    let monitor = primary_monitor();
+    let monitor = target_monitor();
     // SAFETY: plain factory creation; the result is an owned COM pointer.
     let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.context("CreateDXGIFactory1")?;
     for adapter_index in 0.. {

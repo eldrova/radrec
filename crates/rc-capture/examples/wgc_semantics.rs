@@ -257,9 +257,9 @@ impl Capture {
         // SAFETY: `hwnd` is a live top-level window owned by this thread.
         let item: GraphicsCaptureItem = unsafe { interop.CreateForWindow(stage.hwnd) }?;
         let dxgi: IDXGIDevice = stage.device.cast()?;
-        // SAFETY: `dxgi` is a live DXGI device.
-        let device: IDirect3DDevice =
-            unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi) }?.cast()?;
+        // SAFETY: `dxgi` is a live DXGI device; the result is an owned object.
+        let wrapped = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi) }?;
+        let device: IDirect3DDevice = wrapped.cast()?;
         let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
             &device,
             DirectXPixelFormat::B8G8R8A8UIntNormalized,
