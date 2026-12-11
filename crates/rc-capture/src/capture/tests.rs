@@ -176,11 +176,14 @@ fn a_caller_slower_than_the_slot_rate_gets_a_capture_in_every_slot() {
 
 #[test]
 fn a_session_that_delivers_nothing_is_replaced() {
+    // Silence counts from the session's last frame, and an unchanging screen
+    // delivers none after the first: the only instant the silence certainly
+    // began after is the one before the session existed.
+    let began = Instant::now();
     let (_graphics, mut capture, _) = start(FirstSlot::Upcoming, Duration::from_secs(1));
     capture.set_silence_limit(Duration::from_millis(200));
     let mut expected = capture.next_frame().unwrap().index + 1;
     capture.inject_fault(Fault::SilentSession);
-    let began = Instant::now();
     let mut longest_call = Duration::ZERO;
     while capture.stats().watchdog_restarts == 0 {
         assert!(began.elapsed() < Duration::from_secs(3), "no replacement");
