@@ -127,9 +127,16 @@ impl AmfRuntime {
 
         // SAFETY: `AMFQueryVersion` is documented (Factory.h) with exactly the
         // signature `QueryVersionFn`; the export of that name in the vendor's
-        // runtime has it.
+        // runtime has it. `GetProcAddress` returns every export as the same
+        // generic function pointer type, and Rust has no checked conversion
+        // between function pointer types: `transmute` is the one the standard
+        // library documents for this, and it at least verifies that both are
+        // pointer sized.
+        // ohmyrust:allow TRANSMUTE_USAGE reason="GetProcAddress yields an untyped export address; asserting its documented C signature has no checked form (From and bytemuck do not cover fn pointers)"
         let query_version: sys::QueryVersionFn = unsafe { core::mem::transmute(query_version) };
-        // SAFETY: likewise for `AMFInit` and `InitFn`.
+        // SAFETY: likewise, `AMFInit` is documented (Factory.h) with exactly
+        // the signature `InitFn`.
+        // ohmyrust:allow TRANSMUTE_USAGE reason="GetProcAddress yields an untyped export address; asserting its documented C signature has no checked form (From and bytemuck do not cover fn pointers)"
         let init: sys::InitFn = unsafe { core::mem::transmute(init) };
 
         let _guard = FACTORY_LOCK.lock().unwrap_or_else(PoisonError::into_inner);

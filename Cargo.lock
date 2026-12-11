@@ -2015,6 +2015,7 @@ dependencies = [
  "rc-core",
  "thiserror 2.0.21",
  "tracing",
+ "tracing-subscriber",
  "windows 0.101.0",
 ]
 

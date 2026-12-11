@@ -7,7 +7,8 @@ use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::Path;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::thread::{self, ThreadId};
 use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D11::{
@@ -44,6 +45,12 @@ pub struct GuardStats {
     pub lag_frames_sum: AtomicU64,
     pub lag_frames_max: AtomicU64,
     pub lag_micros_max: AtomicU64,
+    /// The thread that creates guards, which is the one that drives the
+    /// encoder.
+    pub encoder_thread: OnceLock<ThreadId>,
+    /// Guards dropped on [`Self::encoder_thread`] and on any other thread.
+    pub dropped_on_encoder_thread: AtomicU64,
+    pub dropped_elsewhere: AtomicU64,
 }
 
 /// Returns a pooled texture to the free list when the last guard using it
@@ -73,6 +80,12 @@ pub struct KeepAlive {
 impl Drop for KeepAlive {
     fn drop(&mut self) {
         let stats = &self.stats;
+        let counter = if stats.encoder_thread.get() == Some(&thread::current().id()) {
+            &stats.dropped_on_encoder_thread
+        } else {
+            &stats.dropped_elsewhere
+        };
+        counter.fetch_add(1, Ordering::AcqRel);
         stats.live.fetch_sub(1, Ordering::AcqRel);
         stats.released.fetch_add(1, Ordering::AcqRel);
         let lag = stats
@@ -97,6 +110,7 @@ impl Frame {
     /// one guard per submission; the pooled texture is free again when all
     /// of them are gone.
     pub fn guard(&self, stats: &Arc<GuardStats>, frame_index: u64) -> Box<KeepAlive> {
+        stats.encoder_thread.get_or_init(|| thread::current().id());
         let live = stats.live.fetch_add(1, Ordering::AcqRel) + 1;
         stats.max_live.fetch_max(live, Ordering::AcqRel);
         Box::new(KeepAlive {

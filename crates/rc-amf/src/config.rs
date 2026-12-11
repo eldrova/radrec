@@ -49,9 +49,19 @@ pub enum LatencyMode {
 
 /// `AMF_VIDEO_ENCODER_AV1_HEADER_INSERTION_MODE_ENUM`: when the sequence
 /// header is repeated in-band.
+///
+/// Only [`KeyFrameAligned`](Self::KeyFrameAligned) is accepted. A packet is
+/// a sync point only if it carries the sequence header (see the crate
+/// documentation), so every key frame has to carry one;
+/// [`Av1EncoderConfig::validate`] rejects the other two modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeaderInsertion {
+    /// Rejected. *Measured*: only the first frame of the stream carries the
+    /// header, so no later key frame is reported as a sync point.
     None,
+    /// Rejected: the mode promises a header per GOP, not per key frame.
+    /// (*Measured* on the RX 9070 XT it does put one on forced key frames
+    /// too, but nothing guarantees that.)
     GopAligned,
     /// With every key frame, including forced ones.
     KeyFrameAligned,
@@ -391,6 +401,21 @@ impl Av1EncoderConfig {
         }
         if self.input_full_timeout > Duration::from_secs(1) {
             return invalid("input_full_timeout above one second defeats its purpose");
+        }
+        match self.header_insertion {
+            HeaderInsertion::KeyFrameAligned => {}
+            HeaderInsertion::None => {
+                return invalid(
+                    "header_insertion must be KeyFrameAligned: with None only the first key \
+                     frame carries the sequence header, so no later packet is a sync point",
+                );
+            }
+            HeaderInsertion::GopAligned => {
+                return invalid(
+                    "header_insertion must be KeyFrameAligned: GopAligned does not promise \
+                     the sequence header on forced and scene-change key frames",
+                );
+            }
         }
         let lookahead = self.pre_analysis.map(|pa| pa.lookahead_depth);
         match self.rate_control {

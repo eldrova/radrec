@@ -18,6 +18,8 @@
 //! * `amf_bool` is one byte and is declared as `u8`, never as `bool`, so a
 //!   value other than 0 or 1 coming back from the runtime is not undefined
 //!   behaviour.
+//! * Every function pointer type is written with `foreign_fn!`, the one
+//!   place that says such a pointer is `unsafe` to call.
 //! * This file contains declarations only. Nothing here calls into AMF.
 
 use core::ffi::c_void;
@@ -35,6 +37,20 @@ pub type Slot = *const c_void;
 
 /// `amf_pts`: a time in 100 ns units.
 pub type AmfPts = i64;
+
+/// The type of a pointer to a function inside `amfrt64.dll`: a vtable slot
+/// (`extern "system"`, AMF's `AMF_STD_CALL`) or one of the two exports
+/// (`extern "C"`, `AMF_CDECL_CALL`).
+///
+/// Expands to `unsafe extern <abi> fn(..) -> ..`. The pointers are `unsafe`
+/// to call because AMF takes every argument on trust, the object pointer
+/// first of all; each call site justifies its call.
+macro_rules! foreign_fn {
+    (extern $abi:literal fn($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)?) => {
+        // ohmyrust:allow UNDOCUMENTED_UNSAFE reason="expands to a function pointer type, which declares an ABI and calls nothing; the unsafe operation is the call, justified at each call site"
+        unsafe extern $abi fn($($arg: $ty),*) $(-> $ret)?
+    };
+}
 
 /// `AMF_FULL_VERSION` of the headers these bindings were written against.
 pub const HEADER_VERSION: u64 = make_version(1, 5, 3, 0);
@@ -55,6 +71,8 @@ pub const AMF_REPEAT: RawResult = 24;
 pub const AMF_INPUT_FULL: RawResult = 25;
 pub const AMF_NEED_MORE_INPUT: RawResult = 44;
 
+/// `AMF_MEMORY_TYPE::AMF_MEMORY_HOST` (Data.h): plain process memory.
+pub const AMF_MEMORY_HOST: i32 = 1;
 /// `AMF_SURFACE_FORMAT::AMF_SURFACE_NV12`.
 pub const AMF_SURFACE_NV12: i32 = 1;
 /// `AMF_DX_VERSION::AMF_DX11_1`.
@@ -190,40 +208,44 @@ pub type SurfaceObserver = Object<SurfaceObserverVtbl>;
 ///
 /// The implementing type must be `#[repr(C)]` and start, directly or through
 /// nested `base` fields, with an [`InterfaceVtbl`].
+// ohmyrust:allow UNDOCUMENTED_UNSAFE reason="declares an unsafe marker trait; the layout obligation is discharged by the SAFETY comment on each unsafe impl below"
 pub unsafe trait InterfaceVtable {}
 
 /// `AMFInterfaceVtbl` (Interface.h).
 #[repr(C)]
 pub struct InterfaceVtbl {
-    pub acquire: unsafe extern "system" fn(this: *mut c_void) -> AmfLong,
-    pub release: unsafe extern "system" fn(this: *mut c_void) -> AmfLong,
-    pub query_interface: unsafe extern "system" fn(
-        this: *mut c_void,
-        interface_id: *const Guid,
-        out: *mut *mut c_void,
-    ) -> RawResult,
+    pub acquire: foreign_fn!(extern "system" fn(this: *mut c_void) -> AmfLong),
+    pub release: foreign_fn!(extern "system" fn(this: *mut c_void) -> AmfLong),
+    pub query_interface: foreign_fn!(
+        extern "system" fn(
+            this: *mut c_void,
+            interface_id: *const Guid,
+            out: *mut *mut c_void,
+        ) -> RawResult
+    ),
 }
 
 /// `AMFPropertyStorageVtbl` (PropertyStorage.h).
 #[repr(C)]
 pub struct PropertyStorageVtbl {
     pub base: InterfaceVtbl,
-    pub set_property:
-        unsafe extern "system" fn(this: *mut c_void, name: PCWSTR, value: Variant) -> RawResult,
-    pub get_property: unsafe extern "system" fn(
-        this: *mut c_void,
-        name: PCWSTR,
-        value: *mut Variant,
-    ) -> RawResult,
-    pub has_property: unsafe extern "system" fn(this: *mut c_void, name: PCWSTR) -> u8,
-    pub get_property_count: unsafe extern "system" fn(this: *mut c_void) -> usize,
-    pub get_property_at: unsafe extern "system" fn(
-        this: *mut c_void,
-        index: usize,
-        name: *mut u16,
-        name_size: usize,
-        value: *mut Variant,
-    ) -> RawResult,
+    pub set_property: foreign_fn!(
+        extern "system" fn(this: *mut c_void, name: PCWSTR, value: Variant) -> RawResult
+    ),
+    pub get_property: foreign_fn!(
+        extern "system" fn(this: *mut c_void, name: PCWSTR, value: *mut Variant) -> RawResult
+    ),
+    pub has_property: foreign_fn!(extern "system" fn(this: *mut c_void, name: PCWSTR) -> u8),
+    pub get_property_count: foreign_fn!(extern "system" fn(this: *mut c_void) -> usize),
+    pub get_property_at: foreign_fn!(
+        extern "system" fn(
+            this: *mut c_void,
+            index: usize,
+            name: *mut u16,
+            name_size: usize,
+            value: *mut Variant,
+        ) -> RawResult
+    ),
     pub clear: Slot,
     pub add_to: Slot,
     pub copy_to: Slot,
@@ -259,16 +281,18 @@ pub struct PropertyInfo {
 #[repr(C)]
 pub struct ContextVtbl {
     pub base: PropertyStorageVtbl,
-    pub terminate: unsafe extern "system" fn(this: *mut Context) -> RawResult,
+    pub terminate: foreign_fn!(extern "system" fn(this: *mut Context) -> RawResult),
     pub init_dx9: Slot,
     pub get_dx9_device: Slot,
     pub lock_dx9: Slot,
     pub unlock_dx9: Slot,
-    pub init_dx11: unsafe extern "system" fn(
-        this: *mut Context,
-        dx11_device: *mut c_void,
-        dx_version_required: i32,
-    ) -> RawResult,
+    pub init_dx11: foreign_fn!(
+        extern "system" fn(
+            this: *mut Context,
+            dx11_device: *mut c_void,
+            dx_version_required: i32,
+        ) -> RawResult
+    ),
     pub get_dx11_device: Slot,
     pub lock_dx11: Slot,
     pub unlock_dx11: Slot,
@@ -299,12 +323,14 @@ pub struct ContextVtbl {
     pub create_buffer_from_host_native: Slot,
     pub create_surface_from_host_native: Slot,
     pub create_surface_from_dx9_native: Slot,
-    pub create_surface_from_dx11_native: unsafe extern "system" fn(
-        this: *mut Context,
-        dx11_surface: *mut c_void,
-        surface: *mut *mut Surface,
-        observer: *mut SurfaceObserver,
-    ) -> RawResult,
+    pub create_surface_from_dx11_native: foreign_fn!(
+        extern "system" fn(
+            this: *mut Context,
+            dx11_surface: *mut c_void,
+            surface: *mut *mut Surface,
+            observer: *mut SurfaceObserver,
+        ) -> RawResult
+    ),
     pub create_surface_from_opengl_native: Slot,
     pub create_surface_from_gralloc_native: Slot,
     pub create_surface_from_opencl_native: Slot,
@@ -320,31 +346,31 @@ pub struct ContextVtbl {
 #[repr(C)]
 pub struct ComponentVtbl {
     pub base: PropertyStorageVtbl,
-    pub get_properties_info_count: unsafe extern "system" fn(this: *mut Component) -> usize,
+    pub get_properties_info_count: foreign_fn!(extern "system" fn(this: *mut Component) -> usize),
     pub get_property_info: Slot,
-    pub get_property_info_at: unsafe extern "system" fn(
-        this: *mut Component,
-        index: usize,
-        info: *mut *const PropertyInfo,
-    ) -> RawResult,
+    pub get_property_info_at: foreign_fn!(
+        extern "system" fn(
+            this: *mut Component,
+            index: usize,
+            info: *mut *const PropertyInfo,
+        ) -> RawResult
+    ),
     pub validate_property: Slot,
-    pub init: unsafe extern "system" fn(
-        this: *mut Component,
-        format: i32,
-        width: i32,
-        height: i32,
-    ) -> RawResult,
+    pub init: foreign_fn!(
+        extern "system" fn(this: *mut Component, format: i32, width: i32, height: i32) -> RawResult
+    ),
     pub reinit: Slot,
-    pub terminate: unsafe extern "system" fn(this: *mut Component) -> RawResult,
-    pub drain: unsafe extern "system" fn(this: *mut Component) -> RawResult,
-    pub flush: unsafe extern "system" fn(this: *mut Component) -> RawResult,
-    pub submit_input: unsafe extern "system" fn(this: *mut Component, data: *mut Data) -> RawResult,
+    pub terminate: foreign_fn!(extern "system" fn(this: *mut Component) -> RawResult),
+    pub drain: foreign_fn!(extern "system" fn(this: *mut Component) -> RawResult),
+    pub flush: foreign_fn!(extern "system" fn(this: *mut Component) -> RawResult),
+    pub submit_input:
+        foreign_fn!(extern "system" fn(this: *mut Component, data: *mut Data) -> RawResult),
     pub query_output:
-        unsafe extern "system" fn(this: *mut Component, data: *mut *mut Data) -> RawResult,
+        foreign_fn!(extern "system" fn(this: *mut Component, data: *mut *mut Data) -> RawResult),
     pub get_context: Slot,
     pub set_output_data_allocator_cb: Slot,
     pub get_caps:
-        unsafe extern "system" fn(this: *mut Component, caps: *mut *mut Caps) -> RawResult,
+        foreign_fn!(extern "system" fn(this: *mut Component, caps: *mut *mut Caps) -> RawResult),
     pub optimize: Slot,
 }
 
@@ -352,15 +378,15 @@ pub struct ComponentVtbl {
 #[repr(C)]
 pub struct DataVtbl {
     pub base: PropertyStorageVtbl,
-    pub get_memory_type: Slot,
+    pub get_memory_type: foreign_fn!(extern "system" fn(this: *mut c_void) -> i32),
     pub duplicate: Slot,
     pub convert: Slot,
     pub interop: Slot,
     pub get_data_type: Slot,
     pub is_reusable: Slot,
-    pub set_pts: unsafe extern "system" fn(this: *mut c_void, pts: AmfPts),
-    pub get_pts: unsafe extern "system" fn(this: *mut c_void) -> AmfPts,
-    pub set_duration: unsafe extern "system" fn(this: *mut c_void, duration: AmfPts),
+    pub set_pts: foreign_fn!(extern "system" fn(this: *mut c_void, pts: AmfPts)),
+    pub get_pts: foreign_fn!(extern "system" fn(this: *mut c_void) -> AmfPts),
+    pub set_duration: foreign_fn!(extern "system" fn(this: *mut c_void, duration: AmfPts)),
     pub get_duration: Slot,
 }
 
@@ -369,8 +395,8 @@ pub struct DataVtbl {
 pub struct BufferVtbl {
     pub base: DataVtbl,
     pub set_size: Slot,
-    pub get_size: unsafe extern "system" fn(this: *mut Buffer) -> usize,
-    pub get_native: unsafe extern "system" fn(this: *mut Buffer) -> *mut c_void,
+    pub get_size: foreign_fn!(extern "system" fn(this: *mut Buffer) -> usize),
+    pub get_native: foreign_fn!(extern "system" fn(this: *mut Buffer) -> *mut c_void),
     pub add_observer_buffer: Slot,
     pub remove_observer_buffer: Slot,
 }
@@ -396,42 +422,47 @@ pub struct SurfaceVtbl {
 #[repr(C)]
 pub struct SurfaceObserverVtbl {
     pub on_surface_data_release:
-        unsafe extern "system" fn(this: *mut SurfaceObserver, surface: *mut Surface),
+        foreign_fn!(extern "system" fn(this: *mut SurfaceObserver, surface: *mut Surface)),
 }
 
 /// `AMFCapsVtbl` (ComponentCaps.h).
 #[repr(C)]
 pub struct CapsVtbl {
     pub base: PropertyStorageVtbl,
-    pub get_acceleration_type: unsafe extern "system" fn(this: *mut Caps) -> i32,
+    pub get_acceleration_type: foreign_fn!(extern "system" fn(this: *mut Caps) -> i32),
     pub get_input_caps:
-        unsafe extern "system" fn(this: *mut Caps, input: *mut *mut IoCaps) -> RawResult,
+        foreign_fn!(extern "system" fn(this: *mut Caps, input: *mut *mut IoCaps) -> RawResult),
     pub get_output_caps:
-        unsafe extern "system" fn(this: *mut Caps, output: *mut *mut IoCaps) -> RawResult,
+        foreign_fn!(extern "system" fn(this: *mut Caps, output: *mut *mut IoCaps) -> RawResult),
 }
 
 /// `AMFIOCapsVtbl` (ComponentCaps.h).
 #[repr(C)]
 pub struct IoCapsVtbl {
     pub base: InterfaceVtbl,
-    pub get_width_range: unsafe extern "system" fn(this: *mut IoCaps, min: *mut i32, max: *mut i32),
+    pub get_width_range:
+        foreign_fn!(extern "system" fn(this: *mut IoCaps, min: *mut i32, max: *mut i32)),
     pub get_height_range:
-        unsafe extern "system" fn(this: *mut IoCaps, min: *mut i32, max: *mut i32),
-    pub get_vert_align: unsafe extern "system" fn(this: *mut IoCaps) -> i32,
-    pub get_num_of_formats: unsafe extern "system" fn(this: *mut IoCaps) -> i32,
-    pub get_format_at: unsafe extern "system" fn(
-        this: *mut IoCaps,
-        index: i32,
-        format: *mut i32,
-        native: *mut u8,
-    ) -> RawResult,
-    pub get_num_of_memory_types: unsafe extern "system" fn(this: *mut IoCaps) -> i32,
-    pub get_memory_type_at: unsafe extern "system" fn(
-        this: *mut IoCaps,
-        index: i32,
-        memory_type: *mut i32,
-        native: *mut u8,
-    ) -> RawResult,
+        foreign_fn!(extern "system" fn(this: *mut IoCaps, min: *mut i32, max: *mut i32)),
+    pub get_vert_align: foreign_fn!(extern "system" fn(this: *mut IoCaps) -> i32),
+    pub get_num_of_formats: foreign_fn!(extern "system" fn(this: *mut IoCaps) -> i32),
+    pub get_format_at: foreign_fn!(
+        extern "system" fn(
+            this: *mut IoCaps,
+            index: i32,
+            format: *mut i32,
+            native: *mut u8,
+        ) -> RawResult
+    ),
+    pub get_num_of_memory_types: foreign_fn!(extern "system" fn(this: *mut IoCaps) -> i32),
+    pub get_memory_type_at: foreign_fn!(
+        extern "system" fn(
+            this: *mut IoCaps,
+            index: i32,
+            memory_type: *mut i32,
+            native: *mut u8,
+        ) -> RawResult
+    ),
     pub is_interlaced_supported: Slot,
 }
 
@@ -439,19 +470,22 @@ pub struct IoCapsVtbl {
 /// is not an `AMFInterface`: it has no reference count.
 #[repr(C)]
 pub struct FactoryVtbl {
-    pub create_context:
-        unsafe extern "system" fn(this: *mut Factory, context: *mut *mut Context) -> RawResult,
-    pub create_component: unsafe extern "system" fn(
-        this: *mut Factory,
-        context: *mut Context,
-        id: PCWSTR,
-        component: *mut *mut Component,
-    ) -> RawResult,
+    pub create_context: foreign_fn!(
+        extern "system" fn(this: *mut Factory, context: *mut *mut Context) -> RawResult
+    ),
+    pub create_component: foreign_fn!(
+        extern "system" fn(
+            this: *mut Factory,
+            context: *mut Context,
+            id: PCWSTR,
+            component: *mut *mut Component,
+        ) -> RawResult
+    ),
     pub set_cache_folder: Slot,
     pub get_cache_folder: Slot,
     pub get_debug: Slot,
     pub get_trace:
-        unsafe extern "system" fn(this: *mut Factory, trace: *mut *mut Trace) -> RawResult,
+        foreign_fn!(extern "system" fn(this: *mut Factory, trace: *mut *mut Trace) -> RawResult),
     pub get_programs: Slot,
 }
 
@@ -461,17 +495,17 @@ pub struct FactoryVtbl {
 pub struct TraceVtbl {
     pub trace_w: Slot,
     pub trace: Slot,
-    pub set_global_level: unsafe extern "system" fn(this: *mut Trace, level: i32) -> i32,
+    pub set_global_level: foreign_fn!(extern "system" fn(this: *mut Trace, level: i32) -> i32),
     pub get_global_level: Slot,
     pub enable_writer:
-        unsafe extern "system" fn(this: *mut Trace, writer_id: PCWSTR, enable: u8) -> u8,
+        foreign_fn!(extern "system" fn(this: *mut Trace, writer_id: PCWSTR, enable: u8) -> u8),
     pub writer_enabled: Slot,
     pub trace_enable_async: Slot,
     pub trace_flush: Slot,
     pub set_path: Slot,
     pub get_path: Slot,
     pub set_writer_level:
-        unsafe extern "system" fn(this: *mut Trace, writer_id: PCWSTR, level: i32) -> i32,
+        foreign_fn!(extern "system" fn(this: *mut Trace, writer_id: PCWSTR, level: i32) -> i32),
 }
 
 // SAFETY: `InterfaceVtbl` is the `AMFInterface` vtable itself.
@@ -499,6 +533,7 @@ unsafe impl InterfaceVtable for IoCapsVtbl {}
 ///
 /// The implementing type must be `#[repr(C)]` and start, directly or through
 /// nested `base` fields, with a [`PropertyStorageVtbl`].
+// ohmyrust:allow UNDOCUMENTED_UNSAFE reason="declares an unsafe marker trait; the layout obligation is discharged by the SAFETY comment on each unsafe impl below"
 pub unsafe trait PropertyStorageVtable: InterfaceVtable {}
 
 // SAFETY: it is the `AMFPropertyStorage` vtable itself.
@@ -521,6 +556,7 @@ unsafe impl PropertyStorageVtable for CapsVtbl {}
 /// # Safety
 ///
 /// The implementing type must be `#[repr(C)]` and start with a [`DataVtbl`].
+// ohmyrust:allow UNDOCUMENTED_UNSAFE reason="declares an unsafe marker trait; the layout obligation is discharged by the SAFETY comment on each unsafe impl below"
 pub unsafe trait DataVtable: PropertyStorageVtable {}
 
 // SAFETY: it is the `AMFData` vtable itself.
@@ -531,9 +567,9 @@ unsafe impl DataVtable for BufferVtbl {}
 unsafe impl DataVtable for SurfaceVtbl {}
 
 /// `AMFInit_Fn` (Factory.h), `__cdecl`.
-pub type InitFn = unsafe extern "C" fn(version: u64, factory: *mut *mut Factory) -> RawResult;
+pub type InitFn = foreign_fn!(extern "C" fn(version: u64, factory: *mut *mut Factory) -> RawResult);
 /// `AMFQueryVersion_Fn` (Factory.h), `__cdecl`.
-pub type QueryVersionFn = unsafe extern "C" fn(version: *mut u64) -> RawResult;
+pub type QueryVersionFn = foreign_fn!(extern "C" fn(version: *mut u64) -> RawResult);
 
 #[cfg(test)]
 mod tests {
@@ -608,6 +644,7 @@ mod tests {
 
     #[test]
     fn data_buffer_and_surface_slots() {
+        assert_eq!(offset_of!(DataVtbl, get_memory_type), 13 * PTR);
         assert_eq!(offset_of!(DataVtbl, set_pts), 19 * PTR);
         assert_eq!(offset_of!(DataVtbl, get_pts), 20 * PTR);
         assert_eq!(offset_of!(DataVtbl, set_duration), 21 * PTR);
