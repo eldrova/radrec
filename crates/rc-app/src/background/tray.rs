@@ -212,6 +212,7 @@ impl Tray {
         }
         self.state = state;
         tip.clone_into(&mut self.tip);
+        tracing::info!(?state, tip = tip.replace('\n', " | "), "tray icon updated");
         let nid = self.data(NIF_ICON | NIF_TIP | NIF_SHOWTIP);
         // SAFETY: as in `add`.
         if !unsafe { Shell_NotifyIconW(NIM_MODIFY, &raw const nid) }.as_bool() {

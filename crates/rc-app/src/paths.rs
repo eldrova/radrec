@@ -29,8 +29,20 @@ fn known_folder(id: &GUID) -> anyhow::Result<PathBuf> {
     ))
 }
 
+/// `RC_DATA_DIR`: when set, the settings file, the logs and the default output folder live
+/// in that folder instead of the user's profile, and autostart is left alone. For tests of
+/// the real application that must not touch the user's settings or Videos library.
+pub fn test_data_dir() -> Option<PathBuf> {
+    std::env::var_os("RC_DATA_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+}
+
 /// `%APPDATA%\RecordAndClip\config.toml`
 pub fn config_file() -> anyhow::Result<PathBuf> {
+    if let Some(dir) = test_data_dir() {
+        return Ok(dir.join("config.toml"));
+    }
     Ok(known_folder(&FOLDERID_RoamingAppData)?
         .join(APP_DIR)
         .join("config.toml"))
@@ -38,6 +50,9 @@ pub fn config_file() -> anyhow::Result<PathBuf> {
 
 /// `%LOCALAPPDATA%\RecordAndClip\logs`
 pub fn log_dir() -> anyhow::Result<PathBuf> {
+    if let Some(dir) = test_data_dir() {
+        return Ok(dir.join("logs"));
+    }
     Ok(known_folder(&FOLDERID_LocalAppData)?
         .join(APP_DIR)
         .join("logs"))
@@ -45,5 +60,8 @@ pub fn log_dir() -> anyhow::Result<PathBuf> {
 
 /// `<Videos library>\Record and Clip`
 pub fn default_output_folder() -> anyhow::Result<PathBuf> {
+    if let Some(dir) = test_data_dir() {
+        return Ok(dir.join("output"));
+    }
     Ok(known_folder(&FOLDERID_Videos)?.join(PRODUCT_NAME))
 }

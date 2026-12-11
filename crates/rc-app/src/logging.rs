@@ -1,4 +1,4 @@
-//! `tracing` to a size-bounded log file, plus a panic hook that logs.
+//! `tracing` to a size-bounded log file, plus a panic hook and a crash filter that log.
 //!
 //! Each process mode writes its own file (`background.log`, `settings.log`) so two processes never
 //! rotate the same file. When a file would exceed [`MAX_BYTES`] it is renamed to `*.old.log`
@@ -96,6 +96,7 @@ pub fn init(dir: &Path, name: &str) -> anyhow::Result<()> {
         .try_init()
         .map_err(|e| anyhow::anyhow!("installing tracing subscriber: {e}"))?;
     install_panic_hook();
+    crate::crash::install();
     Ok(())
 }
 

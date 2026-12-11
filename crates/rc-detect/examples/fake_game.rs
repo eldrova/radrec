@@ -4,7 +4,8 @@
 //!
 //! ```text
 //! fake_game [--windowed] [--load N] [--fps N] [--seconds N] [--title T]
-//!           [--audio] [--minimize-after N]
+//!           [--audio] [--minimize-after N] [--at X,Y] [--size W,H]
+//!           [--no-activate]
 //! fake_game --role launcher [--launcher-exits] [same options]
 //!     spawns `--role game` (window, no sound) and `--role audio` (sound,
 //!     no window) as siblings, like a launcher whose game plays sound from
@@ -14,6 +15,11 @@
 //!
 //! `--load` is the pixel-shader loop count per pixel (default 64; 0 just
 //! clears). `--fps` caps the frame rate (default: presents with vsync).
+//! `--at` and `--size` place the window in desktop pixels, so tests can keep
+//! it off the monitor the user is working on (`--at 2560,0 --size 2048,1152`
+//! is "fullscreen" on a second monitor there); `--no-activate` shows the
+//! window without taking the keyboard focus. On exit the window process
+//! prints `fake_game frames=<n> seconds=<s> fps=<mean>`.
 
 #![expect(
     unsafe_code,
@@ -47,8 +53,9 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetSystemMetrics,
     IDC_ARROW, LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassW,
-    SM_CXSCREEN, SM_CYSCREEN, SW_MINIMIZE, ShowWindow, TranslateMessage, WINDOW_EX_STYLE,
-    WM_DESTROY, WM_QUIT, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+    SM_CXSCREEN, SM_CYSCREEN, SW_MINIMIZE, SW_SHOWNOACTIVATE, ShowWindow, TranslateMessage,
+    WINDOW_EX_STYLE, WM_DESTROY, WM_QUIT, WNDCLASSW, WS_EX_NOACTIVATE, WS_OVERLAPPEDWINDOW,
+    WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{HSTRING, PCSTR, PCWSTR, s, w};
 
@@ -63,7 +70,15 @@ struct Opts {
     audio: bool,
     minimize_after: Option<u64>,
     launcher_exits: bool,
+    at: Option<(i32, i32)>,
+    size: Option<(i32, i32)>,
+    no_activate: bool,
     passthrough: Vec<String>,
+}
+
+fn pair(text: &str) -> Option<(i32, i32)> {
+    let (a, b) = text.split_once(',')?;
+    Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
 }
 
 fn parse() -> Opts {
@@ -77,6 +92,9 @@ fn parse() -> Opts {
         audio: false,
         minimize_after: None,
         launcher_exits: false,
+        at: None,
+        size: None,
+        no_activate: false,
         passthrough: Vec::new(),
     };
     let mut it = std::env::args().skip(1);
@@ -115,6 +133,20 @@ fn parse() -> Opts {
                 o.passthrough.extend(["--minimize-after".into(), v]);
             }
             "--launcher-exits" => o.launcher_exits = true,
+            "--no-activate" => {
+                o.no_activate = true;
+                o.passthrough.push("--no-activate".into());
+            }
+            "--at" => {
+                let v = next();
+                o.at = pair(&v);
+                o.passthrough.extend(["--at".into(), v]);
+            }
+            "--size" => {
+                let v = next();
+                o.size = pair(&v);
+                o.passthrough.extend(["--size".into(), v]);
+            }
             other => {
                 eprintln!("fake_game: unknown argument {other:?}");
                 std::process::exit(2);
@@ -310,8 +342,16 @@ fn run_window(o: &Opts) -> windows::core::Result<()> {
                 GetSystemMetrics(SM_CYSCREEN),
             )
         };
+        let (x, y) = o.at.unwrap_or((x, y));
+        let (width, height) = o.size.unwrap_or((width, height));
+        // Shown below without activation when asked, so the user's window keeps the focus.
+        let (style, ex_style) = if o.no_activate {
+            (style & !WS_VISIBLE, WS_EX_NOACTIVATE)
+        } else {
+            (style, WINDOW_EX_STYLE(0))
+        };
         CreateWindowExW(
-            WINDOW_EX_STYLE(0),
+            ex_style,
             w!("rc_detect_fake_game"),
             &HSTRING::from(o.title.as_str()),
             style,
@@ -325,6 +365,10 @@ fn run_window(o: &Opts) -> windows::core::Result<()> {
             None,
         )?
     };
+    if o.no_activate {
+        // SAFETY: `hwnd` is this thread's live window.
+        let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+    }
 
     let desc = DXGI_SWAP_CHAIN_DESC {
         BufferDesc: DXGI_MODE_DESC {
@@ -398,6 +442,7 @@ fn run_window(o: &Opts) -> windows::core::Result<()> {
         .fps
         .map(|f| Duration::from_secs_f64(1.0 / f64::from(f.max(1))));
     let mut minimized = false;
+    let mut frames = 0_u64;
     let mut msg = MSG::default();
     'frames: loop {
         // SAFETY: standard message pump on the window's thread.
@@ -436,9 +481,14 @@ fn run_window(o: &Opts) -> windows::core::Result<()> {
             }
             let _ = swap.Present(u32::from(frame.is_none()), DXGI_PRESENT(0));
         }
+        frames += 1;
         if let Some(frame) = frame {
             std::thread::sleep(frame.saturating_sub(frame_start.elapsed()));
         }
     }
+    let seconds = started.elapsed().as_secs_f64();
+    #[expect(clippy::cast_precision_loss, reason = "frame counts are small")]
+    let fps = frames as f64 / seconds.max(1e-9);
+    println!("fake_game frames={frames} seconds={seconds:.2} fps={fps:.1}");
     Ok(())
 }

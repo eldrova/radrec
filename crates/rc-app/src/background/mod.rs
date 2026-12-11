@@ -20,6 +20,7 @@ use std::sync::mpsc::Receiver;
 use anyhow::Context as _;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy};
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_SYNCHRONIZE, RegisterWaitForSingleObject, UnregisterWait,
     WT_EXECUTEONLYONCE,
@@ -33,19 +34,20 @@ use windows::Win32::UI::WindowsAndMessaging::{
     RegisterWindowMessageW, SW_SHOWNORMAL, SetForegroundWindow, SetMenuDefaultItem,
     TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage,
     WINDOW_EX_STYLE, WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION, WM_HOTKEY, WM_INPUT,
-    WM_NULL, WM_TIMER, WM_USER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
+    WM_NULL, WM_QUERYENDSESSION, WM_TIMER, WM_USER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
 use crate::autostart;
 use crate::config::{self, Config};
 use crate::engine::{
-    self, AudioSource, Engine, EngineEvent, EngineSettings, EngineState, ErrorSeverity, EventSink,
-    RecordingState, ReplayState,
+    self, AudioCapture, AudioSource, Engine, EngineEvent, EngineSettings, EngineState,
+    ErrorSeverity, EventSink, RecordingState, ReplayState,
 };
+use crate::feedback;
 use crate::ipc::{self, Command, Instance};
 use crate::paths;
-use crate::sound::{self, Cue};
+use crate::sound::Cue;
 use hotkeys::{Action, Hotkeys};
 use tray::{Tray, TrayState};
 
@@ -106,9 +108,13 @@ impl Status {
     }
 
     fn source_line(&self) -> String {
-        match &self.engine.source {
-            AudioSource::Game { name } => format!("Oyun: {name}"),
-            AudioSource::Desktop => "Oyun yok: tüm sistem sesi".to_owned(),
+        match (&self.engine.source, self.engine.audio) {
+            (_, AudioCapture::Unavailable) => "Ses kaydedilemiyor: yalnızca görüntü".to_owned(),
+            (AudioSource::Game { name }, AudioCapture::SystemFallback(_)) => {
+                format!("Oyun: {name} (sesi ayrılamadı: tüm sistem sesi)")
+            }
+            (AudioSource::Game { name }, _) => format!("Oyun: {name}"),
+            (AudioSource::Desktop, _) => "Oyun yok: tüm sistem sesi".to_owned(),
         }
     }
 
@@ -285,9 +291,30 @@ impl App {
                 self.resume_hotkeys();
                 (done, None)
             }
-            WM_ENDSESSION if wparam.0 != 0 => {
-                tracing::info!("session ending");
-                self.shutdown_engine();
+            WM_QUERYENDSESSION => {
+                // Log-off or shutdown is being asked for. It is not refused, but Windows is
+                // told why this process needs a moment, so it waits for WM_ENDSESSION to
+                // return instead of ending the process while a file is being finished.
+                tracing::info!("session end requested");
+                // SAFETY: plain call on our own window with a static string.
+                let blocked =
+                    unsafe { ShutdownBlockReasonCreate(self.hwnd, w!("Kayıt tamamlanıyor")) };
+                if let Err(error) = blocked {
+                    tracing::warn!(%error, "ShutdownBlockReasonCreate failed");
+                }
+                (Some(LRESULT(1)), None)
+            }
+            WM_ENDSESSION => {
+                if wparam.0 != 0 {
+                    tracing::info!("session ending: finishing the recording and stopping");
+                    // Blocks until the recording in progress is a finished file.
+                    self.shutdown_engine();
+                    quit();
+                } else {
+                    tracing::info!("session end was cancelled");
+                }
+                // SAFETY: plain call on our own window; harmless without a reason set.
+                let _ = unsafe { ShutdownBlockReasonDestroy(self.hwnd) };
                 (done, None)
             }
             m if m == self.command_msg => {
@@ -321,10 +348,16 @@ impl App {
                 EngineEvent::StateChanged(state) => {
                     let was = self.status.engine.recording;
                     if was != state.recording && self.config.feedback_sounds {
-                        sound::play(match state.recording {
+                        let cue = match state.recording {
                             RecordingState::Recording => Cue::RecordingStarted,
                             RecordingState::Idle => Cue::RecordingStopped,
-                        });
+                        };
+                        feedback::give(cue, state.audio);
+                    }
+                    if self.engine.is_none() {
+                        // Shutting down: the engine's last report ("stopped") is not a
+                        // problem to show in the tray during its final moment.
+                        continue;
                     }
                     if state.replay == ReplayState::Running
                         && matches!(self.status.last_error, Some((_, ErrorSeverity::Engine)))
@@ -335,7 +368,7 @@ impl App {
                 }
                 EngineEvent::ClipSaved { .. } => {
                     if self.config.feedback_sounds {
-                        sound::play(Cue::ClipSaved);
+                        feedback::give(Cue::ClipSaved, self.status.engine.audio);
                     }
                     self.clear_operation_error();
                 }
@@ -474,7 +507,9 @@ impl App {
                 tracing::error!(dir = %dir.display(), error = %e, "cannot create output folder");
             }
         }
-        if let Err(e) = autostart::sync_run_key(autostart::desired_run_key(c), &self.exe) {
+        if paths::test_data_dir().is_some() {
+            tracing::warn!("RC_DATA_DIR is set: autostart is left as it is");
+        } else if let Err(e) = autostart::sync_run_key(autostart::desired_run_key(c), &self.exe) {
             tracing::error!(error = %e, "cannot update autostart");
         }
         self.status.replay_seconds = c.replay_seconds;
@@ -872,6 +907,23 @@ mod tests {
         assert_eq!(s.tray_state(), TrayState::Error);
         assert!(s.tooltip().ends_with("Kodlayıcı başlatılamadı."));
         assert!(s.tooltip().chars().count() < 128);
+    }
+
+    #[test]
+    fn audio_problems_are_shown() {
+        let mut s = status();
+        s.engine.audio = AudioCapture::Unavailable;
+        assert_eq!(s.source_line(), "Ses kaydedilemiyor: yalnızca görüntü");
+        s.engine.source = AudioSource::Game {
+            name: "oyun.exe".into(),
+        };
+        s.engine.audio = AudioCapture::SystemFallback(engine::AudioFallback::CaptureFailed);
+        assert_eq!(
+            s.source_line(),
+            "Oyun: oyun.exe (sesi ayrılamadı: tüm sistem sesi)"
+        );
+        s.engine.audio = AudioCapture::Game;
+        assert_eq!(s.source_line(), "Oyun: oyun.exe");
     }
 
     #[test]

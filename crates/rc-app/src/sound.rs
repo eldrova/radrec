@@ -1,7 +1,9 @@
 //! Short feedback sounds, synthesised once and played asynchronously with `PlaySoundW` from
 //! memory. `PlaySound` uses the shared-mode audio engine (no exclusive mode, no focus change),
-//! so it cannot glitch a game. The audio capture stage excludes this process, so these sounds
-//! never end up in recordings.
+//! so it cannot glitch a game.
+//!
+//! These sounds come out of the default output device, so they are recorded whenever all
+//! system audio is recorded. [`crate::feedback`] decides when a sound may be played.
 #![expect(unsafe_code, reason = "PlaySoundW FFI")]
 
 use std::sync::OnceLock;

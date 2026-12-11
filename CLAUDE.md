@@ -6,7 +6,12 @@ A minimal Windows 11 screen recorder with an always-on replay buffer, written in
 
 - GPU: AMD Radeon RX 9070 XT (RDNA 4, VCN 5.0), driver Adrenalin 26.8.1, AMF runtime `amfrt64.dll`
 - CPU: Ryzen 7 9800X3D, 64 GB RAM, Windows 11 build 26300
-- One monitor: 2560x1440, 320 Hz, VRR. HDR is never used.
+- Primary monitor (`\\.\DISPLAY1`): 2560x1440, 320 Hz, VRR, at (0,0). This is the one that is recorded. HDR is never used.
+- A second monitor (`\\.\DISPLAY2`) sits to the right at x=2560..4607, y=0..1151 (2048x1152).
+
+## Testing on this machine
+
+The user works on the primary monitor while agents test. Every window a test opens goes on the second monitor: nothing fullscreen, topmost or focus-stealing on the primary. Show test windows without activating them unless the test needs a foreground window, and keep tests that need foreground or synthetic key presses short. Tests that need their own window to appear in the captured picture capture the second monitor by setting `RC_CAPTURE_MONITOR=\\.\DISPLAY2`. Test sounds stay quiet and short.
 - Output is always 2560x1440, constant 60 fps, AV1 8-bit 4:2:0, BT.709 limited range, plus one stereo AAC-LC 48 kHz track.
 - No microphone capture, ever.
 - Priorities, in order: cost the running game as little frame rate as possible; best quality per bit; simplicity.
