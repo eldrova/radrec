@@ -1,0 +1,15 @@
+[package]
+name = "rc-app"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "RecordAndClip"
+path = "src/main.rs"
+
+[dependencies]
+rc-core = { workspace = true }
+
+[lints]
+workspace = true

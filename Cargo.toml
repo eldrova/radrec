@@ -1,0 +1,53 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+rc-core = { path = "crates/rc-core" }
+rc-amf = { path = "crates/rc-amf" }
+rc-capture = { path = "crates/rc-capture" }
+rc-audio = { path = "crates/rc-audio" }
+rc-detect = { path = "crates/rc-detect" }
+rc-mux = { path = "crates/rc-mux" }
+rc-replay = { path = "crates/rc-replay" }
+
+windows = "0.101"
+thiserror = "2"
+tracing = "0.1"
+
+# Lint floor taken from the ohmyrust skill (assets/lints.toml).
+[workspace.lints.rust]
+unsafe_code = "warn"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+allow_attributes = "warn"
+allow_attributes_without_reason = "deny"
+redundant_clone = "warn"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+cast_possible_truncation = "warn"
+cast_precision_loss = "warn"
+cast_sign_loss = "warn"
+cast_lossless = "warn"
+await_holding_lock = "deny"
+large_futures = "warn"
+fn_params_excessive_bools = "deny"
+dbg_macro = "deny"
+todo = "warn"
+
+[profile.dev]
+opt-level = 1
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+debug = "line-tables-only"

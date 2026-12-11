@@ -1,0 +1,1 @@
+AMF SDK headers v1.5.3, commit 57ee0cfb0e1a08d9041f77435653794c1b012be0, from https://github.com/GPUOpen-LibrariesAndSDKs/AMF (amf/public/include). Reference only; the Rust bindings in crates/rc-amf are written by hand against these.
