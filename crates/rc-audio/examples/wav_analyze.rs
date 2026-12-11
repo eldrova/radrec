@@ -21,6 +21,15 @@
 //!     Phase of a FREQ sine just before (ending GAP0 ms before) and after
 //!     (starting GAP1 ms after) each time, as a time shift in ms. A source
 //!     switch between streams that are not aligned shows up as a shift.
+//! wav_analyze track FILE FREQ [--window-ms 100] [--from S] [--to S]
+//!                [--report-us 8] [--amp-pct 3]
+//!     Follows a FREQ sine through the file, however quiet: per window its
+//!     phase (as a time shift against an ideal sine) and amplitude. A cut,
+//!     repeat or gap in the audio is a step of the phase; a resampling-rate
+//!     change is a bend. Prints every window where the phase leaves the
+//!     line through its neighbours by more than --report-us microseconds
+//!     or the amplitude differs from the median by more than --amp-pct
+//!     percent, a line per minute, and a summary.
 //! wav_analyze xcorr FILE EPOCH OTHER OTHER_EPOCH [--from 2] [--len 0.5]
 //!                [--max-lag-ms 300]
 //!     Cross-correlates (first-differenced) FILE against OTHER on the QPC
@@ -54,6 +63,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         "impulse" => impulse(&wav, rest),
         "phase" => phase(&wav, rest),
         "phaseat" => phaseat(&wav, rest),
+        "track" => track(&wav, rest),
         "xcorr" => xcorr(&wav, rest),
         _ => Err("unknown command".into()),
     }
@@ -386,6 +396,131 @@ fn phase(w: &Wav, rest: &[String]) -> Result<(), Box<dyn Error>> {
         }
     }
     println!("{found} silence runs inside the tone");
+    Ok(())
+}
+
+/// Hann-windowed phase (radians, against absolute sample index) and
+/// amplitude of a sine at `w0` over `range`.
+fn hann_phase(x: &[f64], range: std::ops::Range<usize>, w0: f64) -> Option<(f64, f64)> {
+    let mut re = 0.0;
+    let mut im = 0.0;
+    let mut wsum = 0.0;
+    let len = f(range.len());
+    let start = range.start;
+    for n in range {
+        let v = *x.get(n)?;
+        let h = 0.5 - 0.5 * (2.0 * std::f64::consts::PI * (f(n - start) + 0.5) / len).cos();
+        re += v * h * (w0 * f(n)).cos();
+        im -= v * h * (w0 * f(n)).sin();
+        wsum += h;
+    }
+    Some((im.atan2(re), 2.0 * (re * re + im * im).sqrt() / wsum))
+}
+
+fn track(w: &Wav, rest: &[String]) -> Result<(), Box<dyn Error>> {
+    let freq: f64 = positional(rest).first().ok_or("missing FREQ")?.parse()?;
+    let window_ms: f64 = opt(rest, "--window-ms").map_or(Ok(100.0), |v| v.parse())?;
+    let from: f64 = opt(rest, "--from").map_or(Ok(0.0), |v| v.parse())?;
+    let to: f64 = opt(rest, "--to").map_or(Ok(f64::INFINITY), |v| v.parse())?;
+    let report_us: f64 = opt(rest, "--report-us").map_or(Ok(8.0), |v| v.parse())?;
+    let amp_pct: f64 = opt(rest, "--amp-pct").map_or(Ok(3.0), |v| v.parse())?;
+    let rate = f64::from(w.sample_rate);
+    let w0 = 2.0 * std::f64::consts::PI * freq / rate;
+    let period_us = 1e6 / freq;
+    let x = left(w);
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "window length and CLI ranges are small positive values"
+    )]
+    let (win, first, last) = (
+        ((window_ms / 1000.0 * rate) as usize).max(16),
+        (from.max(0.0) * rate) as usize,
+        (to.min(f(x.len()) / rate) * rate) as usize,
+    );
+    // (start sample, time shift in us (unwrapped), amplitude)
+    let mut pts: Vec<(usize, f64, f64)> = Vec::new();
+    let mut start = first;
+    let mut prev: Option<f64> = None;
+    while start + win <= last.min(x.len()) {
+        if let Some((ph, amp)) = hann_phase(&x, start..start + win, w0) {
+            let mut shift = -ph / (2.0 * std::f64::consts::PI) * period_us;
+            if let Some(p) = prev {
+                while shift - p > period_us / 2.0 {
+                    shift -= period_us;
+                }
+                while shift - p <= -period_us / 2.0 {
+                    shift += period_us;
+                }
+            }
+            prev = Some(shift);
+            pts.push((start, shift, amp));
+        }
+        start += win;
+    }
+    if pts.len() < 3 {
+        return Err("too short".into());
+    }
+    let mut amps: Vec<f64> = pts.iter().map(|p| p.2).collect();
+    amps.sort_by(f64::total_cmp);
+    let median = amps.get(amps.len() / 2).copied().unwrap_or(0.0);
+    println!(
+        "{} windows of {window_ms} ms, tone {freq} Hz at {:.1} dBFS (median, {:.2} LSB)",
+        pts.len(),
+        db(median),
+        median * 32_768.0
+    );
+    let mut events = 0usize;
+    let mut worst = (0.0f64, 0.0f64);
+    let mut worst_amp = (0.0f64, 0.0f64);
+    let mut next_minute = 0.0f64;
+    let t_of = |s: usize| f(s) / rate;
+    for i in 0..pts.len() {
+        let Some(&(s, shift, amp)) = pts.get(i) else {
+            continue;
+        };
+        let t = t_of(s);
+        if t >= next_minute {
+            let base = pts.first().map_or(0.0, |p| p.1);
+            println!(
+                "  t {t:8.1} s: phase {:+10.1} us since start, amplitude {:+.2} % vs median",
+                shift - base,
+                (amp / median - 1.0) * 100.0
+            );
+            next_minute = t + 60.0;
+        }
+        let amp_dev = (amp / median - 1.0) * 100.0;
+        if amp_dev.abs() > worst_amp.0.abs() {
+            worst_amp = (amp_dev, t);
+        }
+        let d2 = match (i.checked_sub(1).and_then(|j| pts.get(j)), pts.get(i + 1)) {
+            (Some(a), Some(b)) => a.1 - 2.0 * shift + b.1,
+            _ => 0.0,
+        };
+        if d2.abs() > worst.0.abs() {
+            worst = (d2, t);
+        }
+        if d2.abs() > report_us || amp_dev.abs() > amp_pct {
+            events += 1;
+            if events <= 60 {
+                println!("EVENT t {t:9.3} s: phase bend {d2:+9.2} us, amplitude {amp_dev:+7.2} %");
+            }
+        }
+    }
+    let (a, b) = (
+        pts.first().copied().unwrap_or((0, 0.0, 0.0)),
+        pts.last().copied().unwrap_or((0, 0.0, 0.0)),
+    );
+    let span = (t_of(b.0) - t_of(a.0)).max(1e-9);
+    println!(
+        "phase moved {:+.1} us over {span:.1} s ({:+.2} ppm); worst bend {:+.2} us at {:.3} s; worst amplitude {:+.2} % at {:.3} s; {events} events",
+        b.1 - a.1,
+        (b.1 - a.1) / span,
+        worst.0,
+        worst.1,
+        worst_amp.0,
+        worst_amp.1
+    );
     Ok(())
 }
 

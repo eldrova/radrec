@@ -1,82 +1,115 @@
-//! The audio pipeline: an endpoint and a process-loopback capture, timeline alignment,
-//! crossfading mixer and AAC encoder, all on one MMCSS "Pro Audio" thread.
+//! The audio pipeline: an endpoint and a process-loopback capture, timeline
+//! alignment, crossfading mixer and AAC encoder, all on one MMCSS "Pro
+//! Audio" thread.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel, sync_channel};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::mpsc::{Sender, channel, sync_channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use rc_core::{AudioCodec, AudioTrackConfig, Epoch, Packet};
-use windows::Win32::Foundation::HANDLE;
-use windows::Win32::System::Threading::WaitForMultipleObjects;
 
-use crate::aac::{AacEncoder, BITRATE, ENCODER_DELAY, FRAME_SAMPLES};
-use crate::dsp::mixer::{Mixer, to_i16};
-use crate::dsp::stamp::StampModel;
-use crate::dsp::xcorr::LagEstimator;
+use crate::aac::{BITRATE, ENCODER_DELAY, FRAME_SAMPLES};
 use crate::error::Error;
-use crate::loopback::{CaptureTarget, LoopbackCapture, LoopbackMode, default_render_device_id};
-use crate::sys::{ComGuard, MfGuard, MmcssGuard, ProcessWatch, qpc_now_ticks, ticks_to_frames};
+use crate::sys::ProcessWatch;
 
+mod engine;
+mod framer;
 mod helpers;
+mod insert;
 mod slot;
 mod types;
 
-use helpers::{diff_mono, f64_from_i64, f64_to_i64, packet_emitter, report_ready};
-use slot::Slot;
+use engine::{Setup, audio_thread};
+
 pub use types::{
-    AudioSource, AudioStats, AudioStatus, Fallback, PcmTap, PipelineOptions, SourceStats,
-    SystemCapture,
+    AudioFault, AudioSource, AudioStats, AudioStatus, Fallback, PcmTap, PipelineOptions,
+    SourceStats, SystemCapture,
 };
 
 const RATE: u32 = rc_core::AUDIO_SAMPLE_RATE;
+const BLOCK: i64 = 1024;
 /// Crossfade length: 30 ms.
 const FADE_FRAMES: i64 = 1_440;
-/// A game capture is faded in this far after it was aligned, so the fade
-/// lands on data placed with the new offset: 10 ms.
-const FADE_IN_MARGIN_FRAMES: f64 = 480.0;
-/// Longest wait for the first alignment before fading the game in anyway
-/// (a silent game cannot be aligned, and there is nothing to misalign).
-const FADE_IN_TIMEOUT: Duration = Duration::from_secs(1);
-/// Game/system cross-correlation window: 4096 frames (85 ms).
-const CAL_WINDOW: usize = 4096;
-/// Largest game/system offset searched: 40 ms.
-const CAL_MAX_LAG: usize = 1920;
-/// Search radius once calibrated: 2 ms.
-const CAL_TRACK_RADIUS: usize = 96;
-/// Minimum normalised correlation for a calibration to count.
-/// 0.12 accepts a game 15 dB below the rest of the system audio; the
-/// peak-uniqueness test in the estimator guards against false peaks.
-const CAL_MIN_RHO: f32 = 0.12;
-/// Calibration attempts: every 100 ms until the first success, then every
-/// 2 s to follow any residual drift.
-const CAL_FIRST_INTERVAL: Duration = Duration::from_millis(100);
-const CAL_TRACK_INTERVAL: Duration = Duration::from_secs(2);
+/// A game capture is faded in this far ahead of "now": 10 ms.
+const FADE_IN_MARGIN_FRAMES: i64 = 480;
+/// Packets a new game capture must have delivered before it is faded in.
+const GAME_START_PACKETS: u64 = 3;
+/// Longest wait for those packets. Process loopback delivers packets even
+/// for a silent process, so a capture that stays empty is broken.
+const GAME_START_TIMEOUT: Duration = Duration::from_secs(1);
+/// How long a game capture that has not been faded in yet is kept after
+/// the request went back to system audio. Requests that flip faster than
+/// a capture can start would otherwise start a new one every time.
+const GAME_LINGER: Duration = Duration::from_millis(500);
+/// A game capture is started this long after an endpoint packet was read,
+/// QPC ticks: 2.5 ms. That moment in the engine's period puts the capture's
+/// audio 15.5 ms before its timestamps, the middle of the range it can be
+/// in, where the endpoint packet it belongs to is unambiguous (see
+/// [`slot::PROCESS_STAMP_OFFSET_FRAMES`]).
+const GAME_START_PHASE_TICKS: i64 = 25_000;
+/// A pass that gets to starting the capture later than this after that
+/// moment leaves it to the next pass: 1.5 ms.
+const GAME_START_SLACK_TICKS: i64 = 15_000;
+/// How long a prepared game capture waits for an endpoint packet to time
+/// its start by. Without one (no output device) it starts anyway.
+const GAME_PREPARE_TIMEOUT: Duration = Duration::from_millis(300);
 /// Ring capacity: 2^15 frames = 683 ms, well above the mix latency.
 const RING_LOG2: u32 = 15;
-/// How long to wait before retrying a failed system capture.
-const SYSTEM_RETRY: Duration = Duration::from_secs(1);
-/// How often to check whether the default render endpoint changed.
+/// Waits before retrying to open the system capture: at once, then backing
+/// off to once a second while there is no usable device.
+const SYSTEM_RETRY_MS: [u64; 7] = [0, 20, 50, 100, 250, 500, 1_000];
+/// How often to check the default render endpoint without having been
+/// notified of a change (a safety net; changes are normally notified).
 const DEVICE_CHECK: Duration = Duration::from_secs(1);
+/// How soon to try again when the new default endpoint cannot be opened
+/// yet.
+const DEVICE_RECHECK: Duration = Duration::from_millis(50);
 /// Longest wait for capture events before the loop runs anyway.
 const WAIT_MS: u32 = 10;
+/// Default distance of the mixer behind real time, ms.
+const DEFAULT_LATENCY_MS: u32 = 150;
+/// Most frames mixed in one pass of the loop: 100 ms. When the mixer is
+/// behind (the thread was held up), it catches up in slices this long and
+/// reads the captures in between: the process-loopback capture loses data
+/// if it is not read for about 30 ms.
+const MIX_SLICE_FRAMES: i64 = 4_800;
+/// The most the mixer catches up by producing silence: 10 s. Beyond that
+/// (the machine slept) the timeline jumps and the application is told; see
+/// [`AudioFault::TimelineDiscontinuity`].
+const MAX_CATCH_UP_FRAMES: i64 = 480_000;
+/// Blocks the encoder holds back, plus the one being filled: the packet
+/// containing a frame is delivered at most this many blocks after the
+/// frame is mixed.
+const ENCODER_HOLD_BLOCKS: i64 = 3;
 
 #[derive(Debug)]
 struct Shared {
     status: AudioStatus,
     stats: AudioStats,
+    fault: Option<AudioFault>,
+}
+
+enum Command {
+    Source {
+        source: AudioSource,
+        /// The process opened when the request was made (game sources).
+        watch: Option<ProcessWatch>,
+    },
 }
 
 /// The running audio pipeline. Dropping it stops capture, flushes the
 /// encoder (the last packets are delivered before `drop` returns) and joins
 /// the thread.
 pub struct AudioPipeline {
-    commands: Sender<AudioSource>,
+    commands: Sender<Command>,
     shared: Arc<Mutex<Shared>>,
+    delivered: Arc<AtomicI64>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     config: AudioTrackConfig,
+    latency_frames: i64,
 }
 
 impl std::fmt::Debug for AudioPipeline {
@@ -89,6 +122,22 @@ impl std::fmt::Debug for AudioPipeline {
 
 type PacketSink = Box<dyn FnMut(Packet) + Send>;
 
+/// Opens the process a game source names, at the moment it is requested.
+/// The open handle keeps the id from being reused, so the capture started
+/// later on the audio thread is of this process or of none.
+fn open_watch(source: AudioSource) -> Option<ProcessWatch> {
+    let AudioSource::Game { pid } = source else {
+        return None;
+    };
+    match ProcessWatch::open(pid) {
+        Ok(w) => Some(w),
+        Err(e) => {
+            tracing::warn!(pid, "cannot open the game process: {e}");
+            None
+        }
+    }
+}
+
 impl AudioPipeline {
     /// Starts capturing system audio, aligned to `epoch`. Every AAC frame is
     /// passed to `on_packet` on the audio thread; keep it short.
@@ -97,12 +146,19 @@ impl AudioPipeline {
     }
 
     /// [`AudioPipeline::start`] with options.
+    ///
+    /// Fails only if the audio thread or the AAC encoder cannot be set up.
+    /// A missing render endpoint is not an error: the stream is silence
+    /// until a device appears.
     pub fn start_with(
         epoch: Epoch,
         options: PipelineOptions,
         on_packet: PacketSink,
     ) -> Result<Self, Error> {
         let initial = options.initial_source.unwrap_or(AudioSource::System);
+        let initial_watch = open_watch(initial);
+        let latency_ms = i64::from(options.latency_ms.unwrap_or(DEFAULT_LATENCY_MS));
+        let latency_frames = latency_ms * i64::from(RATE) / 1000;
         let shared = Arc::new(Mutex::new(Shared {
             status: AudioStatus {
                 requested: initial,
@@ -111,20 +167,28 @@ impl AudioPipeline {
                 generation: 0,
             },
             stats: AudioStats::default(),
+            fault: None,
         }));
+        let delivered = Arc::new(AtomicI64::new(0));
         let stop = Arc::new(AtomicBool::new(false));
         let (cmd_tx, cmd_rx) = channel();
         let (ready_tx, ready_rx) = sync_channel(1);
         let thread = {
             let shared = Arc::clone(&shared);
             let stop = Arc::clone(&stop);
+            let setup = Setup {
+                epoch,
+                options,
+                initial,
+                initial_watch,
+                latency_frames,
+                on_packet,
+                shared,
+                delivered: Arc::clone(&delivered),
+            };
             std::thread::Builder::new()
                 .name("rc-audio".into())
-                .spawn(move || {
-                    audio_thread(
-                        epoch, options, initial, on_packet, cmd_rx, shared, stop, ready_tx,
-                    );
-                })
+                .spawn(move || audio_thread(setup, &cmd_rx, &stop, &ready_tx))
                 .map_err(Error::ThreadStart)?
         };
         let asc: Vec<u8> = match ready_rx.recv() {
@@ -151,18 +215,31 @@ impl AudioPipeline {
         Ok(Self {
             commands: cmd_tx,
             shared,
+            delivered,
             stop,
             thread: Some(thread),
             config,
+            latency_frames,
         })
     }
 
     /// Switches the recorded source with a short crossfade.
+    ///
+    /// For a game source the process is opened here, so the capture is of
+    /// the process that has this id now, even if the id is reused before
+    /// the audio thread acts. If it cannot be opened (no such process), the
+    /// pipeline stays on system audio and reports
+    /// [`Fallback::GameCaptureFailed`].
     pub fn set_source(&self, source: AudioSource) {
+        let watch = open_watch(source);
         if let Ok(mut s) = self.shared.lock() {
             s.status.requested = source;
         }
-        if self.commands.send(source).is_err() {
+        if self
+            .commands
+            .send(Command::Source { source, watch })
+            .is_err()
+        {
             tracing::warn!(?source, "audio thread has exited; source change ignored");
         }
     }
@@ -190,6 +267,42 @@ impl AudioPipeline {
             .unwrap_or_else(PoisonError::into_inner)
             .stats
     }
+
+    /// A condition the application must react to, if there is one.
+    #[must_use]
+    pub fn fault(&self) -> Option<AudioFault> {
+        self.shared
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .fault
+    }
+
+    /// How far the mixer runs behind real time, in frames (150 ms unless
+    /// [`PipelineOptions::latency_ms`] says otherwise). The sound of
+    /// instant `t` is mixed at `t` plus this.
+    #[must_use]
+    pub fn mix_latency_frames(&self) -> u32 {
+        u32::try_from(self.latency_frames).unwrap_or(0)
+    }
+
+    /// Upper bound, in frames, on how long after an instant the packet
+    /// containing its sound has been handed to the callback: the mix
+    /// latency, the encoder's look-ahead and one pass of the audio loop.
+    /// To cut a clip ending at timeline position `p`, wait until
+    /// [`AudioPipeline::delivered_frames`] reaches `p`; that takes at most
+    /// this long after `p` was "now".
+    #[must_use]
+    pub fn delivery_latency_frames(&self) -> u32 {
+        let loop_pass = i64::from(WAIT_MS) * i64::from(RATE) / 1000 * 2;
+        u32::try_from(self.latency_frames + ENCODER_HOLD_BLOCKS * BLOCK + loop_pass).unwrap_or(0)
+    }
+
+    /// The newest timeline position delivered so far: the end `pts` of the
+    /// last packet handed to the callback, in frames since the epoch.
+    #[must_use]
+    pub fn delivered_frames(&self) -> i64 {
+        self.delivered.load(Ordering::Acquire)
+    }
 }
 
 impl Drop for AudioPipeline {
@@ -201,552 +314,16 @@ impl Drop for AudioPipeline {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum GameState {
-    Off,
-    /// Capturing, not yet faded in: waiting for the first alignment
-    /// measurement (or its timeout) so the fade lands on aligned data.
-    Starting(u32),
-    /// Capturing; faded (or fading) in.
-    Running(u32),
-    /// Fading out; the capture is dropped once the fade has been mixed.
-    Leaving(u32),
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-struct Engine {
-    epoch: i64,
-    latency_frames: i64,
-    system: Slot,
-    game: Slot,
-    game_state: GameState,
-    game_watch: Option<ProcessWatch>,
-    /// Game pid that failed or exited; not retried until a new request.
-    failed_pid: Option<u32>,
-    requested: AudioSource,
-    fallback: Option<Fallback>,
-    mixer: Mixer,
-    out_pos: i64,
-    pcm: Vec<i16>,
-    encoder: AacEncoder,
-    frame_index: i64,
-    on_packet: PacketSink,
-    pcm_tap: Option<PcmTap>,
-    shared: Arc<Mutex<Shared>>,
-    stats: AudioStats,
-    generation: u64,
-    last_active: AudioSource,
-    system_retry_at: Option<Instant>,
-    system_capture: SystemCapture,
-    next_device_check: Instant,
-    estimator: LagEstimator,
-    cal_game: Vec<f32>,
-    cal_system: Vec<f32>,
-    /// Whether the current game capture has been aligned at least once.
-    calibrated: bool,
-    next_calibration: Instant,
-    fade_in_deadline: Instant,
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "thread entry point; the arguments are moved in once"
-)]
-fn audio_thread(
-    epoch: Epoch,
-    options: PipelineOptions,
-    initial: AudioSource,
-    on_packet: PacketSink,
-    commands: Receiver<AudioSource>,
-    shared: Arc<Mutex<Shared>>,
-    stop: Arc<AtomicBool>,
-    ready: std::sync::mpsc::SyncSender<Result<Vec<u8>, Error>>,
-) {
-    let _mmcss = MmcssGuard::register();
-    let com = match ComGuard::new() {
-        Ok(c) => c,
-        Err(e) => {
-            report_ready(&ready, Err(e));
-            return;
-        }
-    };
-    let mf = match MfGuard::new() {
-        Ok(m) => m,
-        Err(e) => {
-            report_ready(&ready, Err(e));
-            return;
-        }
-    };
-    let mut engine = match Engine::new(epoch, options, initial, on_packet, shared) {
-        Ok(e) => e,
-        Err(e) => {
-            report_ready(&ready, Err(e));
-            return;
-        }
-    };
-    report_ready(&ready, Ok(engine.encoder.audio_specific_config().to_vec()));
-    engine.run(&commands, &stop);
-    drop(engine);
-    drop(mf);
-    drop(com);
-}
-
-impl Engine {
-    fn new(
-        epoch: Epoch,
-        options: PipelineOptions,
-        initial: AudioSource,
-        on_packet: PacketSink,
-        shared: Arc<Mutex<Shared>>,
-    ) -> Result<Self, Error> {
-        let encoder = AacEncoder::new()?;
-        let mut system = Slot::new();
-        let mut game = Slot::new();
-        game.stamps = Some(StampModel::default());
-        let system_capture = options.system_capture;
-        system.install(LoopbackCapture::start(system_capture.target())?);
-        let latency_ms = i64::from(options.latency_ms.unwrap_or(150));
-        Ok(Self {
-            epoch: epoch.qpc_ticks,
-            latency_frames: latency_ms * i64::from(RATE) / 1000,
-            system,
-            game,
-            game_state: GameState::Off,
-            game_watch: None,
-            failed_pid: None,
-            requested: initial,
-            fallback: None,
-            mixer: Mixer::new(),
-            out_pos: 0,
-            pcm: Vec::with_capacity(FRAME_SAMPLES * 2),
-            encoder,
-            frame_index: 0,
-            on_packet,
-            pcm_tap: options.pcm_tap,
-            shared,
-            stats: AudioStats::default(),
-            generation: 0,
-            last_active: AudioSource::System,
-            system_retry_at: None,
-            system_capture,
-            next_device_check: Instant::now() + DEVICE_CHECK,
-            estimator: LagEstimator::new(),
-            cal_game: Vec::with_capacity(CAL_WINDOW),
-            cal_system: Vec::with_capacity(CAL_WINDOW + 2 * CAL_MAX_LAG),
-            calibrated: false,
-            next_calibration: Instant::now(),
-            fade_in_deadline: Instant::now(),
-        })
-    }
-
-    fn now_frames(&self) -> f64 {
-        ticks_to_frames(qpc_now_ticks() - self.epoch, RATE)
-    }
-
-    fn run(&mut self, commands: &Receiver<AudioSource>, stop: &AtomicBool) {
-        loop {
-            self.wait();
-            while let Ok(src) = commands.try_recv() {
-                if src != self.requested {
-                    self.stats.source_switches += 1;
-                }
-                self.requested = src;
-                self.failed_pid = None;
-                if matches!(src, AudioSource::System) {
-                    self.fallback = None;
-                }
-            }
-            self.pump_system();
-            self.feed_drift_forward();
-            self.pump_game();
-            self.calibrate_game();
-            self.reconcile();
-            let stopping = stop.load(Ordering::Acquire);
-            self.mix_until(self.now_frames() - f64_from_i64(self.latency_frames));
-            self.publish();
-            if stopping {
-                break;
-            }
-        }
-        self.finish();
-    }
-
-    fn wait(&self) {
-        let mut handles: [HANDLE; 2] = [HANDLE::default(); 2];
-        let mut n = 0;
-        for slot in [&self.system, &self.game] {
-            if let Some(c) = &slot.capture
-                && let Some(h) = handles.get_mut(n)
-            {
-                *h = c.event();
-                n += 1;
-            }
-        }
-        match handles.get(..n) {
-            Some(hs) if !hs.is_empty() => {
-                // SAFETY: the handles are owned by captures that outlive this
-                // call (they are only dropped by this thread).
-                let _ = unsafe { WaitForMultipleObjects(hs, false, WAIT_MS) };
-            }
-            _ => std::thread::sleep(Duration::from_millis(u64::from(WAIT_MS))),
-        }
-    }
-
-    /// Drops the endpoint capture if the default render device changed, so
-    /// the next pump re-opens it on the new device.
-    fn check_default_device(&mut self) {
-        if self.system_capture != SystemCapture::DefaultEndpoint
-            || Instant::now() < self.next_device_check
-        {
-            return;
-        }
-        self.next_device_check = Instant::now() + DEVICE_CHECK;
-        let Some(current) = self
-            .system
-            .capture
-            .as_ref()
-            .and_then(LoopbackCapture::device_id)
-        else {
-            return;
-        };
-        match default_render_device_id() {
-            Ok(id) if id != current => {
-                tracing::info!(old = current, new = id, "default render device changed");
-                self.system.capture = None;
-                self.system_retry_at = None;
-                self.stats.device_changes += 1;
-            }
-            Ok(_) => {}
-            Err(e) => tracing::warn!("cannot query the default render device: {e}"),
-        }
-    }
-
-    fn pump_system(&mut self) {
-        self.check_default_device();
-        if self.system.capture.is_none() {
-            let due = self.system_retry_at.is_none_or(|t| Instant::now() >= t);
-            if !due {
-                return;
-            }
-            match LoopbackCapture::start(self.system_capture.target()) {
-                Ok(c) => {
-                    tracing::info!("system capture restarted");
-                    self.system.install(c);
-                    self.system_retry_at = None;
-                }
-                Err(e) => {
-                    tracing::warn!("system capture restart failed: {e}");
-                    self.system_retry_at = Some(Instant::now() + SYSTEM_RETRY);
-                    return;
-                }
-            }
-        }
-        if let Err(e) = self.system.pump(self.epoch) {
-            tracing::warn!("system capture failed: {e}");
-            self.system.capture = None;
-            self.system_retry_at = Some(Instant::now() + SYSTEM_RETRY);
-        }
-    }
-
-    fn pump_game(&mut self) {
-        let pid = match self.game_state {
-            GameState::Starting(p) | GameState::Running(p) | GameState::Leaving(p) => p,
-            GameState::Off => return,
-        };
-        let result = self.game.pump(self.epoch);
-        if let Err(e) = result {
-            tracing::warn!(pid, "game capture failed: {e}");
-            self.game.capture = None;
-            self.fall_back(Fallback::GameCaptureLost { pid });
-            return;
-        }
-        if matches!(
-            self.game_state,
-            GameState::Running(_) | GameState::Starting(_)
-        ) && self
-            .game_watch
-            .as_ref()
-            .is_some_and(ProcessWatch::has_exited)
-        {
-            tracing::info!(pid, "game process exited; falling back to system audio");
-            self.fall_back(Fallback::GameExited { pid });
-        }
-    }
-
-    /// Fades back to system audio as early as the game's data ends.
-    fn fall_back(&mut self, reason: Fallback) {
-        let pid = match reason {
-            Fallback::GameCaptureFailed { pid }
-            | Fallback::GameCaptureLost { pid }
-            | Fallback::GameExited { pid } => pid,
-        };
-        self.fallback = Some(reason);
-        self.failed_pid = Some(pid);
-        match self.game_state {
-            GameState::Running(p) => {
-                let data_end = self.game.aligner.write_pos().unwrap_or(self.out_pos);
-                let now = f64_to_i64(self.now_frames());
-                let at = data_end.min(now).max(self.out_pos);
-                self.mixer.fade_game(at, 0.0, FADE_FRAMES);
-                self.game_state = GameState::Leaving(p);
-            }
-            GameState::Starting(_) => self.retire_game(),
-            GameState::Leaving(_) | GameState::Off => {}
-        }
-    }
-
-    /// The endpoint capture's timestamps follow the device clock, so its
-    /// aligner learns the device drift; process-loopback timestamps do not,
-    /// so the game stream borrows it.
-    fn feed_drift_forward(&mut self) {
-        if self.system_capture != SystemCapture::DefaultEndpoint {
-            return;
-        }
-        let ppm = self.system.aligner.stats().correction_ppm;
-        if let Some(m) = self.game.stamps.as_mut() {
-            m.set_rate_ppm(ppm);
-        }
-        self.stats.game_rate_ppm = ppm;
-    }
-
-    /// Measures where the game's sound sits in the system stream and moves
-    /// the game timestamps onto it.
-    fn calibrate_game(&mut self) {
-        if self.system_capture != SystemCapture::DefaultEndpoint
-            || self.game.capture.is_none()
-            || Instant::now() < self.next_calibration
-        {
-            return;
-        }
-        self.next_calibration = Instant::now()
-            + if self.calibrated {
-                CAL_TRACK_INTERVAL
-            } else {
-                CAL_FIRST_INTERVAL
-            };
-        let (Some(sys_end), Some(game_end)) = (
-            self.system.aligner.write_pos(),
-            self.game.aligner.write_pos(),
-        ) else {
-            return;
-        };
-        let lag = i64::try_from(CAL_MAX_LAG).unwrap_or(0);
-        let window = i64::try_from(CAL_WINDOW).unwrap_or(0);
-        let end = (sys_end - lag).min(game_end) - 16;
-        let start = end - window;
-        if start < 0 {
-            return;
-        }
-        // Mono, first-differenced: the difference whitens the spectrum so
-        // broadband detail, which has a unique correlation peak, outweighs
-        // bass and held tones, which correlate equally at every period.
-        if !diff_mono(&self.game.ring, start..end, &mut self.cal_game)
-            || !diff_mono(
-                &self.system.ring,
-                start - lag..end + lag,
-                &mut self.cal_system,
-            )
-        {
-            return;
-        }
-        let hint = self.calibrated.then_some((0.0, CAL_TRACK_RADIUS));
-        let Some(est) = self.estimator.estimate(
-            &self.cal_game,
-            &self.cal_system,
-            CAL_MAX_LAG,
-            hint,
-            CAL_MIN_RHO,
-        ) else {
-            return;
-        };
-        // The measured lag is of where the samples were placed. The aligner
-        // is still steering towards the stamps by its residual error (it
-        // places packets `filtered_error` frames early), so only the rest is
-        // a stamp offset error. Correcting the full lag would count the
-        // residual twice and make the two loops oscillate.
-        let correction = est.lag - self.game.aligner.stats().filtered_error;
-        if let Some(m) = self.game.stamps.as_mut() {
-            m.adjust_offset(correction);
-            self.stats.game_offset_ms = m.offset() / 48.0;
-        }
-        if !self.calibrated {
-            tracing::info!(
-                lag_ms = est.lag / 48.0,
-                rho = est.rho,
-                "game stream aligned"
-            );
-        }
-        self.calibrated = true;
-        self.stats.calibrations += 1;
-        self.stats.last_calibration_lag_ms = est.lag / 48.0;
-        self.stats.last_calibration_rho = est.rho;
-    }
-
-    fn fade_pos_now(&self) -> i64 {
-        f64_to_i64(self.now_frames()).max(self.out_pos)
-    }
-
-    fn reconcile(&mut self) {
-        // Retire a faded-out game capture once the fade has been mixed.
-        if let GameState::Leaving(_) = self.game_state {
-            let ramp = self.mixer.game_ramp();
-            if ramp.target() == 0.0 && ramp.settled_at(self.out_pos) {
-                self.retire_game();
-            }
-        }
-        // Fade a new capture in once it is aligned (or alignment timed out).
-        if let GameState::Starting(p) = self.game_state
-            && self.requested == (AudioSource::Game { pid: p })
-            && (self.calibrated || Instant::now() >= self.fade_in_deadline)
-        {
-            if !self.calibrated {
-                tracing::info!(
-                    pid = p,
-                    "game not aligned yet (silent?); fading in unaligned"
-                );
-            }
-            let at = f64_to_i64(self.now_frames() + FADE_IN_MARGIN_FRAMES).max(self.out_pos);
-            self.mixer.fade_game(at, 1.0, FADE_FRAMES);
-            self.game_state = GameState::Running(p);
-        }
-        match (self.requested, self.game_state) {
-            (AudioSource::System, GameState::Starting(_)) => self.retire_game(),
-            (AudioSource::Game { pid }, GameState::Starting(p)) if p != pid => self.retire_game(),
-            (AudioSource::System, GameState::Running(p)) => {
-                self.mixer.fade_game(self.fade_pos_now(), 0.0, FADE_FRAMES);
-                self.game_state = GameState::Leaving(p);
-            }
-            (AudioSource::Game { pid }, GameState::Running(p)) if p != pid => {
-                self.mixer.fade_game(self.fade_pos_now(), 0.0, FADE_FRAMES);
-                self.game_state = GameState::Leaving(p);
-            }
-            (AudioSource::Game { pid }, GameState::Leaving(p))
-                if p == pid && self.failed_pid != Some(pid) && self.game.capture.is_some() =>
-            {
-                self.mixer.fade_game(self.fade_pos_now(), 1.0, FADE_FRAMES);
-                self.game_state = GameState::Running(p);
-            }
-            (AudioSource::Game { pid }, GameState::Off) if self.failed_pid != Some(pid) => {
-                self.start_game(pid);
-            }
-            _ => {}
-        }
-    }
-
-    /// Drops the game capture (it must be silent in the mix by now).
-    fn retire_game(&mut self) {
-        self.game.capture = None;
-        self.game.ring.clear();
-        self.game_watch = None;
-        self.game_state = GameState::Off;
-    }
-
-    fn start_game(&mut self, pid: u32) {
-        match LoopbackCapture::start(CaptureTarget::Process {
-            pid,
-            mode: LoopbackMode::IncludeTree,
-        }) {
-            Ok(c) => {
-                self.game.install(c);
-                self.calibrated = false;
-                self.next_calibration = Instant::now();
-                self.game_watch = match ProcessWatch::open(pid) {
-                    Ok(w) => Some(w),
-                    Err(e) => {
-                        tracing::warn!(pid, "cannot watch game process: {e}");
-                        None
-                    }
-                };
-                self.fade_in_deadline = Instant::now() + FADE_IN_TIMEOUT;
-                self.game_state = GameState::Starting(pid);
-                self.fallback = None;
-                tracing::info!(pid, "game capture started");
-            }
-            Err(e) => {
-                tracing::warn!(pid, "game capture failed to start: {e}");
-                self.fallback = Some(Fallback::GameCaptureFailed { pid });
-                self.failed_pid = Some(pid);
-            }
-        }
-    }
-
-    fn mix_until(&mut self, target: f64) {
-        let target = f64_to_i64(target.floor());
-        while self.out_pos < target {
-            let k = self.out_pos;
-            let s = self.system.ring.read(k);
-            let g = self.game.ring.read(k);
-            let gain = self.mixer.game_ramp().at(k);
-            if s.is_none() && gain < 1.0 {
-                self.stats.silent_mix_frames_system += 1;
-            }
-            if g.is_none() && gain > 0.0 {
-                self.stats.silent_mix_frames_game += 1;
-            }
-            let f = self.mixer.mix(k, s, g);
-            self.pcm.push(to_i16(f[0]));
-            self.pcm.push(to_i16(f[1]));
-            self.out_pos += 1;
-            if self.pcm.len() == FRAME_SAMPLES * 2 {
-                self.encode_block();
-            }
-        }
-        self.stats.frames_out = self.out_pos;
-        self.stats.qpc_frames = f64_from_i64(target + self.latency_frames);
-    }
-
-    fn encode_block(&mut self) {
-        if let Some(tap) = self.pcm_tap.as_mut() {
-            tap(&self.pcm);
-        }
-        let mut emit = packet_emitter(
-            &mut self.on_packet,
-            &mut self.frame_index,
-            &mut self.stats.packets_out,
+    #[test]
+    fn delivery_bound_covers_latency_encoder_and_loop() {
+        // 150 ms + three blocks + two loop passes.
+        assert_eq!(
+            i64::from(DEFAULT_LATENCY_MS) * 48 + ENCODER_HOLD_BLOCKS * BLOCK + 960,
+            11_232
         );
-        if let Err(e) = self.encoder.encode(&self.pcm, &mut emit) {
-            tracing::error!("AAC encode failed: {e}");
-        }
-        self.pcm.clear();
-    }
-
-    fn finish(&mut self) {
-        if !self.pcm.is_empty() {
-            // Pad the last partial frame with silence.
-            self.pcm.resize(FRAME_SAMPLES * 2, 0);
-            self.encode_block();
-        }
-        {
-            let mut emit = packet_emitter(
-                &mut self.on_packet,
-                &mut self.frame_index,
-                &mut self.stats.packets_out,
-            );
-            if let Err(e) = self.encoder.drain(&mut emit) {
-                tracing::error!("AAC drain failed: {e}");
-            }
-        }
-        self.publish();
-    }
-
-    fn active(&self) -> AudioSource {
-        match self.game_state {
-            GameState::Running(pid) => AudioSource::Game { pid },
-            GameState::Starting(_) | GameState::Leaving(_) | GameState::Off => AudioSource::System,
-        }
-    }
-
-    fn publish(&mut self) {
-        self.stats.system = self.system.stats;
-        self.stats.game = self.game.stats;
-        let active = self.active();
-        let mut shared = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
-        if active != self.last_active || shared.status.fallback != self.fallback {
-            self.generation += 1;
-            self.last_active = active;
-        }
-        shared.status.active = active;
-        shared.status.fallback = self.fallback;
-        shared.status.generation = self.generation;
-        shared.stats = self.stats;
     }
 }

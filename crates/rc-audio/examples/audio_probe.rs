@@ -8,6 +8,10 @@
 //!             [--self-tone FREQ]       # play a tone from this process too
 //!             [--system-exclude]       # system = exclude-tree process loopback
 //!                                      # instead of default-endpoint loopback
+//!             [--epoch-age-s S]        # start with an epoch S seconds in the past
+//!             [--stall-at S --stall-s D]  # block the packet callback (and so the
+//!                                      # audio thread) for D seconds at S seconds
+//!             [--panic-at S]           # panic in the packet callback at S seconds
 //! audio_probe --impulse [--name impulse]   # encoder delay test, no capture
 //! ```
 //!
@@ -24,7 +28,7 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
 
@@ -46,6 +50,10 @@ struct Args {
     self_tone: Option<f64>,
     impulse: bool,
     system_capture: rc_audio::SystemCapture,
+    epoch_age_s: f64,
+    stall_at: Option<f64>,
+    stall_s: f64,
+    panic_at: Option<f64>,
 }
 
 fn parse() -> Result<Args, Box<dyn Error>> {
@@ -60,6 +68,10 @@ fn parse() -> Result<Args, Box<dyn Error>> {
         self_tone: None,
         impulse: false,
         system_capture: rc_audio::SystemCapture::DefaultEndpoint,
+        epoch_age_s: 0.0,
+        stall_at: None,
+        stall_s: 12.0,
+        panic_at: None,
     };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut it = args.iter();
@@ -84,6 +96,10 @@ fn parse() -> Result<Args, Box<dyn Error>> {
             "--toggle-ms" => a.toggle_ms = Some(val()?.parse()?),
             "--self-tone" => a.self_tone = Some(val()?.parse()?),
             "--impulse" => a.impulse = true,
+            "--epoch-age-s" => a.epoch_age_s = val()?.parse()?,
+            "--stall-at" => a.stall_at = Some(val()?.parse()?),
+            "--stall-s" => a.stall_s = val()?.parse()?,
+            "--panic-at" => a.panic_at = Some(val()?.parse()?),
             "--system-exclude" => a.system_capture = rc_audio::SystemCapture::ExcludeSelf,
             other => return Err(format!("unknown argument {other}").into()),
         }
@@ -188,6 +204,7 @@ fn record(args: &Args) -> Result<(), Box<dyn Error>> {
                 click_db: -12.0,
                 noise: false,
                 noise_db: None,
+                silent_for: 0.0,
             };
             if let Err(e) = tone::play(cfg, &stop, |c| {
                 println!("SELF_CLICK frame={} qpc={}", c.frame, c.qpc);
@@ -197,8 +214,12 @@ fn record(args: &Args) -> Result<(), Box<dyn Error>> {
         })
     });
 
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "a test option of a few seconds or hours in ticks"
+    )]
     let epoch = Epoch {
-        qpc_ticks: qpc_now_ticks(),
+        qpc_ticks: qpc_now_ticks() - (args.epoch_age_s * 1e7) as i64,
     };
     println!("EPOCH {}", epoch.qpc_ticks);
 
@@ -212,6 +233,7 @@ fn record(args: &Args) -> Result<(), Box<dyn Error>> {
     } else {
         None
     };
+    let worst_delivery = Arc::new(AtomicI64::new(0));
     let pipeline = AudioPipeline::start_with(
         epoch,
         PipelineOptions {
@@ -220,10 +242,38 @@ fn record(args: &Args) -> Result<(), Box<dyn Error>> {
             initial_source: Some(args.source),
             system_capture: args.system_capture,
         },
-        Box::new(move |p| {
-            let _ = pkt_tx.send(p);
+        Box::new({
+            let worst = Arc::clone(&worst_delivery);
+            let (mut stall_at, stall_s, mut panic_at) =
+                (args.stall_at, args.stall_s, args.panic_at);
+            move |p| {
+                let t = start.elapsed().as_secs_f64();
+                if stall_at.is_some_and(|s| t >= s) {
+                    stall_at = None;
+                    println!("[{t:8.3}] STALL: blocking the audio thread for {stall_s} s");
+                    std::thread::sleep(Duration::from_secs_f64(stall_s));
+                    return;
+                }
+                if panic_at.is_some_and(|s| t >= s) {
+                    panic_at = None;
+                    #[expect(clippy::panic, reason = "what the option is for")]
+                    {
+                        panic!("test panic in the packet callback");
+                    }
+                }
+                // How long after its last sample's instant the packet
+                // arrives, in frames.
+                let now = (qpc_now_ticks() - epoch.qpc_ticks) * 48 / 10_000;
+                worst.fetch_max(now - p.end_pts(), Ordering::Relaxed);
+                let _ = pkt_tx.send(p);
+            }
         }),
     )?;
+    println!(
+        "mix latency {} frames, delivery latency bound {} frames",
+        pipeline.mix_latency_frames(),
+        pipeline.delivery_latency_frames()
+    );
     let config = pipeline.track_config();
     let AudioCodec::AacLc {
         audio_specific_config,
@@ -246,7 +296,12 @@ fn record(args: &Args) -> Result<(), Box<dyn Error>> {
         let mut next_pts = 0i64;
         for p in pkt_rx {
             if p.pts != next_pts || p.duration != 1024 || !p.is_sync() {
-                eprintln!("packet sequence error: pts {} expected {next_pts}", p.pts);
+                // Not an error in itself: blocks the encoder could not
+                // take and timeline jumps leave holes.
+                println!(
+                    "PTS HOLE: pts {} after a packet ending at {next_pts}",
+                    p.pts
+                );
             }
             next_pts = p.end_pts();
             let h = info
@@ -279,7 +334,8 @@ fn record(args: &Args) -> Result<(), Box<dyn Error>> {
         "t_s,frames_out,qpc_frames,packets_out,switches,active,fallback,\
          sys_packets,sys_input_frames,sys_resyncs,sys_gap_frames,sys_err,sys_err_filt,sys_corr_ppm,sys_rate_ppm,sys_lat_ms,sys_lat_min,sys_lat_max,sys_silent,sys_devjumps,sys_tserr,\
          game_packets,game_input_frames,game_resyncs,game_gap_frames,game_err,game_err_filt,game_corr_ppm,game_rate_ppm,game_lat_ms,game_silent,game_starts,\
-         silent_mix_sys,silent_mix_game,calibrations,game_offset_ms,last_cal_lag_ms,last_cal_rho,game_ff_ppm"
+         silent_mix_sys,silent_mix_game,calibrations,game_offset_ms,last_cal_lag_ms,last_cal_rho,game_ff_ppm,\
+         sys_overlap,game_overlap,game_lat_min,game_lat_max,game_lat_win,game_after_pos_ms,sys_after_pos_ms,sys_lat_win,game_devjumps,game_disc,sys_disc,delivered,game_lead_ms,game_removed,game_forced"
     )?;
 
     let deadline = Duration::from_secs_f64(args.seconds);
@@ -287,6 +343,7 @@ fn record(args: &Args) -> Result<(), Box<dyn Error>> {
     let mut next_toggle = args.toggle_ms.map(Duration::from_millis);
     let mut on_game = matches!(args.source, AudioSource::Game { .. });
     let mut last_status = pipeline.status();
+    let mut last_fault = pipeline.fault();
     println!("[{:8.3}] status {last_status:?}", ts());
     while start.elapsed() < deadline {
         std::thread::sleep(Duration::from_millis(5));
@@ -309,6 +366,11 @@ fn record(args: &Args) -> Result<(), Box<dyn Error>> {
             println!("[{:8.3}] status {status:?}", ts());
             last_status = status;
         }
+        let fault = pipeline.fault();
+        if fault != last_fault {
+            println!("[{:8.3}] FAULT {fault:?}", ts());
+            last_fault = fault;
+        }
         if el >= next_stats {
             next_stats += Duration::from_millis(args.stats_ms);
             let s = pipeline.stats();
@@ -318,15 +380,22 @@ fn record(args: &Args) -> Result<(), Box<dyn Error>> {
     }
     let final_stats = pipeline.stats();
     let final_status = pipeline.status();
+    let final_fault = pipeline.fault();
+    let bound = pipeline.delivery_latency_frames();
+    let delivered = pipeline.delivered_frames();
     drop(pipeline);
-    self_tone_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    self_tone_stop.store(true, Ordering::Relaxed);
     if let Some(t) = self_tone {
         let _ = t.join();
     }
     csv.flush()?;
     let (packets, end_pts) = aac_writer.join().map_err(|_| "aac writer panicked")??;
     print_stats(ts(), &final_stats);
-    println!("final status {final_status:?}");
+    println!("final status {final_status:?}, fault {final_fault:?}");
+    println!(
+        "delivered up to frame {delivered} before stop; worst delivery latency {} frames (bound {bound})",
+        worst_delivery.load(Ordering::Relaxed)
+    );
     println!("packets written {packets}, end pts {end_pts}");
     if let Some(w) = wav_writer {
         let frames = w.join().map_err(|_| "wav writer panicked")??;
@@ -339,7 +408,7 @@ fn print_stats(t: f64, s: &AudioStats) {
     let sy = &s.system;
     let g = &s.game;
     println!(
-        "[{t:8.3}] out {} (qpc-latency {:.0}, diff {:+.0}) pkts {} sw {} | SYS pk {} in {} rs {} gap {} err {:+.1}/{:+.2} corr {:+.1}ppm rate {:+.1}ppm lat {:.1}ms [{:.1},{:.1}] silent {} devjump {} | GAME pk {} in {} rs {} gap {} err {:+.1}/{:+.2} corr {:+.1} rate {:+.1} lat {:.1} starts {} | silent-mix sys {} game {} | cal {} off {:+.3}ms last {:+.3}ms rho {:.2} ff {:+.1}ppm devchg {}",
+        "[{t:8.3}] out {} (qpc-latency {:.0}, diff {:+.0}) pkts {} sw {} | SYS pk {} in {} rs {} gap {} err {:+.1}/{:+.2} corr {:+.1}ppm rate {:+.1}ppm lat {:.1}ms [{:.1},{:.1}] silent {} devjump {} | GAME pk {} in {} rs {} gap {} err {:+.1}/{:+.2} corr {:+.1} rate {:+.1} lat {:.1} starts {} | silent-mix sys {} game {} | cal {} off {:+.3}ms last {:+.3}ms rho {:.2} ff {:+.1}ppm devchg {} | ovl sys {} game {} drop {}/{} tbreak {} enc err {} restart {} lost {} | game lat [{:.1},{:.1}] win {:.2} after-pos {:+.1}ms sys after-pos {:+.1}ms | lead {:+.2}ms removed {} forced {}",
         s.frames_out,
         s.qpc_frames,
         f64_from(s.frames_out) - s.qpc_frames,
@@ -376,6 +445,22 @@ fn print_stats(t: f64, s: &AudioStats) {
         s.last_calibration_rho,
         s.game_rate_ppm,
         s.device_changes,
+        sy.align.overlap_frames,
+        g.align.overlap_frames,
+        sy.dropped_packets,
+        g.dropped_packets,
+        s.timeline_breaks,
+        s.encoder_errors,
+        s.encoder_restarts,
+        s.dropped_blocks,
+        g.read_latency_ms_min,
+        g.read_latency_ms_max,
+        g.read_latency_ms_window_min,
+        g.read_after_position_ms,
+        sy.read_after_position_ms,
+        g.stamp_lead_ms,
+        g.removed_frames,
+        g.forced_skips,
     );
 }
 
@@ -393,7 +478,7 @@ fn write_csv(
     };
     writeln!(
         w,
-        "{t:.3},{},{:.1},{},{},{active},{},{},{},{},{},{:.2},{:.3},{:.3},{:.3},{:.2},{:.2},{:.2},{},{},{},{},{},{},{},{:.2},{:.3},{:.3},{:.3},{:.2},{},{},{},{},{},{:.4},{:.4},{:.3},{:.2}",
+        "{t:.3},{},{:.1},{},{},{active},{},{},{},{},{},{:.2},{:.3},{:.3},{:.3},{:.2},{:.2},{:.2},{},{},{},{},{},{},{},{:.2},{:.3},{:.3},{:.3},{:.2},{},{},{},{},{},{:.4},{:.4},{:.3},{:.2},{},{},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{},{},{},{},{:.3},{},{}",
         s.frames_out,
         s.qpc_frames,
         s.packets_out,
@@ -433,6 +518,21 @@ fn write_csv(
         s.last_calibration_lag_ms,
         s.last_calibration_rho,
         s.game_rate_ppm,
+        sy.align.overlap_frames,
+        g.align.overlap_frames,
+        g.read_latency_ms_min,
+        g.read_latency_ms_max,
+        g.read_latency_ms_window_min,
+        g.read_after_position_ms,
+        sy.read_after_position_ms,
+        sy.read_latency_ms_window_min,
+        g.device_position_jumps,
+        g.discontinuity_flags,
+        sy.discontinuity_flags,
+        s.delivered_frames,
+        g.stamp_lead_ms,
+        g.removed_frames,
+        g.forced_skips,
     )
 }
 

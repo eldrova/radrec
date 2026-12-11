@@ -34,6 +34,9 @@ pub struct ToneConfig {
     pub noise: bool,
     /// White noise at this peak level (dBFS) added to the sine.
     pub noise_db: Option<f64>,
+    /// Seconds of digital silence before the sound starts (the stream is
+    /// open and running all the while). Clicks before that are skipped.
+    pub silent_for: f64,
 }
 
 /// A click that has been played.
@@ -108,11 +111,14 @@ pub fn play(
     let rate = f64::from(RATE);
     let total = (cfg.seconds * rate).round();
     let fade = 0.010 * rate;
+    let onset = cfg.silent_for * rate;
     let mut clicks: Vec<u64> = Vec::new();
     if let Some((first, period)) = cfg.clicks {
         let mut t = first;
         while t < cfg.seconds - 0.05 {
-            clicks.push(to_u64((t * rate).round()));
+            if t >= cfg.silent_for {
+                clicks.push(to_u64((t * rate).round()));
+            }
             t += period;
         }
     }
@@ -139,7 +145,7 @@ pub fn play(
                 let out = std::slice::from_raw_parts_mut(p.cast::<f32>(), len);
                 for o in out.as_chunks_mut::<2>().0 {
                     let f = to_f64(frame);
-                    let env = (f / fade).min((total - f) / fade).clamp(0.0, 1.0);
+                    let env = ((f - onset) / fade).min((total - f) / fade).clamp(0.0, 1.0);
                     let mut s = if frame < total_frames {
                         seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                         let white = f64::from(seed >> 8) / f64::from(1u32 << 23) - 1.0;
