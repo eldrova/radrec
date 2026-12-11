@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! fake_game [--windowed] [--load N] [--fps N] [--seconds N] [--title T]
-//!           [--audio] [--minimize-after N]
+//!           [--audio] [--minimize-after N] [--display N]
 //! fake_game --role launcher [--launcher-exits] [same options]
 //!     spawns `--role game` (window, no sound) and `--role audio` (sound,
 //!     no window) as siblings, like a launcher whose game plays sound from
@@ -14,6 +14,8 @@
 //!
 //! `--load` is the pixel-shader loop count per pixel (default 64; 0 just
 //! clears). `--fps` caps the frame rate (default: presents with vsync).
+//! `--display N` opens the window on `\\.\DISPLAYN` (fullscreen covers that
+//! monitor) instead of the primary monitor.
 
 #![expect(
     unsafe_code,
@@ -22,7 +24,7 @@
 
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_SHADER_MACRO, ID3DBlob,
@@ -39,6 +41,9 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_PRESENT, DXGI_SWAP_CHAIN_DESC, DXGI_SWAP_EFFECT_FLIP_DISCARD,
     DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGISwapChain,
 };
+use windows::Win32::Graphics::Gdi::{
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
+};
 use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_LOOP, SND_MEMORY, SND_PURGE};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
@@ -50,7 +55,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SM_CXSCREEN, SM_CYSCREEN, SW_MINIMIZE, ShowWindow, TranslateMessage, WINDOW_EX_STYLE,
     WM_DESTROY, WM_QUIT, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
 };
-use windows::core::{HSTRING, PCSTR, PCWSTR, s, w};
+use windows::core::{BOOL, HSTRING, PCSTR, PCWSTR, s, w};
 
 #[derive(Clone)]
 struct Opts {
@@ -62,6 +67,7 @@ struct Opts {
     title: String,
     audio: bool,
     minimize_after: Option<u64>,
+    display: Option<u32>,
     launcher_exits: bool,
     passthrough: Vec<String>,
 }
@@ -76,6 +82,7 @@ fn parse() -> Opts {
         title: "Fake Game".into(),
         audio: false,
         minimize_after: None,
+        display: None,
         launcher_exits: false,
         passthrough: Vec::new(),
     };
@@ -113,6 +120,11 @@ fn parse() -> Opts {
                 let v = next();
                 o.minimize_after = v.parse().ok();
                 o.passthrough.extend(["--minimize-after".into(), v]);
+            }
+            "--display" => {
+                let v = next();
+                o.display = v.parse().ok();
+                o.passthrough.extend(["--display".into(), v]);
             }
             "--launcher-exits" => o.launcher_exits = true,
             other => {
@@ -233,6 +245,48 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
+/// The rectangle of the monitor named `\\.\DISPLAY<number>`.
+fn display_rect(number: u32) -> Option<RECT> {
+    // SAFETY: only `display_rect` passes this to EnumDisplayMonitors, with
+    // an LPARAM holding a `&mut Vec<(String, RECT)>` that outlives the call.
+    unsafe extern "system" fn each(
+        monitor: HMONITOR,
+        _dc: HDC,
+        _clip: *mut RECT,
+        lparam: LPARAM,
+    ) -> BOOL {
+        // SAFETY: `lparam` is the `&mut Vec` passed by `display_rect`.
+        let found = unsafe { &mut *(lparam.0 as *mut Vec<(String, RECT)>) };
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = u32::try_from(std::mem::size_of::<MONITORINFOEXW>()).unwrap_or(0);
+        // SAFETY: `info` is a MONITORINFOEXW with cbSize set, passed as
+        // the MONITORINFO it starts with.
+        let ok = unsafe { GetMonitorInfoW(monitor, (&raw mut info).cast::<MONITORINFO>()) };
+        if ok.as_bool() {
+            let len = info.szDevice.iter().position(|&c| c == 0).unwrap_or(0);
+            let name = String::from_utf16_lossy(info.szDevice.get(..len).unwrap_or_default());
+            found.push((name, info.monitorInfo.rcMonitor));
+        }
+        BOOL(1)
+    }
+    let mut found: Vec<(String, RECT)> = Vec::new();
+    // SAFETY: the callback only uses the Vec passed through LPARAM, which
+    // outlives the synchronous enumeration.
+    let _ = unsafe {
+        EnumDisplayMonitors(
+            None,
+            None,
+            Some(each),
+            LPARAM(std::ptr::from_mut(&mut found) as isize),
+        )
+    };
+    let wanted = format!("\\\\.\\DISPLAY{number}");
+    found
+        .into_iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(&wanted))
+        .map(|(_, rect)| rect)
+}
+
 const SHADER: &str = r"
 float4 vs(uint id : SV_VertexID) : SV_Position {
     float2 uv = float2((id << 1) & 2, id & 2);
@@ -299,15 +353,33 @@ fn run_window(o: &Opts) -> windows::core::Result<()> {
             ..Default::default()
         };
         RegisterClassW(&raw const class);
+        let monitor = match o.display {
+            Some(number) => display_rect(number).ok_or_else(|| {
+                eprintln!("fake_game: no monitor \\\\.\\DISPLAY{number}");
+                windows::core::Error::from_hresult(windows::Win32::Foundation::E_INVALIDARG)
+            })?,
+            None => RECT {
+                left: 0,
+                top: 0,
+                right: GetSystemMetrics(SM_CXSCREEN),
+                bottom: GetSystemMetrics(SM_CYSCREEN),
+            },
+        };
         let (style, x, y, width, height) = if o.windowed {
-            (WS_OVERLAPPEDWINDOW | WS_VISIBLE, 100, 100, 1280, 720)
+            (
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                monitor.left + 100,
+                monitor.top + 100,
+                1280,
+                720,
+            )
         } else {
             (
                 WS_POPUP | WS_VISIBLE,
-                0,
-                0,
-                GetSystemMetrics(SM_CXSCREEN),
-                GetSystemMetrics(SM_CYSCREEN),
+                monitor.left,
+                monitor.top,
+                monitor.right - monitor.left,
+                monitor.bottom - monitor.top,
             )
         };
         CreateWindowExW(

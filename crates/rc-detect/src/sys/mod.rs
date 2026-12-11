@@ -13,6 +13,7 @@ pub(crate) mod registry;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, RECT};
@@ -48,7 +49,7 @@ const MIN_SIDE: i32 = 64;
 pub(crate) struct RawProcess {
     pub pid: u32,
     pub parent_pid: u32,
-    pub exe_name: String,
+    pub exe_name: Arc<str>,
 }
 
 /// A running program with a visible top-level window.
@@ -104,7 +105,7 @@ pub(crate) fn processes(out: &mut Vec<RawProcess>) -> Result<(), Error> {
         out.push(RawProcess {
             pid: entry.th32ProcessID,
             parent_pid: entry.th32ParentProcessID,
-            exe_name: name,
+            exe_name: name.into(),
         });
         // SAFETY: the snapshot handle is open and `entry` keeps its dwSize.
         more = unsafe { Process32NextW(snapshot.0, &raw mut entry) }.is_ok();
@@ -227,12 +228,10 @@ fn describe_window(hwnd: HWND) -> Option<(u32, WindowObs)> {
                 cbSize: u32::try_from(std::mem::size_of::<MONITORINFO>()).ok()?,
                 ..Default::default()
             };
+            // The monitor the window is on (the one holding most of it),
+            // which is not the primary one for a game on a second screen.
             if GetMonitorInfoW(monitor, &raw mut info).as_bool() {
-                let m = info.rcMonitor;
-                covers_monitor = rect.left <= m.left
-                    && rect.top <= m.top
-                    && rect.right >= m.right
-                    && rect.bottom >= m.bottom;
+                covers_monitor = covers(&rect, &info.rcMonitor);
             }
         }
         let mut title = [0u16; 256];
@@ -252,6 +251,16 @@ fn describe_window(hwnd: HWND) -> Option<(u32, WindowObs)> {
             },
         ))
     }
+}
+
+/// Whether a window rectangle contains a monitor rectangle. Both are in
+/// virtual-screen coordinates, so a monitor right of the primary starts at
+/// the primary's width, and one left of it at a negative x.
+fn covers(window: &RECT, monitor: &RECT) -> bool {
+    window.left <= monitor.left
+        && window.top <= monitor.top
+        && window.right >= monitor.right
+        && window.bottom >= monitor.bottom
 }
 
 /// Process owning the foreground window.
@@ -356,7 +365,7 @@ impl Drop for ComGuard {
 pub fn list_windowed_apps() -> Result<Vec<RunningApp>, Error> {
     let mut procs = Vec::new();
     processes(&mut procs)?;
-    let names: HashMap<u32, String> = procs.into_iter().map(|p| (p.pid, p.exe_name)).collect();
+    let names: HashMap<u32, Arc<str>> = procs.into_iter().map(|p| (p.pid, p.exe_name)).collect();
     let self_pid = std::process::id();
     let mut apps: Vec<RunningApp> = main_windows()
         .into_iter()
@@ -364,7 +373,7 @@ pub fn list_windowed_apps() -> Result<Vec<RunningApp>, Error> {
         .filter_map(|(pid, w)| {
             Some(RunningApp {
                 pid,
-                exe_name: names.get(&pid)?.clone(),
+                exe_name: names.get(&pid)?.to_string(),
                 exe_path: process_path(pid),
                 title: w.title,
             })
@@ -377,4 +386,47 @@ pub fn list_windowed_apps() -> Result<Vec<RunningApp>, Error> {
             .then(a.pid.cmp(&b.pid))
     });
     Ok(apps)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(left: i32, top: i32, width: i32, height: i32) -> RECT {
+        RECT {
+            left,
+            top,
+            right: left + width,
+            bottom: top + height,
+        }
+    }
+
+    /// The target machine: a 2560x1440 primary and a 2048x1152 monitor to
+    /// its right. Coverage is judged per monitor.
+    #[test]
+    fn coverage_is_per_monitor() {
+        let primary = rect(0, 0, 2560, 1440);
+        let second = rect(2560, 0, 2048, 1152);
+        // Fullscreen on the second monitor: covers it, though it is
+        // smaller than the primary and nowhere near the origin.
+        let game = rect(2560, 0, 2048, 1152);
+        assert!(covers(&game, &second));
+        assert!(!covers(&game, &primary));
+        // Borderless windows often overhang by a pixel or the frame width.
+        assert!(covers(&rect(2552, -8, 2064, 1168), &second));
+        // Maximised with the taskbar visible, or a window on that screen.
+        assert!(!covers(&rect(2560, 0, 2048, 1104), &second));
+        assert!(!covers(&rect(2660, 100, 1280, 720), &second));
+        // A primary-sized window placed on the primary does not cover the
+        // second monitor, and a monitor left of the primary works too.
+        assert!(covers(&rect(0, 0, 2560, 1440), &primary));
+        assert!(!covers(&rect(0, 0, 2560, 1440), &second));
+        assert!(covers(
+            &rect(-1920, 0, 1920, 1080),
+            &rect(-1920, 0, 1920, 1080)
+        ));
+        // Spanning both monitors covers each of them.
+        let span = rect(0, 0, 4608, 1440);
+        assert!(covers(&span, &primary) && covers(&span, &second));
+    }
 }

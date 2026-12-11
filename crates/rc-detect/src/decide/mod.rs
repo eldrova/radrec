@@ -1,16 +1,37 @@
 //! The pure decision function. It sees one [`Observation`] per poll and
 //! keeps the little history it needs (when each process started to qualify,
-//! recent GPU samples, foreground times). No Win32 calls happen here, so
-//! every rule is unit-tested with hand-made observations.
+//! recent GPU samples, foreground times, who made sound). No Win32 calls
+//! happen here, so every rule is unit-tested with hand-made observations.
+//!
+//! # One install, one game
+//!
+//! Several processes of one install (one store folder) can have a window:
+//! the game, its launcher, a crash dialog, a developer console. Only one of
+//! them is the game, and the others must never inherit that role just by
+//! outliving it:
+//!
+//! - While the game runs, another process of its install replaces it only
+//!   by a hand-over (it is ready, takes the foreground as it appears, and
+//!   the game is not the one making the sound) or by holding the foreground
+//!   for [`SWITCH_HOLD`]. The process it replaced is *demoted*.
+//! - When the game exits the state is `Desktop` at once. Processes of the
+//!   install that already stood ready beside it are demoted, unless the
+//!   user was in one of them more recently than in the game.
+//! - A demoted process loses its store-folder credit for as long as it
+//!   lives; it can only come back like an unknown program, through the
+//!   behavioural rule.
+//! - For [`REENTRY_GRACE`] after the exit, a process of the install that
+//!   was first seen after the game was gone (a restart, a launcher handing
+//!   over) becomes the game without the usual hold.
 
 use std::collections::{HashMap, VecDeque};
-use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::config::{DetectorConfig, ListMatcher};
 use crate::library::path_key;
-use crate::rules;
+use crate::rules::{self, Marker};
 use crate::{Game, State};
 
 /// A library match needs its window for this long before it is the game.
@@ -18,22 +39,43 @@ use crate::{Game, State};
 pub const HOLD_STRONG: Duration = Duration::from_secs(2);
 /// A behavioural candidate must cover the monitor for this long.
 pub const HOLD_BEHAVIOUR: Duration = Duration::from_secs(4);
-/// GPU samples older than this are forgotten.
+/// GPU samples older than this are forgotten. This is the minimum: the
+/// window grows with the poll interval, see [`gpu_window`].
 pub const GPU_WINDOW: Duration = Duration::from_secs(5);
 /// Fewest GPU samples (since the window started covering the monitor) needed
 /// to judge a behavioural candidate.
 pub const GPU_MIN_SAMPLES: usize = 3;
-/// Mean 3D engine utilisation (percent) a behavioural candidate needs.
+/// The GPU window is at least this many poll intervals, so
+/// [`GPU_MIN_SAMPLES`] samples fit at every interval the config accepts.
+const GPU_WINDOW_INTERVALS: u32 = 3;
+/// Mean 3D engine utilisation (percent) that makes a window covering its
+/// monitor a game with no further evidence.
 pub const GPU_3D_THRESHOLD: f32 = 5.0;
+/// Mean 3D engine utilisation (percent) that is enough when corroborated:
+/// the window is in the foreground and its process tree is playing sound,
+/// or the shell reports exclusive fullscreen.
+///
+/// Measured on the RX 9070 XT at 2560x1440 (see the crate docs): a
+/// frame-capped light game reads 2.2 %, software-decoded 24/30 fps video
+/// 0.5-1.0 %. The value sits between the two.
+pub const GPU_3D_LIGHT_THRESHOLD: f32 = 1.5;
 /// A behavioural candidate whose mean video-codec engine use is at least
 /// this (percent) is decoding video, so it is treated as a video player.
 pub const VIDEO_ENGINE_VETO: f32 = 1.0;
-/// After the game exits, keep reporting it this long, so a launcher handing
-/// over to the real game (or a game restarting itself) does not flap.
-pub const EXIT_GRACE: Duration = Duration::from_secs(5);
-/// A different game must be the foreground window this long, while the
-/// current one is not, before the detector switches to it.
+/// For this long after the game exited, a newly started process of the same
+/// install becomes the game without the usual hold, so a restart or a
+/// launcher handing over reconnects quickly. The state is `Desktop` in
+/// between.
+pub const REENTRY_GRACE: Duration = Duration::from_secs(30);
+/// Old name of [`REENTRY_GRACE`]. The detector no longer keeps reporting a
+/// game that has exited.
+pub const EXIT_GRACE: Duration = REENTRY_GRACE;
+/// Another game must be in the foreground this long in total, without the
+/// current one coming to the front, before the detector switches to it.
 pub const SWITCH_HOLD: Duration = Duration::from_secs(10);
+/// A launcher may keep the foreground this long after its game's window
+/// appeared and the game still takes over by the hand-over rule.
+pub const HANDOVER_SLACK: Duration = Duration::from_secs(2);
 /// Smallest window that counts as a game's main window.
 pub const MIN_WINDOW_WIDTH: i32 = 320;
 pub const MIN_WINDOW_HEIGHT: i32 = 200;
@@ -41,37 +83,93 @@ pub const MIN_WINDOW_HEIGHT: i32 = 200;
 /// poll so its audio process settles quickly; afterwards only with the
 /// periodic process-list refresh.
 pub const AUDIO_SETTLE: Duration = Duration::from_secs(30);
+/// A process counts as playing sound when an audio sample at most this
+/// old (plus one poll interval) showed an active session.
+const AUDIO_MEMORY: Duration = Duration::from_secs(6);
+
+/// How far back GPU samples are averaged at this poll interval.
+#[must_use]
+pub fn gpu_window(poll_interval: Duration) -> Duration {
+    GPU_WINDOW.max(poll_interval.saturating_mul(GPU_WINDOW_INTERVALS))
+}
 
 pub use types::{AudioState, Candidate, Evidence, LibraryHit, Veto, WindowObs};
 pub(crate) use types::{GpuObs, Needs, Observation, ProcessObs, Report};
 
+use audio::AudioWhy;
+use verdict::{Pending, Proof};
+
 #[derive(Debug, Clone)]
 struct Track {
-    exe_name: String,
+    exe_name: Arc<str>,
     first_seen: Duration,
     qualify: Option<(Evidence, Duration)>,
     gpu: VecDeque<(Duration, GpuObs)>,
     last_foreground: Option<Duration>,
+    /// Foreground time collected since the epoch in `.0` (the last time the
+    /// active game was in front); stale when the engine's epoch moved on.
+    front: (Duration, Duration),
+    /// When an audio sample last showed this process playing.
+    audible_at: Option<Duration>,
+    /// Known not to be the game of its install (see the module docs).
+    demoted: bool,
 }
 
 #[derive(Debug, Clone)]
 struct Active {
     pid: u32,
-    exe_name: String,
+    exe_name: Arc<str>,
     family: String,
     base_reason: String,
-    audio_note: String,
+    audio_why: AudioWhy,
     game: Game,
-    lost_since: Option<Duration>,
     /// When this process became the game.
     since: Duration,
+    /// Its file name carries an ambiguous helper word.
+    ambiguous_name: bool,
+}
+
+/// The game that exited most recently.
+#[derive(Debug, Clone)]
+struct Departed {
+    family: String,
+    exe_name: Arc<str>,
+    /// First poll that no longer saw it.
+    at: Duration,
+    /// Last poll that saw it.
+    last_alive: Duration,
+    /// A process of the install the user had already moved on to.
+    successor: Option<u32>,
+    /// Its file name carried no helper word.
+    plain: bool,
 }
 
 #[derive(Debug, Clone)]
 struct Assessment {
     veto: Option<Veto>,
     evidence: Option<Evidence>,
-    detail: String,
+    /// An ambiguous helper word in the file name (a tie-breaker only).
+    ambiguous: Option<&'static str>,
+}
+
+/// One poll as the rules see it.
+struct Poll<'a> {
+    obs: &'a Observation,
+    index: HashMap<u32, &'a ProcessObs>,
+    /// Only processes with a veto or evidence.
+    assessments: HashMap<u32, Assessment>,
+}
+
+impl Poll<'_> {
+    fn evidence(&self, pid: u32) -> Option<Evidence> {
+        self.assessments.get(&pid).and_then(|a| a.evidence)
+    }
+
+    fn name(&self, pid: u32) -> String {
+        self.index
+            .get(&pid)
+            .map_or_else(|| pid.to_string(), |p| format!("{} ({pid})", p.exe_name))
+    }
 }
 
 /// The stateful decision engine.
@@ -79,9 +177,14 @@ struct Assessment {
 pub(crate) struct Engine {
     always: ListMatcher,
     never: ListMatcher,
+    interval: Duration,
     tracked: HashMap<u32, Track>,
     active: Option<Active>,
-    foreground: Option<(u32, Duration)>,
+    departed: Option<Departed>,
+    /// The last time the active game was in front (or changed).
+    front_epoch: Duration,
+    last_poll: Option<Duration>,
+    state: State,
 }
 
 impl Engine {
@@ -89,15 +192,20 @@ impl Engine {
         Self {
             always: ListMatcher::new(&config.always_game),
             never: ListMatcher::new(&config.never_game),
+            interval: config.clamped_interval(),
             tracked: HashMap::new(),
             active: None,
-            foreground: None,
+            departed: None,
+            front_epoch: Duration::ZERO,
+            last_poll: None,
+            state: State::Desktop,
         }
     }
 
     pub(crate) fn set_config(&mut self, config: &DetectorConfig) {
         self.always = ListMatcher::new(&config.always_game);
         self.never = ListMatcher::new(&config.never_game);
+        self.interval = config.clamped_interval();
     }
 
     /// Whether a full path for this process could change a list decision.
@@ -108,6 +216,10 @@ impl Engine {
     /// The current game's process id.
     pub(crate) fn active_pid(&self) -> Option<u32> {
         self.active.as_ref().map(|a| a.pid)
+    }
+
+    fn gpu_window(&self) -> Duration {
+        gpu_window(self.interval)
     }
 
     /// What the sampler should gather for this observation (which has no
@@ -123,6 +235,7 @@ impl Engine {
                 .as_ref()
                 .is_some_and(|a| obs.now.saturating_sub(a.since) < AUDIO_SETTLE),
         };
+        let since = obs.now.saturating_sub(self.gpu_window());
         for p in &obs.processes {
             let a = self.assess(p, obs);
             if a.veto.is_some() {
@@ -130,15 +243,20 @@ impl Engine {
             }
             // Audio (and the process tree) only for a candidate that may
             // become the game soon: strong evidence, or a covering window
-            // whose GPU use so far passes the threshold. A fullscreen
-            // non-game (video, slides) then costs only the GPU counters.
+            // whose GPU use so far passes a threshold (the light one only
+            // counts in the foreground). A fullscreen non-game (video,
+            // slides) then costs only the GPU counters.
             let promising = match a.evidence {
                 Some(Evidence::Behaviour) => self
                     .tracked
                     .get(&p.pid)
-                    .and_then(|t| Self::gpu_mean(t, obs.now.saturating_sub(GPU_WINDOW)))
+                    .and_then(|t| Self::gpu_mean(t, since))
                     .is_some_and(|(three_d, video, _)| {
-                        three_d >= GPU_3D_THRESHOLD && video < VIDEO_ENGINE_VETO
+                        video < VIDEO_ENGINE_VETO
+                            && !Self::shows_video_title(Some(p))
+                            && (three_d >= GPU_3D_THRESHOLD
+                                || (three_d >= GPU_3D_LIGHT_THRESHOLD
+                                    && obs.foreground_pid == Some(p.pid)))
                     }),
                 Some(_) => true,
                 None => false,
@@ -154,152 +272,230 @@ impl Engine {
     }
 
     fn assess(&self, p: &ProcessObs, obs: &Observation) -> Assessment {
-        let none = |veto| Assessment {
+        let verdict = |veto, evidence, ambiguous| Assessment {
             veto,
-            evidence: None,
-            detail: String::new(),
+            evidence,
+            ambiguous,
         };
         if p.pid == obs.self_pid {
-            return none(Some(Veto::SelfProcess));
+            return verdict(Some(Veto::SelfProcess), None, None);
         }
         let path = p.exe_path.as_deref();
         if let Some(entry) = self.never.find(&p.exe_name, path) {
-            return none(Some(Veto::UserNever(entry.to_owned())));
+            return verdict(Some(Veto::UserNever(entry.to_owned())), None, None);
         }
-        if let Some(entry) = self.always.find(&p.exe_name, path) {
-            return Assessment {
-                veto: None,
-                evidence: Some(Evidence::UserList),
-                detail: format!("on your always-a-game list (\"{entry}\")"),
-            };
+        if self.always.find(&p.exe_name, path).is_some() {
+            return verdict(None, Some(Evidence::UserList), None);
         }
         // Without a window or an audio session nothing below can apply, so
         // skip the string work for the few hundred background processes.
         let foreground_exclusive = obs.exclusive_fullscreen && obs.foreground_pid == Some(p.pid);
         if p.window.is_none() && p.audio.is_none() && !foreground_exclusive {
-            return none(None);
+            return verdict(None, None, None);
         }
         let name = p.exe_name.to_lowercase();
         if let Some(category) = rules::blocklisted(&name) {
-            return none(Some(Veto::Builtin(category)));
+            return verdict(Some(Veto::Builtin(category)), None, None);
         }
         if path.is_some_and(|p| rules::is_system_path(&path_key(p))) {
-            return none(Some(Veto::System));
+            return verdict(Some(Veto::System), None, None);
         }
-        if let Some(marker) = rules::helper_marker(&name) {
-            return none(Some(Veto::Helper(marker)));
-        }
+        let ambiguous = match rules::helper_marker(&name) {
+            Some(Marker::Certain(marker)) => {
+                return verdict(Some(Veto::Helper(marker)), None, None);
+            }
+            Some(Marker::Ambiguous(marker)) => Some(marker),
+            None => None,
+        };
         let window = p.window.as_ref().filter(|w| !w.minimized);
         let main_window = window.is_some_and(|w| {
             w.covers_monitor || (w.width >= MIN_WINDOW_WIDTH && w.height >= MIN_WINDOW_HEIGHT)
         });
-        if let Some(lib) = &p.library
-            && main_window
-        {
-            return Assessment {
-                veto: None,
-                evidence: Some(Evidence::Library(lib.source)),
-                detail: format!(
-                    "{} library: \"{}\" ({})",
-                    lib.source,
-                    lib.name,
-                    lib.root.display()
-                ),
-            };
+        // A demoted process has no store-folder credit left.
+        let demoted = self
+            .tracked
+            .get(&p.pid)
+            .is_some_and(|t| t.demoted && t.exe_name.eq_ignore_ascii_case(&p.exe_name));
+        if main_window && !demoted {
+            if let Some(lib) = &p.library {
+                return verdict(None, Some(Evidence::Library(lib.source)), ambiguous);
+            }
+            // Dormant on the target machine: its Windows build stores no
+            // executable paths in the known-games list, so `known_game` is
+            // never set there (see `library::scan_library`).
+            if p.known_game {
+                return verdict(None, Some(Evidence::KnownGame), ambiguous);
+            }
         }
-        if p.known_game && main_window {
-            return Assessment {
-                veto: None,
-                evidence: Some(Evidence::KnownGame),
-                detail: "Windows lists this executable as a game".into(),
-            };
+        if window.is_some_and(|w| w.covers_monitor) || foreground_exclusive {
+            return verdict(None, Some(Evidence::Behaviour), ambiguous);
         }
-        let covers = window.is_some_and(|w| w.covers_monitor)
-            || (obs.exclusive_fullscreen && obs.foreground_pid == Some(p.pid));
-        if covers {
-            return Assessment {
-                veto: None,
-                evidence: Some(Evidence::Behaviour),
-                detail: String::new(),
-            };
+        verdict(None, None, ambiguous)
+    }
+
+    /// An ambiguous helper word loses against a plainly named executable of
+    /// the same install: one that qualifies now, is the game, or was the
+    /// game that just exited. Alone in its install the name does not count.
+    fn break_name_ties(&self, poll: &mut Poll<'_>) {
+        let contested = |a: &Assessment| {
+            a.ambiguous.is_some() && a.evidence.is_some_and(|e| e != Evidence::UserList)
+        };
+        if !poll.assessments.values().any(contested) {
+            return;
         }
-        none(None)
+        let active_pid = self.active_pid();
+        let mut plain: Vec<String> = Vec::new();
+        if let Some(a) = self.active.as_ref().filter(|a| !a.ambiguous_name) {
+            plain.push(a.family.clone());
+        }
+        if let Some(d) = self.departed.as_ref().filter(|d| d.plain) {
+            plain.push(d.family.clone());
+        }
+        for (pid, a) in &poll.assessments {
+            if a.evidence.is_some()
+                && a.ambiguous.is_none()
+                && let Some(p) = poll.index.get(pid)
+            {
+                plain.push(Self::family_of(p));
+            }
+        }
+        for (pid, a) in &mut poll.assessments {
+            if !contested(a) || Some(*pid) == active_pid {
+                continue;
+            }
+            let Some(p) = poll.index.get(pid) else {
+                continue;
+            };
+            if let Some(marker) = a.ambiguous
+                && plain.contains(&Self::family_of(p))
+            {
+                a.veto = Some(Veto::Helper(marker));
+                a.evidence = None;
+            }
+        }
     }
 
     /// Mean (3D, video) GPU use over samples taken since `since`.
     fn gpu_mean(track: &Track, since: Duration) -> Option<(f32, f32, usize)> {
-        let samples: Vec<_> = track.gpu.iter().filter(|(t, _)| *t >= since).collect();
-        if samples.is_empty() {
+        let (sum_3d, sum_video, n) = track
+            .gpu
+            .iter()
+            .filter(|(t, _)| *t >= since)
+            .fold((0.0f32, 0.0f32, 0usize), |(a, b, n), (_, g)| {
+                (a + g.three_d, b + g.video, n + 1)
+            });
+        if n == 0 {
             return None;
         }
-        let n = samples.len();
-        let (sum_3d, sum_video) = samples.iter().fold((0.0f32, 0.0f32), |(a, b), (_, g)| {
-            (a + g.three_d, b + g.video)
-        });
         #[expect(
             clippy::cast_precision_loss,
-            reason = "sample counts are tiny (a few per GPU_WINDOW)"
+            reason = "sample counts are tiny (a few per GPU window)"
         )]
         let count = n as f32;
         Some((sum_3d / count, sum_video / count, n))
     }
 
-    /// `Ok(detail)` when the qualifying process has held long enough;
-    /// `Err(why not yet)` otherwise.
-    fn readiness(track: &Track, now: Duration) -> Result<String, String> {
+    /// Whether the qualifying process `pid` has held long enough and, for a
+    /// behavioural candidate, shown what its GPU use requires.
+    fn readiness(&self, pid: u32, track: &Track, poll: &Poll<'_>) -> Result<Proof, Pending> {
         let Some((evidence, since)) = track.qualify else {
-            return Err("not qualifying".into());
+            return Err(Pending::NotQualifying);
         };
+        let now = poll.obs.now;
         let held = now.saturating_sub(since);
         let hold = evidence.hold();
-        if evidence == Evidence::Behaviour {
-            let gpu_since = since.max(now.saturating_sub(GPU_WINDOW));
-            let Some((mean_3d, mean_video, n)) = Self::gpu_mean(track, gpu_since) else {
-                return Err(format!(
-                    "covers monitor {:.0}/{:.0} s, no GPU samples yet",
-                    held.as_secs_f32(),
-                    hold.as_secs_f32()
-                ));
+        if evidence != Evidence::Behaviour {
+            return if held < hold {
+                Err(Pending::Hold { held, hold })
+            } else {
+                Ok(Proof::Held)
             };
-            if mean_video >= VIDEO_ENGINE_VETO {
-                return Err(format!(
-                    "decoding video ({mean_video:.1}% video engine), treated as a player"
-                ));
-            }
-            if held < hold || n < GPU_MIN_SAMPLES {
-                return Err(format!(
-                    "covers monitor {:.0}/{:.0} s, 3D {mean_3d:.1}% over {n} sample(s)",
-                    held.as_secs_f32(),
-                    hold.as_secs_f32()
-                ));
-            }
-            if mean_3d < GPU_3D_THRESHOLD {
-                return Err(format!(
-                    "covers monitor but 3D only {mean_3d:.1}% (< {GPU_3D_THRESHOLD}%)"
-                ));
-            }
-            return Ok(format!(
-                "window covers the monitor and averaged {mean_3d:.0}% 3D GPU over {n} samples"
-            ));
         }
-        if held < hold {
-            return Err(format!(
-                "waiting {:.0}/{:.0} s",
-                held.as_secs_f32(),
-                hold.as_secs_f32()
-            ));
+        if Self::shows_video_title(poll.index.get(&pid).copied()) {
+            return Err(Pending::VideoTitle);
         }
-        Ok(String::new())
+        let gpu_since = since.max(now.saturating_sub(self.gpu_window()));
+        let Some((mean_3d, mean_video, samples)) = Self::gpu_mean(track, gpu_since) else {
+            return Err(Pending::NoGpu { held, hold });
+        };
+        if mean_video >= VIDEO_ENGINE_VETO {
+            return Err(Pending::Video(mean_video));
+        }
+        if held < hold || samples < GPU_MIN_SAMPLES {
+            return Err(Pending::Sampling {
+                held,
+                hold,
+                mean_3d,
+                samples,
+            });
+        }
+        if mean_3d >= GPU_3D_THRESHOLD {
+            return Ok(Proof::Gpu { mean_3d, samples });
+        }
+        if mean_3d < GPU_3D_LIGHT_THRESHOLD {
+            return Err(Pending::LowGpu(mean_3d));
+        }
+        // A light or frame-capped game: the GPU number alone is in the
+        // range of a video being presented, so it needs corroboration.
+        let front = poll.obs.foreground_pid == Some(pid);
+        if front && poll.obs.exclusive_fullscreen {
+            return Ok(Proof::Exclusive { mean_3d, samples });
+        }
+        let sound = self.tree_audible(pid, poll);
+        if front && sound {
+            Ok(Proof::FrontAndSound { mean_3d, samples })
+        } else {
+            Err(Pending::Uncorroborated {
+                mean_3d,
+                front,
+                sound,
+            })
+        }
     }
 
-    /// Runs one poll's decision.
+    /// Whether the process's window title names a video file: a player
+    /// that decodes in software shows no video-engine use, and its 3D use
+    /// is that of a light game.
+    fn shows_video_title(p: Option<&ProcessObs>) -> bool {
+        p.and_then(|p| p.window.as_ref())
+            .is_some_and(|w| rules::title_names_video(&w.title))
+    }
+
+    /// Whether `pid` or one of its descendants was playing sound at the
+    /// last audio sample.
+    fn tree_audible(&self, pid: u32, poll: &Poll<'_>) -> bool {
+        let now = poll.obs.now;
+        let memory = AUDIO_MEMORY + self.interval;
+        self.tracked.iter().any(|(other, t)| {
+            t.audible_at
+                .is_some_and(|at| now.saturating_sub(at) <= memory)
+                && self.descends_from(*other, pid, &poll.index)
+        })
+    }
+
+    /// Foreground time `pid` collected since the active game was last in
+    /// front.
+    fn front_time(&self, pid: u32) -> Duration {
+        self.tracked
+            .get(&pid)
+            .filter(|t| t.front.0 == self.front_epoch)
+            .map_or(Duration::ZERO, |t| t.front.1)
+    }
+
+    /// Runs one poll's decision. Returns the state (also available from
+    /// the engine until the next step) and, when asked, the candidate
+    /// table.
     pub(crate) fn step(
         &mut self,
         obs: &Observation,
         report: Report,
-    ) -> (State, Option<Vec<Candidate>>) {
+    ) -> (&State, Option<Vec<Candidate>>) {
         let now = obs.now;
         let index: HashMap<u32, &ProcessObs> = obs.processes.iter().map(|p| (p.pid, p)).collect();
+
+        // The game's exit is handled first, while the tracks still hold
+        // what the previous poll saw.
+        self.note_exit(obs, &index);
 
         // Forget exited processes; restart tracking on pid reuse.
         self.tracked.retain(|pid, t| {
@@ -314,93 +510,112 @@ impl Engine {
                 qualify: None,
                 gpu: VecDeque::new(),
                 last_foreground: None,
+                front: (Duration::ZERO, Duration::ZERO),
+                audible_at: None,
+                demoted: false,
             });
         }
-        if let Some(fg) = obs.foreground_pid {
-            if let Some(t) = self.tracked.get_mut(&fg) {
-                t.last_foreground = Some(now);
+        self.note_foreground(obs);
+        if obs.audio_sampled {
+            for p in &obs.processes {
+                if let Some(t) = self.tracked.get_mut(&p.pid) {
+                    t.audible_at = (p.audio == Some(AudioState::Active)).then_some(now);
+                }
             }
-            if self.foreground.is_none_or(|(pid, _)| pid != fg) {
-                self.foreground = Some((fg, now));
-            }
-        } else {
-            self.foreground = None;
         }
 
         // Assess every process and advance its qualification timer.
-        let mut assessments: HashMap<u32, Assessment> = HashMap::with_capacity(index.len());
+        let mut poll = Poll {
+            obs,
+            index,
+            assessments: HashMap::new(),
+        };
         for p in &obs.processes {
             let a = self.assess(p, obs);
-            if let Some(t) = self.tracked.get_mut(&p.pid) {
-                if let Some(g) = p.gpu {
-                    t.gpu.push_back((now, g));
-                }
-                while t
-                    .gpu
-                    .front()
-                    .is_some_and(|(at, _)| now.saturating_sub(*at) > GPU_WINDOW)
-                {
-                    t.gpu.pop_front();
-                }
-                t.qualify = match (a.evidence, t.qualify) {
-                    (Some(e), Some((old, since))) if e.same_kind(old) => Some((e, since)),
-                    (Some(e), _) => Some((e, now)),
-                    (None, _) => None,
-                };
+            if a.veto.is_some() || a.evidence.is_some() {
+                poll.assessments.insert(p.pid, a);
             }
-            assessments.insert(p.pid, a);
+        }
+        self.break_name_ties(&mut poll);
+        let window = self.gpu_window();
+        for p in &obs.processes {
+            let Some(t) = self.tracked.get_mut(&p.pid) else {
+                continue;
+            };
+            if let Some(g) = p.gpu {
+                t.gpu.push_back((now, g));
+            }
+            while t
+                .gpu
+                .front()
+                .is_some_and(|(at, _)| now.saturating_sub(*at) > window)
+            {
+                t.gpu.pop_front();
+            }
+            t.qualify = match (poll.evidence(p.pid), t.qualify) {
+                (Some(e), Some((old, since))) if e.same_kind(old) => Some((e, since)),
+                (Some(e), _) => Some((e, now)),
+                (None, _) => None,
+            };
         }
 
-        let ready: Vec<(u32, String)> = obs
+        let ready: Vec<(u32, Proof)> = obs
             .processes
             .iter()
             .filter_map(|p| {
+                poll.evidence(p.pid)?;
                 let t = self.tracked.get(&p.pid)?;
-                let a = assessments.get(&p.pid)?;
-                a.evidence?;
-                let extra = Self::readiness(t, now).ok()?;
-                let detail = if extra.is_empty() {
-                    a.detail.clone()
-                } else {
-                    extra
-                };
-                Some((p.pid, detail))
+                let proof = self.readiness(p.pid, t, &poll).ok()?;
+                Some((p.pid, proof))
             })
             .collect();
 
-        self.update_active(obs, &index, &assessments, &ready);
+        self.update_active(&poll, &ready);
         if self.active.is_none() {
-            self.select(&index, &assessments, &ready, now);
+            self.reenter(&poll, &ready);
         }
-        if let Some(pid) = self.active.as_ref().map(|a| a.pid)
-            && index.contains_key(&pid)
-        {
-            let previous = self
-                .active
-                .as_ref()
-                .map(|a| (a.game.audio_pid, a.audio_note.clone()));
-            let (audio_pid, note) = if obs.audio_sampled {
-                self.choose_audio(pid, &index, &assessments, previous.as_ref().map(|p| p.0))
-            } else {
-                previous.unwrap_or((pid, String::new()))
-            };
-            if let Some(active) = self.active.as_mut() {
-                active.game.audio_pid = audio_pid;
-                active.audio_note = note;
-                active.game.reason =
-                    format!("{}; audio: {}", active.base_reason, active.audio_note);
-            }
+        if self.active.is_none() {
+            self.select(&poll, &ready);
         }
+        self.update_audio(&poll);
 
-        let state = match &self.active {
-            Some(a) => State::Game(a.game.clone()),
-            None => State::Desktop,
-        };
+        match &self.active {
+            Some(a) => {
+                if !matches!(&self.state, State::Game(g) if *g == a.game) {
+                    self.state = State::Game(a.game.clone());
+                }
+            }
+            None => self.state = State::Desktop,
+        }
+        self.last_poll = Some(now);
         let candidates = match report {
-            Report::Candidates => Some(self.candidates(obs, &assessments)),
+            Report::Candidates => Some(self.candidates(&poll)),
             Report::StateOnly => None,
         };
-        (state, candidates)
+        (&self.state, candidates)
+    }
+
+    fn note_foreground(&mut self, obs: &Observation) {
+        let Some(fg) = obs.foreground_pid else {
+            return;
+        };
+        let now = obs.now;
+        // A stalled detector must not credit a long gap to one window.
+        let longest = self.interval.saturating_mul(2).max(Duration::from_secs(2));
+        let step = self
+            .last_poll
+            .map_or(Duration::ZERO, |t| now.saturating_sub(t))
+            .min(longest);
+        if Some(fg) == self.active_pid() {
+            self.front_epoch = now;
+        }
+        if let Some(t) = self.tracked.get_mut(&fg) {
+            t.last_foreground = Some(now);
+            if t.front.0 != self.front_epoch {
+                t.front = (self.front_epoch, Duration::ZERO);
+            }
+            t.front.1 += step;
+        }
     }
 
     fn family_of(p: &ProcessObs) -> String {
@@ -439,252 +654,17 @@ impl Engine {
             _ => false,
         }
     }
-
-    fn make_active(
-        &self,
-        p: &ProcessObs,
-        evidence: Evidence,
-        reason: String,
-        now: Duration,
-    ) -> Active {
-        let name = p
-            .library
-            .as_ref()
-            .map(|l| l.name.clone())
-            .or_else(|| {
-                p.window
-                    .as_ref()
-                    .map(|w| w.title.trim().to_owned())
-                    .filter(|t| !t.is_empty())
-            })
-            .unwrap_or_else(|| {
-                Path::new(&p.exe_name)
-                    .file_stem()
-                    .map_or_else(|| p.exe_name.clone(), |s| s.to_string_lossy().into_owned())
-            });
-        let exe_path = p
-            .exe_path
-            .clone()
-            .unwrap_or_else(|| PathBuf::from(&p.exe_name));
-        tracing::info!(pid = p.pid, exe = %exe_path.display(), %reason, "game selected");
-        Active {
-            pid: p.pid,
-            exe_name: p.exe_name.clone(),
-            family: Self::family_of(p),
-            base_reason: reason.clone(),
-            audio_note: String::new(),
-            game: Game {
-                pid: p.pid,
-                exe_path,
-                name,
-                audio_pid: p.pid,
-                evidence,
-                reason,
-            },
-            lost_since: None,
-            since: now,
-        }
-    }
-
-    fn evidence_of(&self, pid: u32, assessments: &HashMap<u32, Assessment>) -> Option<Evidence> {
-        assessments.get(&pid).and_then(|a| a.evidence)
-    }
-
-    fn update_active(
-        &mut self,
-        obs: &Observation,
-        index: &HashMap<u32, &ProcessObs>,
-        assessments: &HashMap<u32, Assessment>,
-        ready: &[(u32, String)],
-    ) {
-        let Some(active) = self.active.as_ref() else {
-            return;
-        };
-        let now = obs.now;
-        let active_pid = active.pid;
-        let alive = index
-            .get(&active_pid)
-            .is_some_and(|p| p.exe_name.eq_ignore_ascii_case(&active.exe_name));
-
-        if alive {
-            if let Some(Veto::UserNever(entry)) =
-                assessments.get(&active_pid).and_then(|a| a.veto.clone())
-            {
-                tracing::info!(pid = active_pid, %entry, "active game is on the never list now");
-                self.active = None;
-                return;
-            }
-            if let Some(a) = self.active.as_mut() {
-                a.lost_since = None;
-            }
-        } else {
-            let lost = match self.active.as_mut() {
-                Some(a) => *a.lost_since.get_or_insert(now),
-                None => now,
-            };
-            // Hand over to another qualifying process of the same game. Strong
-            // evidence needs no hold here; behaviour still has to be ready
-            // (its GPU test), or a menu-only window would inherit the game.
-            let family = self
-                .active
-                .as_ref()
-                .map(|a| a.family.clone())
-                .unwrap_or_default();
-            let exited = self
-                .active
-                .as_ref()
-                .map(|a| a.exe_name.clone())
-                .unwrap_or_default();
-            let heir = obs
-                .processes
-                .iter()
-                .filter(|p| p.pid != active_pid && Self::family_of(p) == family)
-                .filter_map(|p| self.evidence_of(p.pid, assessments).map(|e| (p, e)))
-                .filter(|(p, e)| {
-                    *e != Evidence::Behaviour || ready.iter().any(|(r, _)| *r == p.pid)
-                })
-                .min_by_key(|(p, e)| (e.rank(), p.pid));
-            if let Some((p, e)) = heir {
-                let detail = assessments
-                    .get(&p.pid)
-                    .map(|a| a.detail.clone())
-                    .unwrap_or_default();
-                let reason = format!(
-                    "{}; took over from {exited} after it exited",
-                    join_detail(e, &detail)
-                );
-                self.active = Some(self.make_active(p, e, reason, now));
-            } else if !ready.is_empty() || now.saturating_sub(lost) >= EXIT_GRACE {
-                // Another game is already running and ready: no reason to
-                // wait out the grace period with a dead process.
-                tracing::info!(pid = active_pid, "game exited");
-                self.active = None;
-            }
-            return;
-        }
-
-        let Some(active) = self.active.as_ref() else {
-            return;
-        };
-        let active_fg = self
-            .tracked
-            .get(&active_pid)
-            .and_then(|t| t.last_foreground);
-        let active_has_window = index
-            .get(&active_pid)
-            .and_then(|p| p.window.as_ref())
-            .is_some_and(|w| w.width >= MIN_WINDOW_WIDTH && w.height >= MIN_WINDOW_HEIGHT);
-        let fg = obs.foreground_pid;
-
-        // Same game, better process: the launcher handed over to the game.
-        for (pid, detail) in ready {
-            if *pid == active_pid {
-                continue;
-            }
-            let Some(p) = index.get(pid) else { continue };
-            let related =
-                Self::family_of(p) == active.family || self.descends_from(*pid, active_pid, index);
-            if !related {
-                continue;
-            }
-            let qualify_since = self
-                .tracked
-                .get(pid)
-                .and_then(|t| t.qualify)
-                .map(|(_, s)| s);
-            let took_focus =
-                fg == Some(*pid) && active_fg.is_none_or(|t| qualify_since.is_some_and(|s| t < s));
-            let has_window = p.window.as_ref().is_some_and(|w| !w.minimized);
-            if took_focus || (!active_has_window && has_window) {
-                let Some(e) = self.evidence_of(*pid, assessments) else {
-                    continue;
-                };
-                let reason = format!(
-                    "{}; replaced {} of the same game",
-                    join_detail(e, detail),
-                    active.exe_name
-                );
-                self.active = Some(self.make_active(p, e, reason, now));
-                return;
-            }
-        }
-
-        // A different game held the foreground long enough.
-        if let (Some(fg_pid), Some((tracked_fg, fg_since))) = (fg, self.foreground)
-            && fg_pid == tracked_fg
-            && fg_pid != active_pid
-            && now.saturating_sub(fg_since) >= SWITCH_HOLD
-            && active_fg.is_none_or(|t| t < fg_since)
-            && let Some((_, detail)) = ready.iter().find(|(pid, _)| *pid == fg_pid)
-            && let Some(p) = index.get(&fg_pid)
-            && let Some(e) = self.evidence_of(fg_pid, assessments)
-        {
-            let reason = format!(
-                "{}; you switched to it from {} for {} s",
-                join_detail(e, detail),
-                active.exe_name,
-                SWITCH_HOLD.as_secs()
-            );
-            self.active = Some(self.make_active(p, e, reason, now));
-        }
-    }
-
-    fn select(
-        &mut self,
-        index: &HashMap<u32, &ProcessObs>,
-        assessments: &HashMap<u32, Assessment>,
-        ready: &[(u32, String)],
-        now: Duration,
-    ) {
-        let mut ranked: Vec<(u32, Evidence, &String)> = ready
-            .iter()
-            .filter_map(|(pid, d)| self.evidence_of(*pid, assessments).map(|e| (*pid, e, d)))
-            .collect();
-        if ranked.is_empty() {
-            return;
-        }
-        let key = |pid: u32, e: Evidence| {
-            let t = self.tracked.get(&pid);
-            (
-                std::cmp::Reverse(t.and_then(|t| t.last_foreground)),
-                e.rank(),
-                t.map(|t| t.first_seen),
-                pid,
-            )
-        };
-        ranked.sort_by_key(|(pid, e, _)| key(*pid, *e));
-        let Some(&(pid, evidence, detail)) = ranked.first() else {
-            return;
-        };
-        let Some(p) = index.get(&pid) else { return };
-        let mut reason = join_detail(evidence, detail);
-        if ranked.len() > 1 {
-            let others: Vec<_> = ranked
-                .iter()
-                .skip(1)
-                .filter_map(|(pid, _, _)| index.get(pid).map(|p| format!("{} ({pid})", p.exe_name)))
-                .collect();
-            let _ = write!(
-                reason,
-                "; chosen over {} because it was in the foreground most recently",
-                others.join(", ")
-            );
-        }
-        self.active = Some(self.make_active(p, evidence, reason, now));
-    }
-}
-
-fn join_detail(evidence: Evidence, detail: &str) -> String {
-    match (detail.is_empty(), evidence) {
-        (false, _) => detail.to_owned(),
-        (true, Evidence::Behaviour) => "window covers the monitor".to_owned(),
-        (true, e) => e.to_string(),
-    }
 }
 
 mod audio;
 mod report;
+mod succession;
 mod types;
+mod verdict;
 
+#[cfg(test)]
+mod regressions;
+#[cfg(test)]
+mod tables;
 #[cfg(test)]
 mod tests;

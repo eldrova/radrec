@@ -1,6 +1,13 @@
 //! Installed-game library: the folders that store clients installed games
 //! into, plus Windows' own list of executables it identified as games.
 //!
+//! That Windows list contributes nothing on the target machine: build
+//! 26300 keeps 58 entries under `GameConfigStore\Children`, none of them
+//! with a `MatchedExeFullPath`, so [`Library::known_game_exes`] is empty
+//! and no executable ever matches it. It is read once per scan (a few
+//! dozen registry reads every ten minutes) for the diagnostic note, and
+//! costs nothing per poll while it is empty.
+//!
 //! A scan reads a handful of small files and registry keys (tens of
 //! milliseconds); the detector caches the result and rescans rarely.
 
@@ -62,6 +69,8 @@ pub struct LibraryGame {
 pub struct Library {
     pub games: Vec<LibraryGame>,
     /// Executables from `HKCU\System\GameConfigStore\Children\*\MatchedExeFullPath`.
+    /// Empty on the target machine (its Windows build stores no paths
+    /// there); nothing depends on it.
     pub known_game_exes: Vec<PathBuf>,
     known_keys: Vec<String>,
     /// One line per source describing what the scan found or why it found
@@ -112,9 +121,13 @@ impl Library {
             .max_by_key(|g| g.root_key.len())
     }
 
-    /// Whether Windows' known-games list contains this executable.
+    /// Whether Windows' known-games list contains this executable. Always
+    /// `false` on the target machine, where the list holds no paths.
     #[must_use]
     pub fn is_known_game(&self, exe: &Path) -> bool {
+        if self.known_keys.is_empty() {
+            return false;
+        }
         let key = path_key(exe);
         self.known_keys.contains(&key)
     }
@@ -461,9 +474,14 @@ fn scan_known_games(notes: &mut Vec<String>) -> Vec<PathBuf> {
         }
     }
     notes.push(format!(
-        "Windows known games (GameConfigStore): {} entr(ies), {} with MatchedExeFullPath",
+        "Windows known games (GameConfigStore): {} entr(ies), {} with MatchedExeFullPath{}",
         children.len(),
-        exes.len()
+        exes.len(),
+        if exes.is_empty() {
+            " (the known-games rule matches nothing on this system)"
+        } else {
+            ""
+        }
     ));
     exes
 }
@@ -557,6 +575,8 @@ mod tests {
         assert_eq!(hit.name, "Nested");
     }
 
+    /// The matching itself, on a hand-made list. The real list is empty
+    /// on the target machine (see the module docs).
     #[test]
     fn known_games_exact_match() {
         let l = lib();
@@ -581,5 +601,12 @@ mod tests {
             root_key(Path::new("\\\\?\\D:\\Games\\X\\")),
             Some("d:\\games\\x\\".into())
         );
+    }
+
+    #[test]
+    fn empty_known_games_list_matches_nothing() {
+        let l = Library::from_parts(Vec::new(), Vec::new(), Vec::new());
+        assert!(l.known_game_exes.is_empty());
+        assert!(!l.is_known_game(Path::new("d:\\other\\game.exe")));
     }
 }

@@ -1,5 +1,10 @@
 //! Built-in knowledge: programs that are never the game, and file names
 //! that mark a helper process living inside a game's folder.
+//!
+//! Helper names come in two strengths (see [`Marker`]). An unmistakable
+//! name vetoes outright; a word that real games also use ("crash",
+//! "server", "editor") only loses a tie against a plainly named executable
+//! of the same install, so `Crashlands.exe` or `Observer.exe` stay games.
 
 /// Category of a built-in veto, shown in reasons.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,6 +81,8 @@ const BLOCKLIST: &[(&str, BlockCategory)] = &[
     ("jellyfinmediaplayer.exe", C::VideoPlayer),
     ("kodi.exe", C::VideoPlayer),
     ("stremio.exe", C::VideoPlayer),
+    ("stremio-shell-ng.exe", C::VideoPlayer),
+    ("stremio-runtime.exe", C::VideoPlayer),
     ("netflix.exe", C::VideoPlayer),
     ("daumpotplayer.exe", C::VideoPlayer),
     ("photos.exe", C::VideoPlayer),
@@ -235,26 +242,63 @@ pub(crate) fn blocklisted(exe_name_lower: &str) -> Option<BlockCategory> {
         .map(|(_, category)| *category)
 }
 
-/// Substrings of a file name that mark a helper rather than the game:
-/// crash reporters, anti-cheat, launchers and updaters shipped inside game
-/// folders, embedded web views. Matched against the lower-case file stem.
-const HELPER_SUBSTRINGS: &[&str] = &[
-    "crash",
+/// How much a file name says about a process being a helper.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Marker {
+    /// The name is unmistakable (`CrashReportClient`, `REDprelauncher`):
+    /// never the game.
+    Certain(&'static str),
+    /// The word also occurs in game titles (`Crashlands`, `Observer`,
+    /// `Vanguard`): only a tie-breaker against a plainly named executable
+    /// of the same install.
+    Ambiguous(&'static str),
+}
+
+impl Marker {
+    #[cfg(test)]
+    pub(crate) fn text(self) -> &'static str {
+        match self {
+            Marker::Certain(m) | Marker::Ambiguous(m) => m,
+        }
+    }
+}
+
+/// Substrings of the lower-case file stem that always mark a helper: crash
+/// and error reporters, anti-cheat, launchers, installers and updaters
+/// shipped inside game folders, embedded web views, developer consoles.
+/// Each is a compound or a word no game is named after.
+const CERTAIN_SUBSTRINGS: &[&str] = &[
+    "crashhandler",
+    "crashreport",
+    "crashpad",
+    "crashsender",
+    "crashlog",
+    "crashdump",
+    "crashupload",
+    "crashclient",
+    "crashmonitor",
+    "crashservice",
+    "crash_",
+    "crash-",
     "bugreport",
+    "bugsplat",
+    "bssndrpt",
     "errorreport",
+    "errorhandler",
+    "blizzarderror",
     "launcher",
     "anticheat",
     "anti-cheat",
     "battleye",
     "beservice",
     "easyanticheat",
-    "vanguard",
-    "setup",
+    "attestation",
     "installer",
+    "installcleaner",
     "uninstall",
     "unins0",
     "updater",
-    "patcher",
+    "downloader",
     "redist",
     "dxsetup",
     "webhelper",
@@ -263,31 +307,73 @@ const HELPER_SUBSTRINGS: &[&str] = &[
     "cefsharp",
     "cefprocess",
     "subprocess",
-    "browser",
-    "overlay",
     "bootstrapper",
-    "helper",
     "touchup",
     "prereq",
+    "vconsole",
 ];
 
-/// Suffixes of the lower-case file stem that mark a helper.
-const HELPER_SUFFIXES: &[&str] = &["server", "service", "editor", "configurator", "settings"];
+/// Exact lower-case stems that always mark a helper.
+const CERTAIN_STEMS: &[&str] = &[
+    "cef",
+    "eac",
+    "start_protected_game",
+    "vgc",
+    "vgtray",
+    "setup",
+    "crash",
+    "report",
+    "config",
+];
 
-/// Exact lower-case stems that mark a helper.
-const HELPER_STEMS: &[&str] = &["cef", "eac", "start_protected_game", "vgc", "vgtray"];
+/// Substrings that mark a helper only as a tie-breaker (see
+/// [`Marker::Ambiguous`]).
+const AMBIGUOUS_SUBSTRINGS: &[&str] = &[
+    "crash", "error", "report", "setup", "patcher", "browser", "overlay", "helper", "console",
+    "wizard", "config",
+];
 
-/// Why this file name looks like a helper, if it does.
-pub(crate) fn helper_marker(exe_name_lower: &str) -> Option<&'static str> {
+/// Suffixes of the lower-case file stem that mark a helper as a tie-breaker
+/// (`PalServer`, but also the game `Observer`).
+const AMBIGUOUS_SUFFIXES: &[&str] = &["server", "service", "editor", "settings"];
+
+/// What this file name says about the process being a helper, if anything.
+pub(crate) fn helper_marker(exe_name_lower: &str) -> Option<Marker> {
     let stem = exe_name_lower
         .strip_suffix(".exe")
         .unwrap_or(exe_name_lower);
-    HELPER_STEMS
+    let certain = CERTAIN_STEMS
         .iter()
         .find(|s| **s == stem)
-        .or_else(|| HELPER_SUBSTRINGS.iter().find(|s| stem.contains(**s)))
-        .or_else(|| HELPER_SUFFIXES.iter().find(|s| stem.ends_with(**s)))
+        .or_else(|| CERTAIN_SUBSTRINGS.iter().find(|s| stem.contains(**s)));
+    if let Some(marker) = certain {
+        return Some(Marker::Certain(marker));
+    }
+    AMBIGUOUS_SUBSTRINGS
+        .iter()
+        .find(|s| stem.contains(**s))
+        .or_else(|| AMBIGUOUS_SUFFIXES.iter().find(|s| stem.ends_with(**s)))
         .copied()
+        .map(Marker::Ambiguous)
+}
+
+/// File extensions that make a window title the name of a video file.
+const VIDEO_EXTENSIONS: &[&str] = &[
+    ".mp4", ".mkv", ".avi", ".webm", ".mov", ".m4v", ".wmv", ".flv", ".mpg", ".mpeg", ".m2ts",
+];
+
+/// Whether a window title names a video file (`film.mkv - Player`, a full
+/// path ending in `.mp4`). Players show what they play; games do not.
+pub(crate) fn title_names_video(title: &str) -> bool {
+    let lower = title.to_lowercase();
+    VIDEO_EXTENSIONS.iter().any(|ext| {
+        lower.match_indices(ext).any(|(at, _)| {
+            lower
+                .get(at + ext.len()..)
+                .and_then(|rest| rest.chars().next())
+                .is_none_or(|next| !next.is_alphanumeric())
+        })
+    })
 }
 
 /// Whether the path is inside the Windows directory.
@@ -310,34 +396,109 @@ mod tests {
     }
 
     #[test]
-    fn helper_names() {
+    fn certain_helper_names() {
+        // Includes every helper found in the game folders on the target
+        // machine (review case r1).
         for name in [
             "redprelauncher.exe",
             "world of warcraft launcher.exe",
             "unitycrashhandler64.exe",
             "crashreportclient.exe",
+            "crashreporter.exe",
+            "crashreport.exe",
+            "crashlogsgenerator.exe",
+            "codcrashhandler.exe",
+            "bootstrapper.exe",
+            "bootstrappercrashhandler.exe",
+            "bootstrapper_installer.exe",
+            "codbrokerinstaller.exe",
+            "codinstallcleaner.exe",
+            "ccsdownloader.exe",
+            "gameinputprerequisiteinstaller.exe",
+            "installermessage.exe",
+            "redengineerrorreporter.exe",
+            "epicwebhelper.exe",
             "easyanticheat_eos.exe",
             "beservice_x64.exe",
             "cefsharp.browsersubprocess.exe",
             "qtwebengineprocess.exe",
-            "palserver.exe",
             "start_protected_game.exe",
             "unins000.exe",
             "vc_redist.x64.exe",
+            "minecraftlauncher.exe",
+            "setup.exe",
+            // Review case r1: these three were not recognised.
+            "blizzarderror.exe",
+            "vconsole2.exe",
+            "codsecureattestationwizard.exe",
         ] {
-            assert!(helper_marker(name).is_some(), "{name}");
+            assert!(
+                matches!(helper_marker(name), Some(Marker::Certain(_))),
+                "{name}: {:?}",
+                helper_marker(name)
+            );
         }
+    }
+
+    #[test]
+    fn game_names_with_helper_words_are_only_ambiguous() {
+        // Real games whose names the old substring filter rejected outright.
+        for (name, word) in [
+            ("crashbandicootnsanetrilogy.exe", "crash"),
+            ("crashlands.exe", "crash"),
+            ("observer.exe", "server"),
+            ("palserver.exe", "server"),
+            ("blizzardbrowser.exe", "browser"),
+            ("codbrokerservice.exe", "service"),
+            ("gamesettings.exe", "settings"),
+        ] {
+            assert_eq!(helper_marker(name), Some(Marker::Ambiguous(word)), "{name}");
+            assert_eq!(helper_marker(name).map(Marker::text), Some(word));
+        }
+    }
+
+    #[test]
+    fn plain_game_names_have_no_marker() {
         for name in [
             "cyberpunk2077.exe",
             "project8.exe",
+            "deadlock.exe",
             "streetfighter6.exe",
             "forzahorizon6.exe",
+            "dawnwalker.exe",
             "dispatch.exe",
             "wow.exe",
             "cod.exe",
+            "icytower.exe",
             "icytower13.exe",
+            "vanguard.exe",
+            "genshinimpact.exe",
+            "launchpad.exe",
+            "tslgame_be.exe",
         ] {
             assert_eq!(helper_marker(name), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn video_titles() {
+        for title in [
+            "movie.mkv",
+            "C:\\Videos\\clip.mp4",
+            "Some.Film.2024.1080p.WEBM - mpv",
+            "holiday.MOV - Fancy Player",
+            "\"trailer.mp4\" (paused)",
+        ] {
+            assert!(title_names_video(title), "{title}");
+        }
+        for title in [
+            "Cyberpunk 2077 (C) 2020 by CD Projekt RED",
+            "Fake Game",
+            "Movie Night Simulator",
+            "run.mp4x",
+            "",
+        ] {
+            assert!(!title_names_video(title), "{title}");
         }
     }
 
