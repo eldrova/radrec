@@ -8,19 +8,23 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rc_core::{Packet, SyncPoint, Track};
-use rc_mux::{Error, RecordingOptions, RecordingState, RecordingWriter};
+use rc_mux::{
+    Error, RecordingFile, RecordingOptions, RecordingState, RecordingWriter, Recovery,
+    inspect_recording, recover,
+};
 
 use crate::align;
 use crate::clip::check_structure;
-use crate::common::{decode_errors, ffprobe_warnings, get, getf, out_dir, probe, require_ffmpeg};
+use crate::common::{decode_errors, ffprobe_warnings, get, getf, probe, require_ffmpeg};
 use crate::fixtures::{alignment_stream, realistic_stream};
 use crate::mp4read;
+use crate::players::{fresh, read_both};
 
 #[test]
 fn clean_finish_is_a_regular_mp4_with_exact_duration() {
     require_ffmpeg!();
     let (stream, encoder) = realistic_stream();
-    let path = out_dir("recording").join("realistic.mp4");
+    let path = fresh("recording", "realistic.mp4");
     let writer = RecordingWriter::create(
         &path,
         stream.video.clone(),
@@ -82,9 +86,8 @@ fn clean_finish_is_a_regular_mp4_with_exact_duration() {
 fn alignment_while_recording_and_after_finish() {
     require_ffmpeg!();
     let stream = alignment_stream();
-    let dir = out_dir("recording");
-    let path = dir.join("align.mp4");
-    let snapshot = dir.join("align_unfinished.mp4");
+    let path = fresh("recording", "align.mp4");
+    let snapshot = fresh("recording", "align_unfinished.mp4");
     let writer = RecordingWriter::create(
         &path,
         stream.video.clone(),
@@ -147,7 +150,7 @@ fn alignment_while_recording_and_after_finish() {
 fn queue_overflow_stops_the_recording_but_leaves_a_valid_file() {
     require_ffmpeg!();
     let stream = alignment_stream();
-    let path = out_dir("recording").join("overrun.mp4");
+    let path = fresh("recording", "overrun.mp4");
     let writer = RecordingWriter::create(
         &path,
         stream.video.clone(),
@@ -191,7 +194,7 @@ fn finish_without_video_is_an_error() {
     let Some(stream) = crate::common::tool("ffmpeg").map(|_| alignment_stream()) else {
         return;
     };
-    let path = out_dir("recording").join("no_video.mp4");
+    let path = fresh("recording", "no_video.mp4");
     let writer = RecordingWriter::create(
         &path,
         stream.video.clone(),
@@ -203,6 +206,9 @@ fn finish_without_video_is_an_error() {
         writer.push(p.clone()).unwrap();
     }
     assert!(matches!(writer.finish(), Err(Error::NoVideo)));
+    // Nothing was recorded, so no file is left behind (it would be a
+    // 52-byte MP4 that no player opens).
+    assert!(!path.exists());
 }
 
 // ---- Crash safety ------------------------------------------------------------
@@ -337,13 +343,13 @@ fn last_pushed(lines: &[String]) -> i64 {
 
 /// Kills a recording child process at random moments and checks that each
 /// file opens, decodes without errors and plays up to shortly before the
-/// kill. Then records a run to completion in a child and checks the clean
-/// file.
+/// kill; then runs `recover` on it and checks the result, now a regular MP4,
+/// in both readers. Finally records a run to completion in a child and
+/// checks the clean file.
 #[test]
 fn crash_safety_under_kill() {
     require_ffmpeg!();
     realistic_stream(); // make sure the fixture exists before spawning
-    let dir = out_dir("crash");
     let mut seed = u64::from(
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -355,7 +361,7 @@ fn crash_safety_under_kill() {
             .wrapping_mul(6_364_136_223_846_793_005)
             .wrapping_add(1_442_695_040_888_963_407);
         let kill_ms = 1_200 + (seed >> 33) % 7_000;
-        let path = dir.join(format!("kill_{i}.mp4"));
+        let path = fresh("crash", &format!("kill_{i}.mp4"));
         let (pushed, _) = run_child(&path, None, Some(Duration::from_millis(kill_ms)));
         let pushed_s = pushed as f64 / 60.0;
 
@@ -388,10 +394,27 @@ fn crash_safety_under_kill() {
             (getf(a, "duration") - playable_s).abs() < 0.05,
             "audio duration"
         );
+
+        // Recovery: the same frames, in a regular MP4 that Media Foundation
+        // reads too.
+        assert_eq!(inspect_recording(&path).unwrap(), RecordingFile::Unfinished);
+        let Recovery::Recovered(recovered) = recover(&path).unwrap() else {
+            unreachable!("kill {i}");
+        };
+        assert_eq!(inspect_recording(&path).unwrap(), RecordingFile::Finished);
+        assert_eq!(mp4read::read(&path).top_kinds(), ["ftyp", "mdat", "moov"]);
+        let readers = read_both(&path);
+        println!("kill {i} recovered: {recovered:?}\n  {readers:?}");
+        assert_eq!(i64::try_from(recovered.video_frames).unwrap(), frames);
+        assert_eq!(recovered.bytes, mp4read::read(&path).file_size);
+        readers.assert_video(usize::try_from(frames).unwrap(), playable_s);
+        assert!((readers.ff_audio.unwrap() - playable_s).abs() < 0.05);
+        let (_, mf_audio_end) = readers.mf_audio.unwrap();
+        assert!((mf_audio_end - playable_s).abs() < 0.08, "{mf_audio_end}");
     }
 
     // Clean finish in a child process.
-    let path = dir.join("clean.mp4");
+    let path = fresh("crash", "clean.mp4");
     let (pushed, lines) = run_child(&path, Some(600), None);
     assert!(lines.iter().any(|l| l.starts_with("finished")), "{lines:?}");
     assert_eq!(pushed, 600);

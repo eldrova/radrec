@@ -1,4 +1,7 @@
-//! AAC sample entry support: AudioSpecificConfig checks and the `esds` box.
+//! AAC sample entry support: AudioSpecificConfig checks, the `esds` box and
+//! the silent frame used to fill holes in the audio.
+
+use std::sync::Arc;
 
 use rc_core::{AudioCodec, AudioTrackConfig};
 
@@ -48,6 +51,72 @@ pub(crate) fn checked_asc(config: &AudioTrackConfig) -> Result<&[u8], Error> {
         ));
     }
     Ok(asc)
+}
+
+/// One raw AAC-LC frame that decodes to a frame of digital silence, for a
+/// stereo track with 1024-sample frames (the only layout this recorder
+/// produces), or `None` for any other layout; the caller then leaves the
+/// hole unfilled.
+///
+/// The frame is a channel pair element with a common window and
+/// `max_sfb == 0` (no spectral data at all) followed by the end element: the
+/// well-known six bytes `21 10 04 60 8C 1C`. It does not depend on the
+/// sample rate.
+pub(crate) fn silent_frame(config: &AudioTrackConfig) -> Option<Arc<[u8]>> {
+    let asc = checked_asc(config).ok()?;
+    // channelConfiguration 2: one channel pair element, left and right.
+    let stereo = asc.get(1).is_some_and(|b| (b >> 3) & 0x0F == 2);
+    // frameLengthFlag set means 960-sample frames; the fill arithmetic and
+    // this frame's duration assume the usual 1024.
+    let short_frames = asc.get(1).is_some_and(|b| b & 0x04 != 0);
+    if !stereo || config.channels != 2 || config.samples_per_frame != 1024 || short_frames {
+        return None;
+    }
+    let mut bits = BitWriter::default();
+    bits.put(1, 3); // ID_CPE
+    bits.put(0, 4); // element_instance_tag
+    bits.put(1, 1); // common_window
+    // ics_info() for one long window with no scale factor bands.
+    bits.put(0, 1); // ics_reserved_bit
+    bits.put(0, 2); // window_sequence: ONLY_LONG_SEQUENCE
+    bits.put(1, 1); // window_shape: Kaiser-Bessel derived
+    bits.put(0, 6); // max_sfb
+    bits.put(0, 1); // predictor_data_present
+    bits.put(0, 2); // ms_mask_present
+    for _ in 0..2 {
+        // Any gain works with no spectral data; 140 is what encoders write.
+        bits.put(140, 8); // global_gain
+        bits.put(0, 3); // no pulse, TNS or gain control data
+    }
+    bits.put(7, 3); // ID_END
+    Some(Arc::from(bits.finish()))
+}
+
+/// Most-significant-bit-first bit packer; the last byte is zero padded.
+#[derive(Debug, Default)]
+struct BitWriter {
+    bytes: Vec<u8>,
+    used: u32,
+}
+
+impl BitWriter {
+    fn put(&mut self, value: u32, count: u32) {
+        for i in (0..count).rev() {
+            if self.used.is_multiple_of(8) {
+                self.bytes.push(0);
+            }
+            if (value >> i) & 1 == 1
+                && let Some(last) = self.bytes.last_mut()
+            {
+                *last |= 0x80 >> (self.used % 8);
+            }
+            self.used += 1;
+        }
+    }
+
+    fn finish(self) -> Vec<u8> {
+        self.bytes
+    }
 }
 
 /// Bitrate figures for the decoder config descriptor.
@@ -140,9 +209,24 @@ pub(crate) fn write_esds(b: &mut BoxBuf, asc: &[u8], rates: AacRates) -> Result<
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use super::*;
+
+    #[test]
+    fn silent_frames_have_the_expected_bits() {
+        let stereo = silent_frame(&config(&[0x11, 0x90])).unwrap();
+        assert_eq!(&stereo[..], [0x21, 0x10, 0x04, 0x60, 0x8C, 0x1C]);
+        // Mono, 5.1 and 960-sample frames are left alone.
+        let mut mono = config(&[0x11, 0x88]);
+        mono.channels = 1;
+        assert!(silent_frame(&mono).is_none());
+        let mut surround = config(&[0x11, 0xB0]);
+        surround.channels = 6;
+        assert!(silent_frame(&surround).is_none());
+        assert!(silent_frame(&config(&[0x11, 0x94])).is_none());
+        let mut odd = config(&[0x11, 0x90]);
+        odd.samples_per_frame = 960;
+        assert!(silent_frame(&odd).is_none());
+    }
 
     fn config(asc: &[u8]) -> AudioTrackConfig {
         AudioTrackConfig {

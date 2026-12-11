@@ -11,6 +11,17 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 rc-replay = { workspace = true }
+# Only the integration tests use these: they read the written files back
+# through the Media Foundation source reader (what the built-in Windows
+# players use), which is stricter than ffmpeg in places and ignores edit
+# lists. The library itself has no platform code.
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+] }
 
 [lints]
 workspace = true

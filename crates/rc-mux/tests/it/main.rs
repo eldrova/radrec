@@ -19,10 +19,24 @@ mod clip;
 #[cfg(test)]
 mod common;
 #[cfg(test)]
+mod findings;
+#[cfg(test)]
 mod fixtures;
 #[cfg(test)]
 mod large;
 #[cfg(test)]
+#[expect(
+    unsafe_code,
+    reason = "calls the Media Foundation source reader to check files as Windows players read them"
+)]
+mod mf;
+#[cfg(test)]
 mod mp4read;
 #[cfg(test)]
+mod players;
+#[cfg(test)]
+mod real;
+#[cfg(test)]
 mod recording;
+#[cfg(test)]
+mod recovery;
