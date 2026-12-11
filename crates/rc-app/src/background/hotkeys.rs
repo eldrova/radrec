@@ -267,7 +267,7 @@ impl Hotkeys {
     }
 
     /// The lease timer fired. Returns the registration problems if the suspension ran out and
-    /// the hotkeys were turned back on, `None` if it was renewed in the meantime.
+    /// the hotkeys were turned back on, `None` if it was renewed or ended in the meantime.
     pub fn on_lease_timer(&mut self) -> Option<Vec<String>> {
         if let Some(left) = self.lease.remaining(Instant::now()) {
             self.arm_lease_timer(left);
@@ -276,19 +276,21 @@ impl Hotkeys {
         if self.suspended {
             tracing::warn!("hotkey suspension was not renewed; turning the hotkeys back on");
         }
-        Some(self.resume())
+        self.resume()
     }
 
-    pub fn resume(&mut self) -> Vec<String> {
+    /// Ends a suspension. Returns the registration problems, or `None` if the hotkeys were not
+    /// suspended (and so nothing was registered again).
+    pub fn resume(&mut self) -> Option<Vec<String>> {
         self.lease.release();
         // SAFETY: killing a timer of our own window; one that does not exist is harmless.
         let _ = unsafe { KillTimer(Some(self.hwnd), LEASE_TIMER) };
         if !self.suspended {
-            return Vec::new();
+            return None;
         }
         self.suspended = false;
         tracing::info!("hotkeys resumed");
-        self.register_all()
+        Some(self.register_all())
     }
 
     fn register_all(&mut self) -> Vec<String> {

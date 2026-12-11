@@ -66,10 +66,8 @@ impl App {
             }
             Event::RawKey(key) => self.hotkeys.on_raw_key(key),
             Event::Timer(id) if Hotkeys::is_lease_timer(id) => {
-                if let Some(problems) = self.hotkeys.on_lease_timer() {
-                    self.status.hotkey_problems = problems;
-                    self.refresh_tray();
-                }
+                let resumed = self.hotkeys.on_lease_timer();
+                self.hotkeys_resumed(resumed);
             }
             Event::Timer(id) => {
                 if let Some(action) = self.hotkeys.on_wm_timer(id) {
@@ -234,10 +232,18 @@ impl App {
             Command::ReloadConfig => self.reload_config(),
             Command::SuspendHotkeys => self.hotkeys.suspend(ipc::SUSPEND_LEASE),
             Command::ResumeHotkeys => {
-                self.status.hotkey_problems = self.hotkeys.resume();
-                self.refresh_tray();
+                let resumed = self.hotkeys.resume();
+                self.hotkeys_resumed(resumed);
             }
             Command::Quit => quit(),
+        }
+    }
+
+    /// Shows what registering the hotkeys again turned up, if they were registered again.
+    fn hotkeys_resumed(&mut self, problems: Option<Vec<String>>) {
+        if let Some(problems) = problems {
+            self.status.hotkey_problems = problems;
+            self.refresh_tray();
         }
     }
 
