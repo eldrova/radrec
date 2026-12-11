@@ -1,0 +1,444 @@
+//! A stand-in "game" (or video player) for exercising the detector without
+//! launching real games: a D3D11 window with an adjustable pixel-shader
+//! load, optionally a silent looping sound so it owns an audio session.
+//!
+//! ```text
+//! fake_game [--windowed] [--load N] [--fps N] [--seconds N] [--title T]
+//!           [--audio] [--minimize-after N]
+//! fake_game --role launcher [--launcher-exits] [same options]
+//!     spawns `--role game` (window, no sound) and `--role audio` (sound,
+//!     no window) as siblings, like a launcher whose game plays sound from
+//!     a helper process
+//! fake_game --role audio --seconds N
+//! ```
+//!
+//! `--load` is the pixel-shader loop count per pixel (default 64; 0 just
+//! clears). `--fps` caps the frame rate (default: presents with vsync).
+
+#![expect(
+    unsafe_code,
+    reason = "test window: Win32 window, D3D11 and PlaySound FFI"
+)]
+
+use std::time::{Duration, Instant};
+
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+use windows::Win32::Graphics::Direct3D::{
+    D3D_DRIVER_TYPE_HARDWARE, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_SHADER_MACRO, ID3DBlob,
+};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_CREATE_DEVICE_FLAG, D3D11_SDK_VERSION, D3D11_VIEWPORT, D3D11CreateDeviceAndSwapChain,
+    ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader, ID3D11RenderTargetView, ID3D11Texture2D,
+    ID3D11VertexShader,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_MODE_DESC, DXGI_SAMPLE_DESC,
+};
+use windows::Win32::Graphics::Dxgi::{
+    DXGI_PRESENT, DXGI_SWAP_CHAIN_DESC, DXGI_SWAP_EFFECT_FLIP_DISCARD,
+    DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGISwapChain,
+};
+use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_LOOP, SND_MEMORY, SND_PURGE};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetSystemMetrics,
+    IDC_ARROW, LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassW,
+    SM_CXSCREEN, SM_CYSCREEN, SW_MINIMIZE, ShowWindow, TranslateMessage, WINDOW_EX_STYLE,
+    WM_DESTROY, WM_QUIT, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+};
+use windows::core::{HSTRING, PCSTR, PCWSTR, s, w};
+
+#[derive(Clone)]
+struct Opts {
+    role: String,
+    windowed: bool,
+    load: u32,
+    fps: Option<u32>,
+    seconds: u64,
+    title: String,
+    audio: bool,
+    minimize_after: Option<u64>,
+    launcher_exits: bool,
+    passthrough: Vec<String>,
+}
+
+fn parse() -> Opts {
+    let mut o = Opts {
+        role: "game".into(),
+        windowed: false,
+        load: 64,
+        fps: None,
+        seconds: 60,
+        title: "Fake Game".into(),
+        audio: false,
+        minimize_after: None,
+        launcher_exits: false,
+        passthrough: Vec::new(),
+    };
+    let mut it = std::env::args().skip(1);
+    while let Some(a) = it.next() {
+        let mut next = || it.next().unwrap_or_default();
+        match a.as_str() {
+            "--role" => o.role = next(),
+            "--windowed" => {
+                o.windowed = true;
+                o.passthrough.push(a);
+            }
+            "--load" => {
+                let v = next();
+                o.load = v.parse().unwrap_or(64);
+                o.passthrough.extend(["--load".into(), v]);
+            }
+            "--fps" => {
+                let v = next();
+                o.fps = v.parse().ok();
+                o.passthrough.extend(["--fps".into(), v]);
+            }
+            "--seconds" => {
+                let v = next();
+                o.seconds = v.parse().unwrap_or(60);
+                o.passthrough.extend(["--seconds".into(), v]);
+            }
+            "--title" => {
+                let v = next();
+                o.title.clone_from(&v);
+                o.passthrough.extend(["--title".into(), v]);
+            }
+            "--audio" => o.audio = true,
+            "--minimize-after" => {
+                let v = next();
+                o.minimize_after = v.parse().ok();
+                o.passthrough.extend(["--minimize-after".into(), v]);
+            }
+            "--launcher-exits" => o.launcher_exits = true,
+            other => {
+                eprintln!("fake_game: unknown argument {other:?}");
+                std::process::exit(2);
+            }
+        }
+    }
+    o
+}
+
+fn main() {
+    let o = parse();
+    match o.role.as_str() {
+        "launcher" => launcher(&o),
+        "audio" => {
+            let _sound = Sound::start();
+            println!("fake_game audio pid {}", std::process::id());
+            std::thread::sleep(Duration::from_secs(o.seconds));
+        }
+        _ => {
+            let _sound = o.audio.then(Sound::start);
+            println!("fake_game pid {}", std::process::id());
+            if let Err(e) = run_window(&o) {
+                eprintln!("fake_game: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+}
+
+fn launcher(o: &Opts) {
+    let exe = std::env::current_exe().unwrap_or_default();
+    println!("fake_game launcher pid {}", std::process::id());
+    let game = std::process::Command::new(&exe)
+        .args(["--role", "game"])
+        .args(&o.passthrough)
+        .spawn();
+    let audio = std::process::Command::new(&exe)
+        .args(["--role", "audio", "--seconds", &o.seconds.to_string()])
+        .spawn();
+    match (&game, &audio) {
+        (Ok(g), Ok(a)) => println!("  game pid {}, audio pid {}", g.id(), a.id()),
+        _ => eprintln!(
+            "fake_game: spawn failed: {:?} {:?}",
+            game.as_ref().err(),
+            audio.as_ref().err()
+        ),
+    }
+    if o.launcher_exits {
+        std::thread::sleep(Duration::from_secs(3));
+        println!("  launcher exiting");
+        return;
+    }
+    if let Ok(mut g) = game {
+        let _ = g.wait();
+    }
+    if let Ok(mut a) = audio {
+        let _ = a.wait();
+    }
+}
+
+/// A silent looping WAV played with PlaySound; owns an audio session.
+struct Sound {
+    _wav: Vec<u8>,
+}
+
+impl Sound {
+    fn start() -> Sound {
+        let rate = 48_000u32;
+        let data_len = rate * 4; // one second, 16-bit stereo
+        let mut wav = Vec::with_capacity(44 + data_len as usize);
+        wav.extend(b"RIFF");
+        wav.extend((36 + data_len).to_le_bytes());
+        wav.extend(b"WAVEfmt ");
+        wav.extend(16u32.to_le_bytes());
+        wav.extend(1u16.to_le_bytes()); // PCM
+        wav.extend(2u16.to_le_bytes());
+        wav.extend(rate.to_le_bytes());
+        wav.extend((rate * 4).to_le_bytes());
+        wav.extend(4u16.to_le_bytes());
+        wav.extend(16u16.to_le_bytes());
+        wav.extend(b"data");
+        wav.extend(data_len.to_le_bytes());
+        wav.resize(44 + data_len as usize, 0);
+        // SAFETY: with SND_MEMORY the "name" is a pointer to a complete WAV
+        // image, which `Sound` keeps alive until PlaySound is purged in Drop.
+        let ok = unsafe {
+            PlaySoundW(
+                PCWSTR(wav.as_ptr().cast()),
+                None,
+                SND_MEMORY | SND_ASYNC | SND_LOOP,
+            )
+        };
+        if !ok.as_bool() {
+            eprintln!("fake_game: PlaySound failed");
+        }
+        Sound { _wav: wav }
+    }
+}
+
+impl Drop for Sound {
+    fn drop(&mut self) {
+        // SAFETY: stops any sound of this process before the buffer is freed.
+        let _ = unsafe { PlaySoundW(PCWSTR::null(), None, SND_PURGE) };
+    }
+}
+
+// SAFETY: only Windows calls this, as the window procedure registered in
+// `run_window`, with valid message arguments.
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if msg == WM_DESTROY {
+        // SAFETY: called on the window's own thread.
+        unsafe { PostQuitMessage(0) };
+        return LRESULT(0);
+    }
+    // SAFETY: forwards the unmodified message to the default procedure.
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+const SHADER: &str = r"
+float4 vs(uint id : SV_VertexID) : SV_Position {
+    float2 uv = float2((id << 1) & 2, id & 2);
+    return float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
+}
+float4 ps(float4 pos : SV_Position) : SV_Target {
+    float v = pos.x * 0.001;
+    [loop] for (int i = 0; i < ITER; i++) { v = sin(v * 1.0001 + pos.y * 0.0001) + cos(v); }
+    return float4(frac(v), 0.2, 0.4, 1);
+}
+";
+
+fn compile(entry: PCSTR, target: PCSTR, iterations: u32) -> windows::core::Result<ID3DBlob> {
+    let iter = std::ffi::CString::new(iterations.to_string()).unwrap_or_default();
+    let defines = [
+        D3D_SHADER_MACRO {
+            Name: s!("ITER"),
+            Definition: PCSTR(iter.as_ptr().cast()),
+        },
+        D3D_SHADER_MACRO::default(),
+    ];
+    let mut code = None;
+    let mut errors = None;
+    // SAFETY: the source slice, the NUL-terminated define array and the
+    // entry/target strings all outlive the call; outputs are valid locals.
+    unsafe {
+        D3DCompile(
+            SHADER.as_ptr().cast(),
+            SHADER.len(),
+            PCSTR::null(),
+            Some(defines.as_ptr()),
+            None,
+            entry,
+            target,
+            0,
+            0,
+            &raw mut code,
+            Some(&raw mut errors),
+        )?;
+    }
+    code.ok_or_else(|| windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL))
+}
+
+fn blob_bytes(blob: &ID3DBlob) -> &[u8] {
+    // SAFETY: the blob owns `GetBufferSize()` bytes at `GetBufferPointer()`
+    // for as long as it is alive, which the returned borrow ties to.
+    unsafe {
+        std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())
+    }
+}
+
+fn run_window(o: &Opts) -> windows::core::Result<()> {
+    // SAFETY: process-wide DPI setting, called once before any window exists.
+    let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    // SAFETY: plain Win32 calls with static strings and a valid WNDCLASSW.
+    let hwnd = unsafe {
+        let instance = GetModuleHandleW(None)?;
+        let class = WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(wndproc),
+            hInstance: instance.into(),
+            hCursor: LoadCursorW(None, IDC_ARROW)?,
+            lpszClassName: w!("rc_detect_fake_game"),
+            ..Default::default()
+        };
+        RegisterClassW(&raw const class);
+        let (style, x, y, width, height) = if o.windowed {
+            (WS_OVERLAPPEDWINDOW | WS_VISIBLE, 100, 100, 1280, 720)
+        } else {
+            (
+                WS_POPUP | WS_VISIBLE,
+                0,
+                0,
+                GetSystemMetrics(SM_CXSCREEN),
+                GetSystemMetrics(SM_CYSCREEN),
+            )
+        };
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("rc_detect_fake_game"),
+            &HSTRING::from(o.title.as_str()),
+            style,
+            x,
+            y,
+            width,
+            height,
+            None,
+            None,
+            Some(instance.into()),
+            None,
+        )?
+    };
+
+    let desc = DXGI_SWAP_CHAIN_DESC {
+        BufferDesc: DXGI_MODE_DESC {
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            ..Default::default()
+        },
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+        BufferCount: 2,
+        OutputWindow: hwnd,
+        Windowed: true.into(),
+        SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+        ..Default::default()
+    };
+    let mut swap: Option<IDXGISwapChain> = None;
+    let mut device: Option<ID3D11Device> = None;
+    let mut context: Option<ID3D11DeviceContext> = None;
+    // SAFETY: `desc` and the out pointers are valid locals for the call.
+    unsafe {
+        D3D11CreateDeviceAndSwapChain(
+            None,
+            D3D_DRIVER_TYPE_HARDWARE,
+            Default::default(),
+            D3D11_CREATE_DEVICE_FLAG(0),
+            None,
+            D3D11_SDK_VERSION,
+            Some(&raw const desc),
+            Some(&raw mut swap),
+            Some(&raw mut device),
+            None,
+            Some(&raw mut context),
+        )?;
+    }
+    let fail = || windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL);
+    let (swap, device, context) = (
+        swap.ok_or_else(fail)?,
+        device.ok_or_else(fail)?,
+        context.ok_or_else(fail)?,
+    );
+    let vs_blob = compile(s!("vs"), s!("vs_5_0"), o.load)?;
+    let ps_blob = compile(s!("ps"), s!("ps_5_0"), o.load)?;
+    let mut vs: Option<ID3D11VertexShader> = None;
+    let mut ps: Option<ID3D11PixelShader> = None;
+    let mut rtv: Option<ID3D11RenderTargetView> = None;
+    // SAFETY: bytecode slices come from live blobs; out pointers are locals.
+    let (width, height) = unsafe {
+        device.CreateVertexShader(blob_bytes(&vs_blob), None, Some(&raw mut vs))?;
+        device.CreatePixelShader(blob_bytes(&ps_blob), None, Some(&raw mut ps))?;
+        let back: ID3D11Texture2D = swap.GetBuffer(0)?;
+        device.CreateRenderTargetView(&back, None, Some(&raw mut rtv))?;
+        let mut d = Default::default();
+        back.GetDesc(&raw mut d);
+        (d.Width, d.Height)
+    };
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "window sizes are small integers"
+    )]
+    let viewport = D3D11_VIEWPORT {
+        Width: width as f32,
+        Height: height as f32,
+        MaxDepth: 1.0,
+        ..Default::default()
+    };
+
+    let started = Instant::now();
+    let frame = o
+        .fps
+        .map(|f| Duration::from_secs_f64(1.0 / f64::from(f.max(1))));
+    let mut minimized = false;
+    let mut msg = MSG::default();
+    'frames: loop {
+        // SAFETY: standard message pump on the window's thread.
+        unsafe {
+            while PeekMessageW(&raw mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                if msg.message == WM_QUIT {
+                    break 'frames;
+                }
+                let _ = TranslateMessage(&raw const msg);
+                DispatchMessageW(&raw const msg);
+            }
+        }
+        let elapsed = started.elapsed();
+        if elapsed >= Duration::from_secs(o.seconds) {
+            break;
+        }
+        if !minimized
+            && o.minimize_after
+                .is_some_and(|m| elapsed >= Duration::from_secs(m))
+        {
+            minimized = true;
+            // SAFETY: `hwnd` is this thread's live window.
+            let _ = unsafe { ShowWindow(hwnd, SW_MINIMIZE) };
+        }
+        let frame_start = Instant::now();
+        // SAFETY: all objects are live and owned by this thread.
+        unsafe {
+            context.OMSetRenderTargets(Some(&[rtv.clone()]), None);
+            context.RSSetViewports(Some(&[viewport]));
+            context.ClearRenderTargetView(rtv.as_ref().ok_or_else(fail)?, &[0.1, 0.1, 0.1, 1.0]);
+            if o.load > 0 {
+                context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                context.VSSetShader(vs.as_ref(), None);
+                context.PSSetShader(ps.as_ref(), None);
+                context.Draw(3, 0);
+            }
+            let _ = swap.Present(u32::from(frame.is_none()), DXGI_PRESENT(0));
+        }
+        if let Some(frame) = frame {
+            std::thread::sleep(frame.saturating_sub(frame_start.elapsed()));
+        }
+    }
+    Ok(())
+}
