@@ -17,6 +17,7 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+use windows::core::PCWSTR;
 
 /// Makes coordinates and screen grabs use physical pixels.
 pub fn make_dpi_aware() {
@@ -24,17 +25,58 @@ pub fn make_dpi_aware() {
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
 }
 
-/// The current mode of the primary display as (width, height, hertz).
-pub fn current_mode() -> Result<(u32, u32, u32), Box<dyn Error>> {
+/// The display the capture targets and its current mode.
+#[derive(Debug, Clone)]
+pub struct Display {
+    /// Device name, or "primary" when no override is in effect.
+    pub name: String,
+    /// Top-left corner on the virtual desktop, in physical pixels.
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub hertz: u32,
+}
+
+fn display_mode(device: Option<&str>) -> Option<Display> {
     let mut mode = DEVMODEW {
-        dmSize: u16::try_from(size_of::<DEVMODEW>())?,
+        dmSize: u16::try_from(size_of::<DEVMODEW>()).ok()?,
         ..Default::default()
     };
-    // SAFETY: `mode` is a live DEVMODEW with its size field set.
-    if !unsafe { EnumDisplaySettingsW(None, ENUM_CURRENT_SETTINGS, &raw mut mode) }.as_bool() {
-        return Err("EnumDisplaySettingsW failed".into());
+    let wide: Option<Vec<u16>> = device.map(|name| name.encode_utf16().chain([0]).collect());
+    let name = wide
+        .as_ref()
+        .map_or(PCWSTR::null(), |wide| PCWSTR(wide.as_ptr()));
+    // SAFETY: `mode` is a live DEVMODEW with its size field set; `name` is
+    // null or points at the NUL-terminated `wide`, which outlives the call.
+    if !unsafe { EnumDisplaySettingsW(name, ENUM_CURRENT_SETTINGS, &raw mut mode) }.as_bool() {
+        return None;
     }
-    Ok((mode.dmPelsWidth, mode.dmPelsHeight, mode.dmDisplayFrequency))
+    // SAFETY: for a display device the union holds the display variant, whose
+    // position field the call filled in.
+    let position = unsafe { mode.Anonymous1.Anonymous2.dmPosition };
+    Some(Display {
+        name: device.unwrap_or("primary").to_owned(),
+        x: position.x,
+        y: position.y,
+        width: mode.dmPelsWidth,
+        height: mode.dmPelsHeight,
+        hertz: mode.dmDisplayFrequency,
+    })
+}
+
+/// The display the library captures: the one `RC_CAPTURE_MONITOR` names when
+/// it is attached, otherwise the primary (the library's own rule).
+pub fn target_display() -> Result<Display, Box<dyn Error>> {
+    let wanted = std::env::var(rc_capture::MONITOR_OVERRIDE).ok();
+    let wanted = wanted
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
+    wanted
+        .and_then(|name| display_mode(Some(name)))
+        .or_else(|| display_mode(None))
+        .ok_or_else(|| "EnumDisplaySettingsW failed".into())
 }
 
 /// Switches the primary display to `width` x `height` temporarily
@@ -53,9 +95,10 @@ pub fn set_temporary_mode(width: u32, height: u32) -> Result<(), Box<dyn Error>>
     mode.dmPelsHeight = height;
     mode.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
     for flags in [CDS_TEST, CDS_FULLSCREEN] {
-        // SAFETY: `mode` outlives the call; no window or parameter pointers.
-        let result =
-            unsafe { ChangeDisplaySettingsExW(None, Some(&raw const mode), None, flags, None) };
+        let wanted = Some(&raw const mode);
+        // SAFETY: `wanted` points at `mode`, which outlives the call; no
+        // window or parameter pointers are passed.
+        let result = unsafe { ChangeDisplaySettingsExW(None, wanted, None, flags, None) };
         if result != DISP_CHANGE_SUCCESSFUL {
             return Err(format!("the display refused {width}x{height}: code {}", result.0).into());
         }
@@ -133,7 +176,7 @@ fn grab(x: i32, y: i32, width: i32, height: i32) -> Result<Vec<u8>, Box<dyn Erro
     }
 }
 
-/// What the outermost pixels of the screen look like.
+/// What the outermost pixels of the display look like.
 #[derive(Debug, Clone, Copy)]
 pub struct EdgeReport {
     /// Share of each edge (top, bottom, left, right) covered by that edge's
@@ -144,16 +187,20 @@ pub struct EdgeReport {
 }
 
 /// Looks for the Windows capture border: a frame of one colour around the
-/// whole screen. Grabs the outermost pixel row of each edge with GDI and
+/// whole captured display. Grabs the outermost pixel row of each edge with GDI and
 /// reports how uniform they are; only these figures leave this function.
-pub fn screen_edges(width: u32, height: u32) -> Result<EdgeReport, Box<dyn Error>> {
+pub fn screen_edges(display: &Display) -> Result<EdgeReport, Box<dyn Error>> {
     const THICKNESS: i32 = 1;
-    let (w, h) = (i32::try_from(width)?, i32::try_from(height)?);
+    let (x, y) = (display.x, display.y);
+    let (w, h) = (
+        i32::try_from(display.width)?,
+        i32::try_from(display.height)?,
+    );
     let strips = [
-        grab(0, 0, w, THICKNESS)?,
-        grab(0, h - THICKNESS, w, THICKNESS)?,
-        grab(0, 0, THICKNESS, h)?,
-        grab(w - THICKNESS, 0, THICKNESS, h)?,
+        grab(x, y, w, THICKNESS)?,
+        grab(x, y + h - THICKNESS, w, THICKNESS)?,
+        grab(x, y, THICKNESS, h)?,
+        grab(x + w - THICKNESS, y, THICKNESS, h)?,
     ];
     let mut dominant_share = [0.0; 4];
     let mut colours = Vec::with_capacity(4);

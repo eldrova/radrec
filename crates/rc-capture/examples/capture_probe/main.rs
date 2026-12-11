@@ -3,14 +3,26 @@
 //! ```text
 //! capture_probe [--seconds N] [--label TEXT]
 //!     tuning:   [--interval-us N] [--buffers N] [--gpu-timing on|off]
-//!               [--priority library|normal|above|highest|time-critical]
+//!               [--priority library|library-wait|normal|above|highest|time-critical]
 //!     session:  [--cursor on|off] [--border on|off]
+//!     start:    [--start-at zero|upcoming|INDEX] [--epoch-age SECONDS]
+//!               [--apartment sta|mta]         COM apartment of the calling thread
 //!     consumer: [--hold N]            keep N handles alive like an encoder would
 //!     output:   [--dump N] [--crop X,Y,W,H] [--csv FILE]     (written to out\)
-//!     outages:  [--fault device-lost|item-closed|session@SECONDS]...
+//!     outages:  [--fault device-lost|item-closed|session|silent@SECONDS]...
+//!               [--silence-limit MILLISECONDS]  watchdog limit (library: 20 s)
 //!               [--stall MILLISECONDS@SECONDS]
+//!               [--lost-hold MILLISECONDS]    after a lost device, retry
+//!                                             `next_frame` naively this long
+//!     overload: [--slow-caller MIN-MAX@SECONDS+SECONDS]       sleep MIN..MAX ms
+//!                                             after every call, like a slow encoder
+//!               [--slow-policy naive|skip-late]  skip-late: no sleep for slots
+//!                                             more than 100 ms late (the app's rule)
+//!               [--cpu-load THREADS@SECONDS+SECONDS]          busy threads
+//!               [--work SPIN_US+BLOCK_US]     after every call: spin, sleep, spin,
+//!                                             like an encoder that briefly blocks
 //!               [--mode WIDTHxHEIGHT@SECONDS+SECONDS]         temporary display mode
-//!     checks:   [--cursor-check] [--border-check]
+//!     checks:   [--cursor-check] [--border-check] [--border-watch]
 //! ```
 //!
 //! The report covers, per run: new versus repeated slots, index continuity
@@ -27,17 +39,23 @@ use std::collections::VecDeque;
 use std::error::Error;
 use std::fmt::Write as _;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use rc_capture::{
-    Border, CaptureConfig, CursorCapture, Fault, GpuTiming, GraphicsDevice, MonitorCapture,
-    PacingThread, SharedTexture, Stats, epoch_now, qpc_ticks, read_nv12,
+    Border, CaptureConfig, CursorCapture, Fault, FirstSlot, GpuTiming, GraphicsDevice,
+    MonitorCapture, PacingThread, SharedTexture, Stats, epoch_now, qpc_ticks, read_nv12,
 };
-use rc_core::OutputFormat;
+use rc_core::{Epoch, OutputFormat};
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoInitializeEx};
+use windows::Win32::System::ProcessStatus::{
+    GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+};
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentThread, SetThreadPriority, THREAD_PRIORITY,
-    THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_NORMAL,
-    THREAD_PRIORITY_TIME_CRITICAL,
+    GetCurrentProcess, GetCurrentThread, GetProcessHandleCount, GetThreadPriority,
+    SetThreadPriority, THREAD_PRIORITY, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST,
+    THREAD_PRIORITY_NORMAL, THREAD_PRIORITY_TIME_CRITICAL,
 };
 use windows::Win32::System::WindowsProgramming::{QueryProcessCycleTime, QueryThreadCycleTime};
 
@@ -58,9 +76,84 @@ struct Options {
     csv: Option<String>,
     faults: Vec<(Fault, f64)>,
     stall: Option<(u64, f64)>,
+    /// How long to call `next_frame` in a naive loop after a lost device.
+    lost_hold: Duration,
+    slow_caller: Option<SlowCaller>,
+    cpu_load: Option<(usize, f64, f64)>,
+    /// Caller work after every call: spin, block, spin (microseconds).
+    work: Option<(u64, u64)>,
+    first: FirstSlot,
+    /// How far in the past the epoch lies when the capture starts.
+    epoch_age: f64,
+    silence_limit: Option<Duration>,
+    apartment: Option<Apartment>,
     mode: Option<(u32, u32, f64, f64)>,
     cursor_check: bool,
     border_check: bool,
+    border_watch: bool,
+}
+
+/// The COM apartment the probe's main thread joins before starting capture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Apartment {
+    SingleThreaded,
+    MultiThreaded,
+}
+
+/// Where the run sits on the clock.
+#[derive(Debug, Clone, Copy)]
+struct Timeline {
+    /// The capture's epoch (QPC ticks).
+    epoch: i64,
+    /// When the run began (QPC ticks): the zero of every `@SECONDS` option
+    /// and of the event log. The epoch, unless `--epoch-age` moved that into
+    /// the past.
+    origin: i64,
+    /// Index of the first slot in the log.
+    base: u64,
+    fps: u32,
+}
+
+impl Timeline {
+    /// When the slot at `offset` in the log is due.
+    fn due(&self, offset: usize) -> i64 {
+        let index = self.base + u64::try_from(offset).unwrap_or(0);
+        self.epoch + i64::try_from(index * 10_000_000 / u64::from(self.fps)).unwrap_or(i64::MAX)
+    }
+
+    /// Seconds from the start of the run to a QPC time.
+    fn seconds(&self, ticks: i64) -> f64 {
+        ticks_ms(ticks - self.origin) / 1000.0
+    }
+}
+
+/// A caller that is slower than the slot rate for a while.
+#[derive(Debug, Clone, Copy)]
+struct SlowCaller {
+    min_ms: u64,
+    max_ms: u64,
+    start: f64,
+    length: f64,
+    policy: SlowPolicy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SlowPolicy {
+    /// Every slot costs the caller the sleep.
+    Naive,
+    /// Slots delivered more than 100 ms late cost nothing (the application
+    /// does not encode them).
+    SkipLate,
+}
+
+/// `A@B+C` as (A, B, C).
+fn at_window<'a>(
+    text: &'a str,
+    usage: &'static str,
+) -> Result<(&'a str, f64, f64), Box<dyn Error>> {
+    let (what, when) = text.split_once('@').ok_or(usage)?;
+    let (start, length) = when.split_once('+').ok_or(usage)?;
+    Ok((what, start.parse()?, length.parse()?))
 }
 
 fn on_off(text: &str) -> Result<bool, Box<dyn Error>> {
@@ -83,9 +176,18 @@ fn parse_options() -> Result<Options, Box<dyn Error>> {
         csv: None,
         faults: Vec::new(),
         stall: None,
+        lost_hold: Duration::ZERO,
+        slow_caller: None,
+        cpu_load: None,
+        work: None,
+        first: FirstSlot::Zero,
+        epoch_age: 0.0,
+        silence_limit: None,
+        apartment: None,
         mode: None,
         cursor_check: false,
         border_check: false,
+        border_watch: false,
     };
     options.config.tuning.gpu_timing = GpuTiming::On;
     let mut args = std::env::args().skip(1);
@@ -107,8 +209,14 @@ fn parse_options() -> Result<Options, Box<dyn Error>> {
                 };
             }
             "--priority" => {
-                options.priority = match value()?.as_str() {
+                let text = value()?;
+                options.config.tuning.pacing_thread = PacingThread::Highest;
+                options.priority = match text.as_str() {
                     "library" => None,
+                    "library-wait" => {
+                        options.config.tuning.pacing_thread = PacingThread::HighestWhileWaiting;
+                        None
+                    }
                     "normal" => Some(THREAD_PRIORITY_NORMAL),
                     "above" => Some(THREAD_PRIORITY_ABOVE_NORMAL),
                     "highest" => Some(THREAD_PRIORITY_HIGHEST),
@@ -119,6 +227,32 @@ fn parse_options() -> Result<Options, Box<dyn Error>> {
                     options.config.tuning.pacing_thread = PacingThread::Unchanged;
                 }
             }
+            "--start-at" => {
+                options.first = match value()?.as_str() {
+                    "zero" => FirstSlot::Zero,
+                    "upcoming" => FirstSlot::Upcoming,
+                    index => FirstSlot::Index(index.parse()?),
+                };
+            }
+            "--epoch-age" => options.epoch_age = value()?.parse()?,
+            "--silence-limit" => {
+                options.silence_limit = Some(Duration::from_millis(value()?.parse()?));
+            }
+            "--apartment" => {
+                options.apartment = Some(match value()?.as_str() {
+                    "sta" => Apartment::SingleThreaded,
+                    "mta" => Apartment::MultiThreaded,
+                    other => return Err(format!("unknown apartment {other}").into()),
+                });
+            }
+            "--work" => {
+                let text = value()?;
+                let (spin, block) = text
+                    .split_once('+')
+                    .ok_or("--work wants SPIN_US+BLOCK_US")?;
+                options.work = Some((spin.parse()?, block.parse()?));
+            }
+            "--border-watch" => options.border_watch = true,
             "--cursor" => {
                 options.config.cursor = if on_off(&value()?)? {
                     CursorCapture::Shown
@@ -156,6 +290,7 @@ fn parse_options() -> Result<Options, Box<dyn Error>> {
                     "device-lost" => Fault::DeviceLost,
                     "item-closed" => Fault::ItemClosed,
                     "session" => Fault::SessionFailure,
+                    "silent" => Fault::SilentSession,
                     other => return Err(format!("unknown fault {other}").into()),
                 };
                 options.faults.push((fault, at.parse()?));
@@ -164,6 +299,44 @@ fn parse_options() -> Result<Options, Box<dyn Error>> {
                 let text = value()?;
                 let (ms, at) = text.split_once('@').ok_or("--stall wants MS@SECONDS")?;
                 options.stall = Some((ms.parse()?, at.parse()?));
+            }
+            "--lost-hold" => options.lost_hold = Duration::from_millis(value()?.parse()?),
+            "--slow-caller" => {
+                let text = value()?;
+                let usage = "--slow-caller wants MIN-MAX@START+LENGTH";
+                let (range, start, length) = at_window(&text, usage)?;
+                let (min, max) = range.split_once('-').ok_or(usage)?;
+                let (min_ms, max_ms): (u64, u64) = (min.parse()?, max.parse()?);
+                if max_ms < min_ms {
+                    return Err(usage.into());
+                }
+                options.slow_caller = Some(SlowCaller {
+                    min_ms,
+                    max_ms,
+                    start,
+                    length,
+                    policy: options
+                        .slow_caller
+                        .map_or(SlowPolicy::Naive, |slow| slow.policy),
+                });
+            }
+            "--slow-policy" => {
+                let policy = match value()?.as_str() {
+                    "naive" => SlowPolicy::Naive,
+                    "skip-late" => SlowPolicy::SkipLate,
+                    other => return Err(format!("unknown slow policy {other}").into()),
+                };
+                let slow = options
+                    .slow_caller
+                    .as_mut()
+                    .ok_or("--slow-policy goes after --slow-caller")?;
+                slow.policy = policy;
+            }
+            "--cpu-load" => {
+                let text = value()?;
+                let (threads, start, length) =
+                    at_window(&text, "--cpu-load wants THREADS@START+LENGTH")?;
+                options.cpu_load = Some((threads.parse()?, start, length));
             }
             "--mode" => {
                 let text = value()?;
@@ -196,6 +369,13 @@ struct Slot {
     source_time: Option<i64>,
     /// QPC time `next_frame` returned.
     returned_at: i64,
+    /// QPC time `next_frame` was called.
+    called_at: i64,
+    /// QPC time the caller had finished its own work on the slot.
+    finished_at: i64,
+    /// For a slot the slow caller "encoded": whether its picture differs
+    /// from the one it encoded before.
+    encoded: Option<bool>,
 }
 
 /// CPU cycles consumed so far by (this thread, this process), and the
@@ -303,18 +483,35 @@ fn main() -> Result<(), Box<dyn Error>> {
         unsafe { SetThreadPriority(GetCurrentThread(), priority) }?;
     }
 
-    let (mode_width, mode_height, mode_hz) = screen::current_mode()?;
+    let display = screen::target_display()?;
     println!("== capture_probe {} ==", options.label);
     println!(
-        "display {mode_width}x{mode_height} @ {mode_hz} Hz | min update interval {} us | frame pool buffers {} | cursor {:?} | border {:?} | pacing thread priority {}",
+        "display {} {}x{} @ {} Hz | min update interval {} us | frame pool buffers {} | cursor {:?} | border {:?} | pacing thread priority {}",
+        display.name,
+        display.width,
+        display.height,
+        display.hertz,
         options.config.tuning.min_update_interval.as_micros(),
         options.config.tuning.frame_pool_buffers,
         options.config.cursor,
         options.config.tuning.border,
-        options
-            .priority
-            .map_or_else(|| "raised by the library".to_owned(), |p| p.0.to_string()),
+        options.priority.map_or_else(
+            || format!("library: {:?}", options.config.tuning.pacing_thread),
+            |p| p.0.to_string()
+        ),
     );
+    if let Some(apartment) = options.apartment {
+        let model = match apartment {
+            Apartment::SingleThreaded => COINIT_APARTMENTTHREADED,
+            Apartment::MultiThreaded => COINIT_MULTITHREADED,
+        };
+        // SAFETY: no pointers; initialises COM on this thread for the rest
+        // of the process's life.
+        unsafe { CoInitializeEx(None, model) }.ok()?;
+        println!(
+            "the calling thread joined a {apartment:?} apartment and does not pump messages while capture starts"
+        );
+    }
 
     let fps = options.config.format.fps;
     let total_slots = options.seconds * u64::from(fps);
@@ -340,28 +537,108 @@ fn main() -> Result<(), Box<dyn Error>> {
         })
     });
 
+    let (handles_start, private_start) = process_resources();
     let setup_start = qpc_ticks();
     let mut graphics = GraphicsDevice::new()?;
     let device_ready = qpc_ticks();
-    let epoch = epoch_now();
-    let mut capture = MonitorCapture::start(&graphics, options.config, epoch)?;
+    let origin = epoch_now().qpc_ticks;
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "an epoch age is at most a few weeks of ticks"
+    )]
+    let epoch = Epoch {
+        qpc_ticks: origin - (options.epoch_age * 1e7) as i64,
+    };
+    // A start that hangs must not hang the probe.
+    let start_returned = Arc::new(AtomicBool::new(false));
+    {
+        let returned = Arc::clone(&start_returned);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(15));
+            if !returned.load(Ordering::Acquire) {
+                println!("capture start did not return within 15 s: HANG");
+                std::process::exit(3);
+            }
+        });
+    }
+    // Busy threads at normal priority: a stand-in for a game that keeps
+    // every core occupied.
+    let load_thread = options.cpu_load.map(|(threads, start, length)| {
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs_f64(start));
+            let until = Instant::now() + Duration::from_secs_f64(length);
+            let spinners: Vec<_> = (0..threads)
+                .map(|_| {
+                    std::thread::spawn(move || {
+                        let mut value = 1_u64;
+                        while Instant::now() < until {
+                            for _ in 0..10_000 {
+                                value = std::hint::black_box(
+                                    value
+                                        .wrapping_mul(6_364_136_223_846_793_005)
+                                        .wrapping_add(1),
+                                );
+                            }
+                        }
+                    })
+                })
+                .collect();
+            for spinner in spinners {
+                let _ = spinner.join();
+            }
+        })
+    });
+    let mut capture = if options.first == FirstSlot::Zero {
+        // The original entry point, kept in use so that it stays covered.
+        MonitorCapture::start(&graphics, options.config, epoch)?
+    } else {
+        MonitorCapture::start_at(&graphics, options.config, epoch, options.first)?
+    };
     let started = qpc_ticks();
+    start_returned.store(true, Ordering::Release);
     println!(
         "startup: device {:.1} ms, capture start (shaders, pool, session, first frame) {:.1} ms",
         ticks_ms(device_ready - setup_start),
         ticks_ms(started - device_ready),
     );
+    if let Some(limit) = options.silence_limit {
+        capture.set_silence_limit(limit);
+    }
+    if options.epoch_age > 0.0 || options.first != FirstSlot::Zero {
+        println!(
+            "epoch {:.3} s before the start | first slot {:?} | first index {} (the slot due now is {})",
+            ticks_ms(started - epoch.qpc_ticks) / 1000.0,
+            options.first,
+            capture.next_index(),
+            u64::try_from(started - epoch.qpc_ticks).unwrap_or(0) * u64::from(fps) / 10_000_000,
+        );
+        drain_backlog(&mut capture, fps);
+    }
+    let timeline = Timeline {
+        epoch: epoch.qpc_ticks,
+        origin,
+        base: capture.next_index(),
+        fps,
+    };
+    let border_watch = options
+        .border_watch
+        .then(|| BorderWatch::start(display.clone(), origin));
 
     let (thread_cycles_start, process_cycles_start, tsc_start) = cpu_cycles();
     let loop_start = qpc_ticks();
-    let mut expected_index = 0_u64;
+    let mut expected_index = timeline.base;
     let mut index_errors = 0_u64;
     let mut last_stats = capture.stats();
     let mut last_texture: Option<SharedTexture> = None;
+    let mut last_encoded: Option<SharedTexture> = None;
     let mut repeat_flag_errors = 0_u64;
+    // xorshift64: the slow caller's sleep lengths.
+    let mut random = 0x9E37_79B9_7F4A_7C15_u64;
+    // What the calling thread's priority is between calls.
+    let mut priority_between_calls: Option<i32> = None;
 
-    while expected_index < total_slots {
-        let seconds_in = ticks_ms(qpc_ticks() - epoch.qpc_ticks) / 1000.0;
+    while expected_index < timeline.base + total_slots {
+        let seconds_in = timeline.seconds(qpc_ticks());
         if let Some(position) = faults.iter().position(|(_, at)| seconds_in >= *at) {
             let (fault, _) = faults.swap_remove(position);
             events.push((seconds_in, format!("injecting {fault:?}")));
@@ -378,12 +655,16 @@ fn main() -> Result<(), Box<dyn Error>> {
             std::thread::sleep(Duration::from_millis(ms));
         }
 
+        let called_at = qpc_ticks();
         let frame = match capture.next_frame() {
             Ok(frame) => frame,
             Err(error) => {
+                events.push((seconds_in, format!("next_frame failed: {error}")));
+                if !options.lost_hold.is_zero() {
+                    events.push((seconds_in, naive_retry(&mut capture, options.lost_hold)));
+                }
                 // What the application does: new device, new encoder (none
                 // here), then hand the device to the capture.
-                events.push((seconds_in, format!("next_frame failed: {error}")));
                 let rebuild_start = qpc_ticks();
                 graphics = GraphicsDevice::new()?;
                 capture.replace_device(&graphics)?;
@@ -401,6 +682,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         };
         let returned_at = qpc_ticks();
         let info = capture.last_slot();
+        if priority_between_calls.is_none() {
+            // SAFETY: the pseudo-handle is always valid.
+            priority_between_calls = Some(unsafe { GetThreadPriority(GetCurrentThread()) });
+        }
 
         if frame.index != expected_index {
             index_errors += 1;
@@ -415,23 +700,53 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         last_texture = Some(frame.texture.clone());
 
-        slots.push(Slot {
-            repeated: frame.repeated,
-            lateness: info.lateness,
-            arrivals: info.arrivals,
-            source_time: info.source_time,
-            returned_at,
-        });
         gpu_times.extend(info.gpu_time);
 
         let stats = capture.stats();
         if let Some(change) = describe_changes(&last_stats, &stats) {
-            events.push((seconds_in, change));
+            let woke = timeline.due(slots.len())
+                + i64::try_from(info.lateness.as_nanos() / 100).unwrap_or(0);
+            events.push((
+                seconds_in,
+                format!(
+                    "{change}| slot {} serviced in {:.3} ms, delivered {:.3} ms late, repeated: {}",
+                    frame.index,
+                    ticks_ms(returned_at - woke),
+                    info.lateness.as_secs_f64() * 1e3,
+                    frame.repeated,
+                ),
+            ));
         }
         last_stats = stats;
 
         if frame.index % dump_every == dump_every / 2 && !frame.repeated {
             dumps.push((frame.index, frame.texture.clone()));
+        }
+        let mut encoded = None;
+        if let Some(slow) = options.slow_caller {
+            let at = timeline.seconds(returned_at);
+            let costs =
+                slow.policy == SlowPolicy::Naive || info.lateness <= Duration::from_millis(100);
+            if at >= slow.start && at < slow.start + slow.length && costs {
+                encoded = Some(
+                    !last_encoded
+                        .as_ref()
+                        .is_some_and(|last| last.ptr_eq(&frame.texture)),
+                );
+                last_encoded = Some(frame.texture.clone());
+                random ^= random << 13;
+                random ^= random >> 7;
+                random ^= random << 17;
+                let span = slow.max_ms - slow.min_ms + 1;
+                std::thread::sleep(Duration::from_millis(slow.min_ms + random % span));
+            }
+        }
+        if let Some((spin, block)) = options.work {
+            spin_for(Duration::from_micros(spin));
+            if block > 0 {
+                std::thread::sleep(Duration::from_micros(block));
+            }
+            spin_for(Duration::from_micros(spin));
         }
         if options.hold > 0 {
             held.push_back(frame.texture);
@@ -439,11 +754,37 @@ fn main() -> Result<(), Box<dyn Error>> {
                 held.pop_front();
             }
         }
+        slots.push(Slot {
+            repeated: frame.repeated,
+            lateness: info.lateness,
+            arrivals: info.arrivals,
+            source_time: info.source_time,
+            returned_at,
+            called_at,
+            finished_at: qpc_ticks(),
+            encoded,
+        });
     }
     let loop_end = qpc_ticks();
     let (thread_cycles_end, process_cycles_end, tsc_end) = cpu_cycles();
 
-    report(&options, &slots, &mut gpu_times, epoch.qpc_ticks, fps);
+    report(&options, &slots, &mut gpu_times, &timeline);
+    if let Some(slow) = options.slow_caller {
+        println!(
+            "slow caller ({}-{} ms after each call, {:?}):",
+            slow.min_ms, slow.max_ms, slow.policy
+        );
+        report_window(&slots, &timeline, slow.start, slow.length);
+    }
+    if let Some((threads, start, length)) = options.cpu_load {
+        println!(
+            "cpu load ({threads} busy threads at normal priority; the calling thread's priority between calls is {}; caller work {:?}):",
+            priority_between_calls.unwrap_or(0),
+            options.work,
+        );
+        // The load threads take a moment to start; leave the edges out.
+        report_window(&slots, &timeline, start + 0.5, length - 1.0);
+    }
     println!(
         "index continuity: {index_errors} skipped or duplicated indexes | repeated-flag mismatches: {repeat_flag_errors}"
     );
@@ -461,6 +802,15 @@ fn main() -> Result<(), Box<dyn Error>> {
     );
     println!("output textures created: {}", capture.pool_textures());
     println!("totals: {:?}", capture.stats());
+    let (handles_end, private_end) = process_resources();
+    println!(
+        "process: {handles_start} handles and {:.1} MB private before the device was created, {handles_end} and {:.1} MB now",
+        float(private_start) / 1_048_576.0,
+        float(private_end) / 1_048_576.0,
+    );
+    if let Some(watch) = border_watch {
+        watch.finish();
+    }
     if events.is_empty() {
         println!("recovery events: none");
     } else {
@@ -471,8 +821,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 
     if options.border_check {
-        let (width, height, _) = screen::current_mode()?;
-        let edges = screen::screen_edges(width, height)?;
+        let edges = screen::screen_edges(&display)?;
         let [top, bottom, left, right] = edges.dominant_share;
         println!(
             "border check (outermost pixel row of each screen edge, share covered by one colour): top {:.1} % | bottom {:.1} % | left {:.1} % | right {:.1} % | same colour on all four edges: {} => border {}",
@@ -524,6 +873,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 
     drop(capture);
+    if let Some(thread) = load_thread {
+        let _ = thread.join();
+    }
     if let Some(thread) = mode_thread {
         match thread.join() {
             Ok(Ok(())) => println!("display mode was changed and restored"),
@@ -535,7 +887,231 @@ fn main() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn report(options: &Options, all_slots: &[Slot], gpu_times: &mut [Duration], epoch: i64, fps: u32) {
+/// Calls `next_frame` in a loop that does nothing else for `hold`, the way
+/// a careless caller would react to a lost device, and reports how often
+/// the call returned.
+fn naive_retry(capture: &mut MonitorCapture, hold: Duration) -> String {
+    let (cycles_start, _, tsc_start) = cpu_cycles();
+    let start = Instant::now();
+    let mut failed = 0_u64;
+    let mut succeeded = 0_u64;
+    while start.elapsed() < hold {
+        match capture.next_frame() {
+            Ok(_) => succeeded += 1,
+            Err(_) => failed += 1,
+        }
+    }
+    let elapsed = start.elapsed().as_secs_f64();
+    let (cycles_end, _, tsc_end) = cpu_cycles();
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "call counts in a probe run are far below 2^52"
+    )]
+    let rate = (failed + succeeded) as f64 / elapsed.max(1e-9);
+    format!(
+        "naive retry loop for {:.0} ms: {failed} failed and {succeeded} successful calls, {rate:.0} calls per second, thread used {:.2} % of one core",
+        elapsed * 1e3,
+        100.0 * cycles_ratio(cycles_end - cycles_start, tsc_end.saturating_sub(tsc_start)),
+    )
+}
+
+/// Handles open in this process and its private bytes.
+fn process_resources() -> (u32, usize) {
+    let mut handles = 0_u32;
+    let mut memory = PROCESS_MEMORY_COUNTERS_EX::default();
+    let size = u32::try_from(size_of::<PROCESS_MEMORY_COUNTERS_EX>()).unwrap_or(0);
+    // SAFETY: the pseudo-handle is always valid; the out-pointers refer to
+    // live locals, and `size` tells the system that the extended structure
+    // (which starts with the basic one) is there.
+    unsafe {
+        let _ = GetProcessHandleCount(GetCurrentProcess(), &raw mut handles);
+        let _ = GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            (&raw mut memory).cast::<PROCESS_MEMORY_COUNTERS>(),
+            size,
+        );
+    }
+    (handles, memory.PrivateUsage)
+}
+
+/// Keeps the calling thread busy without giving up the processor.
+fn spin_for(duration: Duration) {
+    let end = Instant::now() + duration;
+    while Instant::now() < end {
+        std::hint::spin_loop();
+    }
+}
+
+/// Takes the slots that are already overdue when the capture starts (a
+/// capture started with an old epoch) and reports what they cost.
+fn drain_backlog(capture: &mut MonitorCapture, fps: u32) {
+    let slot = Duration::from_secs_f64(1.0 / f64::from(fps));
+    let before = capture.stats();
+    let (cycles_start, _, tsc_start) = cpu_cycles();
+    let start = Instant::now();
+    let first = capture.next_index();
+    let mut overdue = 0_u64;
+    // Stop at the first slot that is not a whole slot late; the main loop
+    // takes over from there.
+    while capture.next_frame().is_ok() && capture.last_slot().lateness >= slot {
+        overdue += 1;
+    }
+    let elapsed = start.elapsed();
+    let (cycles_end, _, tsc_end) = cpu_cycles();
+    let after = capture.stats();
+    println!(
+        "backlog: {overdue} overdue slots ({first}..) handed out in {:.3} ms, thread used {:.1} % of one core | new pictures among them {} | capture skipped in {}",
+        elapsed.as_secs_f64() * 1e3,
+        100.0 * cycles_ratio(cycles_end - cycles_start, tsc_end.saturating_sub(tsc_start)),
+        after.converted - before.converted,
+        after.caught_up - before.caught_up,
+    );
+}
+
+/// Samples the outermost pixels of the captured display for the whole run,
+/// looking for the capture border flashing up.
+struct BorderWatch {
+    stop: Arc<AtomicBool>,
+    thread: std::thread::JoinHandle<(u64, u64, Vec<f64>)>,
+}
+
+impl BorderWatch {
+    fn start(display: screen::Display, origin: i64) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&stop);
+        let thread = std::thread::spawn(move || {
+            let mut samples = 0_u64;
+            let mut failed = 0_u64;
+            let mut framed = Vec::new();
+            while !flag.load(Ordering::Acquire) {
+                match screen::screen_edges(&display) {
+                    Ok(edges) => {
+                        samples += 1;
+                        if edges.same_colour_all_round
+                            && edges.dominant_share.iter().all(|share| *share > 0.95)
+                        {
+                            framed.push(ticks_ms(qpc_ticks() - origin) / 1000.0);
+                        }
+                    }
+                    Err(_) => failed += 1,
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            (samples, failed, framed)
+        });
+        Self { stop, thread }
+    }
+
+    fn finish(self) {
+        self.stop.store(true, Ordering::Release);
+        let Ok((samples, failed, framed)) = self.thread.join() else {
+            println!("border watch: the sampling thread panicked");
+            return;
+        };
+        let mut line = format!(
+            "border watch: {samples} samples of the display's outermost pixels ({failed} failed grabs) | samples with one colour all round the display: {}",
+            framed.len()
+        );
+        if let (Some(first), Some(last)) = (framed.first(), framed.last()) {
+            let _ = write!(line, " (first at {first:.3} s, last at {last:.3} s)");
+        }
+        println!("{line}");
+    }
+}
+
+/// Reports the slots whose call started inside a window of the run.
+fn report_window(all_slots: &[Slot], timeline: &Timeline, start: f64, length: f64) {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "window bounds in a probe run are a few seconds"
+    )]
+    let ticks = |seconds: f64| timeline.origin + (seconds * 1e7) as i64;
+    let (from, to) = (ticks(start), ticks(start + length));
+    let first = all_slots.partition_point(|slot| slot.called_at < from);
+    let end = all_slots.partition_point(|slot| slot.called_at < to);
+    let slots = all_slots.get(first..end).unwrap_or_default();
+    let (Some(head), Some(tail)) = (slots.first(), slots.last()) else {
+        println!("  no slots in the window");
+        return;
+    };
+    let wall = ticks_ms(tail.returned_at - head.called_at) / 1000.0;
+    let fresh = slots.iter().filter(|slot| !slot.repeated).count();
+    // The longest stretch without a new picture, in slots and in time.
+    let mut longest_run = 0_usize;
+    let mut run = 0_usize;
+    let mut longest_gap = 0_i64;
+    let mut last_fresh = head.called_at;
+    for slot in slots {
+        if slot.repeated {
+            run += 1;
+            longest_run = longest_run.max(run);
+        } else {
+            run = 0;
+            longest_gap = longest_gap.max(slot.returned_at - last_fresh);
+            last_fresh = slot.returned_at;
+        }
+    }
+    longest_gap = longest_gap.max(tail.returned_at - last_fresh);
+    println!(
+        "  {} slots returned in {wall:.2} s ({:.1} per second) | new pictures {fresh} ({:.1} per second, {:.1} % of slots) | longest run of repeats {longest_run} slots | longest time without a new picture {:.1} ms",
+        slots.len(),
+        float(slots.len()) / wall.max(1e-9),
+        float(fresh) / wall.max(1e-9),
+        percent(fresh, slots.len()),
+        ticks_ms(longest_gap),
+    );
+    let encoded = slots.iter().filter(|slot| slot.encoded.is_some()).count();
+    if encoded > 0 {
+        let distinct = slots
+            .iter()
+            .filter(|slot| slot.encoded == Some(true))
+            .count();
+        println!(
+            "  slots the caller spent time on (\"encoded\"): {encoded} ({:.1} per second) | of those with a picture it had not seen before: {distinct} ({:.1} per second, {:.1} %)",
+            float(encoded) / wall.max(1e-9),
+            float(distinct) / wall.max(1e-9),
+            percent(distinct, encoded),
+        );
+    }
+    let due = |index: usize| timeline.due(index);
+    let mut finished: Vec<i64> = slots
+        .iter()
+        .enumerate()
+        .map(|(offset, slot)| slot.finished_at - due(first + offset))
+        .collect();
+    finished.sort_unstable();
+    let mut woke: Vec<i64> = slots
+        .iter()
+        .map(|slot| i64::try_from(slot.lateness.as_nanos() / 100).unwrap_or(i64::MAX))
+        .collect();
+    let mut returned: Vec<i64> = slots
+        .iter()
+        .enumerate()
+        .map(|(offset, slot)| slot.returned_at - due(first + offset))
+        .collect();
+    // Time inside `next_frame` after the wait ended: servicing the slot.
+    let mut service: Vec<i64> = returned.iter().zip(&woke).map(|(r, w)| r - w).collect();
+    woke.sort_unstable();
+    returned.sort_unstable();
+    service.sort_unstable();
+    for (name, values) in [
+        ("woke after the due time", &woke),
+        ("returned after the due time", &returned),
+        ("from waking to returning", &service),
+        ("caller finished after the due time", &finished),
+    ] {
+        println!(
+            "  {name} (ms): p50 {:.3} | p90 {:.3} | p99 {:.3} | max {:.3}",
+            ticks_ms(percentile(values, 500)),
+            ticks_ms(percentile(values, 900)),
+            ticks_ms(percentile(values, 990)),
+            ticks_ms(percentile(values, 1000)),
+        );
+    }
+}
+
+fn report(options: &Options, all_slots: &[Slot], gpu_times: &mut [Duration], timeline: &Timeline) {
+    let fps = timeline.fps;
     // Slots that were already due when capture finished starting are handed
     // out at once; they say nothing about steady-state pacing, so the
     // distributions below leave them (and the rest of the first second) out.
@@ -564,17 +1140,15 @@ fn report(options: &Options, all_slots: &[Slot], gpu_times: &mut [Duration], epo
 
     // Drift: how far the last slot's delivery is from where the QPC clock
     // says it should be, compared with the first.
-    let due = |index: usize| {
-        epoch + i64::try_from(first_index + index).unwrap_or(0) * 10_000_000 / i64::from(fps)
-    };
+    let due = |index: usize| timeline.due(first_index + index);
     if let (Some(first), Some(last)) = (slots.first(), slots.last()) {
         let nominal = due(total - 1) - due(0);
         let actual = last.returned_at - first.returned_at;
         println!(
             "drift against QPC: slot {} returned {:.3} ms after its due time, slot {} {:.3} ms after its own; {:.3} ms between the two returns vs {:.3} ms nominal (difference {:+.3} ms)",
-            first_index,
+            timeline.base + u64::try_from(first_index).unwrap_or(0),
             ticks_ms(first.returned_at - due(0)),
-            first_index + total - 1,
+            timeline.base + u64::try_from(first_index + total - 1).unwrap_or(0),
             ticks_ms(last.returned_at - due(total - 1)),
             ticks_ms(actual),
             ticks_ms(nominal),

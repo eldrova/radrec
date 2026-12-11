@@ -1,210 +1,45 @@
 //! The public capture object: slot pacing, frame selection and recovery.
 
+use std::collections::VecDeque;
 use std::time::Duration;
 
 use rc_core::{Epoch, OutputFormat, TICKS_PER_SECOND};
 use windows::Graphics::Capture::Direct3D11CaptureFrame;
-use windows::Win32::System::Threading::{
-    GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
-};
 
-use crate::clock::{SlotTimer, qpc_ticks, slot_due, ticks_to_duration};
-use crate::convert::Converter;
+use crate::clock::{SlotTimer, qpc_ticks, ticks_to_duration};
+use crate::convert::{ConversionId, Converter};
 use crate::device::GraphicsDevice;
+use crate::pacing::{Pacer, SlotWork, first_slot_at_or_after};
 use crate::pool::{SharedTexture, TexturePool};
+use crate::priority::{RaisedThread, raised_during};
 use crate::session::{Session, SessionOptions, close_frame, request_borderless_access};
 use crate::{Context, Error};
 
-/// Whether the mouse cursor is drawn into captured frames.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CursorCapture {
-    Shown,
-    Hidden,
-}
+mod types;
 
-/// Whether Windows draws its yellow capture border around the monitor.
-/// `Shown` exists only so a test can prove that `Hidden` hides it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Border {
-    Hidden,
-    Shown,
-}
-
-/// Whether conversions are timed with GPU timestamp queries (diagnostics).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GpuTiming {
-    Off,
-    On,
-}
-
-/// What [`MonitorCapture::next_frame`] does to the priority of the thread
-/// that calls it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PacingThread {
-    /// Raise the calling thread to `THREAD_PRIORITY_HIGHEST` on its first
-    /// call. The thread runs for a fraction of a millisecond per frame, so
-    /// this costs a game nothing, and without it a machine with every core
-    /// busy delivers slots tens to hundreds of milliseconds late (measured:
-    /// p99 19-187 ms at normal priority against 0.7 ms raised).
-    Highest,
-    /// Leave the priority alone.
-    Unchanged,
-}
-
-/// Knobs whose defaults were chosen by measurement on the target machine.
-/// Only the probe changes them.
-///
-/// The defaults make capture *on demand*. The frame pool has two buffers and
-/// the frame behind the current picture stays open until the next one has
-/// been converted, so at any time the compositor has at most one buffer to
-/// fill. It fills it at the first screen update after a slot and then cannot
-/// copy again until the next slot returns the other buffer: at most one
-/// screen copy per output frame, however fast the screen updates, and the
-/// captured instants are one slot apart to within one refresh. Screen
-/// updates that happen while both buffers are taken are not lost: the
-/// compositor delivers the latest state as soon as a buffer comes back.
-///
-/// Raising `frame_pool_buffers` and `min_update_interval` turns this into
-/// the classic free-running capture where the newest of several frames is
-/// taken at each slot (OBS uses half a frame interval). Measured here, that
-/// costs more compositor copies and gives a less even cadence; a full frame
-/// interval repeats about 5 % of slots on a steadily updating screen.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Tuning {
-    /// `GraphicsCaptureSession.MinUpdateInterval`: the compositor copies the
-    /// screen for us at most once per this interval. With on-demand capture
-    /// it only needs to be shorter than a display refresh.
-    pub min_update_interval: Duration,
-    /// Buffers in the Windows.Graphics.Capture frame pool (2..=8). One is
-    /// always held, so two means on-demand capture.
-    pub frame_pool_buffers: u32,
-    pub border: Border,
-    pub gpu_timing: GpuTiming,
-    pub pacing_thread: PacingThread,
-}
-
-impl Default for Tuning {
-    fn default() -> Self {
-        Self {
-            min_update_interval: Duration::from_millis(1),
-            frame_pool_buffers: 2,
-            border: Border::Hidden,
-            gpu_timing: GpuTiming::Off,
-            pacing_thread: PacingThread::Highest,
-        }
-    }
-}
-
-/// What to capture and what to produce.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CaptureConfig {
-    /// Output size and frame rate. The recorder uses
-    /// [`OutputFormat::QHD_60`].
-    pub format: OutputFormat,
-    pub cursor: CursorCapture,
-    pub tuning: Tuning,
-}
-
-impl CaptureConfig {
-    /// A configuration with the measured default tuning.
-    #[must_use]
-    pub fn new(format: OutputFormat, cursor: CursorCapture) -> Self {
-        Self {
-            format,
-            cursor,
-            tuning: Tuning::default(),
-        }
-    }
-}
-
-/// One output slot.
-#[derive(Debug, Clone)]
-pub struct Frame {
-    /// Slot number, counted from 0 at the epoch. Consecutive calls return
-    /// consecutive indexes; the frame's presentation time is
-    /// `index / fps` seconds after the epoch.
-    pub index: u64,
-    /// The NV12 picture for this slot. See [`SharedTexture`].
-    pub texture: SharedTexture,
-    /// True when `texture` is the same handle the previous slot returned:
-    /// nothing new was captured (or the slot was returned late) and no GPU
-    /// work was done.
-    pub repeated: bool,
-}
-
-/// Diagnostics for the slot most recently returned by
-/// [`MonitorCapture::next_frame`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct SlotInfo {
-    /// How long after its due time the slot was delivered to the wait's
-    /// wake-up (timer jitter plus any time the caller spent away).
-    pub lateness: Duration,
-    /// Captured frames taken from the compositor for this slot. More than
-    /// one means the older ones were dropped unconverted.
-    pub arrivals: u32,
-    /// `SystemRelativeTime` (QPC, 100 ns) of the captured frame converted
-    /// for this slot, when one was.
-    pub source_time: Option<i64>,
-    /// GPU time of an earlier conversion, when [`GpuTiming::On`] and a
-    /// result became available during this slot.
-    pub gpu_time: Option<Duration>,
-}
-
-/// Running totals since [`MonitorCapture::start`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Stats {
-    /// Slots returned.
-    pub slots: u64,
-    /// Slots that carried a newly converted picture.
-    pub converted: u64,
-    /// Slots that repeated the previous handle.
-    pub repeated: u64,
-    /// Slots returned a whole slot or more late, as repeats, to catch up.
-    pub caught_up: u64,
-    /// Frames received from Windows.Graphics.Capture.
-    pub source_frames: u64,
-    /// Received frames discarded because a newer one arrived in the same slot.
-    pub source_superseded: u64,
-    /// Frame pool recreations after the captured surface changed size.
-    pub pool_recreations: u64,
-    /// Times the capture item reported it had closed.
-    pub item_closed: u64,
-    /// Times the session failed and was torn down.
-    pub session_failures: u64,
-    /// Capture sessions started after the first one.
-    pub session_restarts: u64,
-    /// Times the Direct3D device was found removed.
-    pub device_losses: u64,
-    /// Converted pictures dropped because every pooled texture was in use.
-    pub pool_exhausted: u64,
-}
-
-/// Failures the probe can inject to exercise the recovery paths.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Fault {
-    /// Behave as if `GetDeviceRemovedReason` reported a removed device.
-    DeviceLost,
-    /// Behave as if the capture item raised `Closed`.
-    ItemClosed,
-    /// Behave as if a capture call failed.
-    SessionFailure,
-}
+pub use types::{
+    Border, CaptureConfig, CursorCapture, Fault, FirstSlot, Frame, GpuTiming, PacingThread,
+    SlotInfo, Stats, Tuning,
+};
 
 /// Captures the primary monitor as a constant-rate stream of NV12 textures.
 #[derive(Debug)]
 pub struct MonitorCapture {
     config: CaptureConfig,
-    epoch: Epoch,
     timer: SlotTimer,
-    /// Length of one slot in QPC ticks, for the catch-up test.
-    slot_ticks: i64,
-    next_index: u64,
-    /// Id of the thread whose priority has been raised, 0 for none.
-    paced_thread: u32,
+    pacer: Pacer,
+    /// The thread [`PacingThread::Highest`] raised; dropping it restores
+    /// that thread's priority.
+    raised: Option<RaisedThread>,
     gpu: Gpu,
     device_lost: bool,
     /// When no session is running: the QPC time of the next attempt.
     retry_at: i64,
+    /// The QPC time of the next poll for a removed device or a monitor that
+    /// stopped being the captured one.
+    health_at: i64,
+    /// How long a session may deliver nothing before it is replaced.
+    silence_limit: i64,
     pending_fault: Option<Fault>,
     stats: Stats,
     last_slot: SlotInfo,
@@ -212,6 +47,16 @@ pub struct MonitorCapture {
 
 /// How long to wait between attempts to restart a failed session.
 const RETRY_TICKS: i64 = TICKS_PER_SECOND / 2;
+/// How often a removed device and a changed target monitor are polled for.
+const HEALTH_TICKS: i64 = TICKS_PER_SECOND;
+/// How long a session may deliver no frame before it is replaced. A screen
+/// that does not change delivers none either, so this is not an error, but
+/// nothing else would ever notice a session that silently died. Replacing a
+/// session takes 10 to 25 ms inside one `next_frame` call (measured), which
+/// makes the following slot a few milliseconds late and no slot overdue,
+/// and shows nothing on screen or in the stream, so a screen that does not
+/// change simply pays that every 20 seconds.
+const SILENCE_LIMIT_TICKS: i64 = 20 * TICKS_PER_SECOND;
 /// How long `start` waits for the first captured frame so that slot 0 shows
 /// the screen instead of black.
 const FIRST_FRAME_TICKS: i64 = TICKS_PER_SECOND / 4;
@@ -222,12 +67,39 @@ const POOL_INITIAL: usize = 4;
 const POOL_CAPACITY: usize = 64;
 
 impl MonitorCapture {
-    /// Starts capturing the primary monitor.
+    /// Starts capturing the primary monitor with slot 0 as the first slot:
+    /// [`start_at`](Self::start_at) with [`FirstSlot::Zero`].
+    ///
+    /// Use it when the capture starts together with the pipeline. To put a
+    /// new capture into a pipeline that has been running for a while, use
+    /// `start_at` with [`FirstSlot::Upcoming`] or [`FirstSlot::Index`]:
+    /// with the pipeline's old epoch this function would hand out every
+    /// slot since that epoch again, at once.
+    ///
+    /// # Errors
+    ///
+    /// As [`start_at`](Self::start_at).
+    pub fn start(
+        graphics: &GraphicsDevice,
+        config: CaptureConfig,
+        epoch: Epoch,
+    ) -> Result<Self, Error> {
+        Self::start_at(graphics, config, epoch, FirstSlot::Zero)
+    }
+
+    /// Starts capturing the primary monitor; `first` chooses the index of
+    /// the first slot [`next_frame`](Self::next_frame) returns.
     ///
     /// Waits up to a quarter of a second for the first captured frame, so the
-    /// first slots normally show the screen rather than black. Slots that
-    /// became due in the meantime are returned immediately by the first calls
-    /// to [`next_frame`](Self::next_frame).
+    /// first slots normally show the screen rather than black. With
+    /// [`FirstSlot::Upcoming`] the first slot is chosen after that wait.
+    ///
+    /// May be called on any thread, including a single-threaded COM
+    /// apartment such as a UI thread: it blocks that thread for its whole
+    /// duration (about 50 ms plus the wait for the first frame) but needs no
+    /// message loop to make progress, and the capture can be moved to
+    /// another thread afterwards. `next_frame` has no apartment requirement
+    /// either; it should simply not run on a thread that has other work.
     ///
     /// # Errors
     ///
@@ -235,23 +107,31 @@ impl MonitorCapture {
     /// failing Direct3D call. A capture session that cannot start (monitor
     /// asleep, secure desktop) is *not* an error: black frames are produced
     /// until capture becomes possible.
-    pub fn start(
+    pub fn start_at(
         graphics: &GraphicsDevice,
         config: CaptureConfig,
         epoch: Epoch,
+        first: FirstSlot,
     ) -> Result<Self, Error> {
         validate(config.format)?;
         request_borderless_access();
+        let fps = config.format.fps;
+        let now = qpc_ticks();
+        let first_index = match first {
+            FirstSlot::Zero => 0,
+            FirstSlot::Index(index) => index,
+            FirstSlot::Upcoming => first_slot_at_or_after(epoch, now, fps),
+        };
         let mut capture = Self {
             config,
-            epoch,
             timer: SlotTimer::new()?,
-            slot_ticks: TICKS_PER_SECOND / i64::from(config.format.fps),
-            next_index: 0,
-            paced_thread: 0,
+            pacer: Pacer::new(epoch, fps, first_index, now),
+            raised: None,
             gpu: Gpu::new(graphics, &config)?,
             device_lost: false,
             retry_at: 0,
+            health_at: 0,
+            silence_limit: SILENCE_LIMIT_TICKS,
             pending_fault: None,
             stats: Stats::default(),
             last_slot: SlotInfo::default(),
@@ -260,11 +140,14 @@ impl MonitorCapture {
         let mut info = SlotInfo::default();
         loop {
             let now = qpc_ticks();
-            capture.service(now, &mut info)?;
+            capture.service(now, SlotWork::Capture, &mut info)?;
             if info.source_time.is_some() || now >= deadline || capture.gpu.session.is_none() {
                 break;
             }
             capture.timer.wait_until(now + TICKS_PER_SECOND / 1000);
+        }
+        if first == FirstSlot::Upcoming {
+            capture.pacer.skip_to(qpc_ticks());
         }
         Ok(capture)
     }
@@ -273,45 +156,57 @@ impl MonitorCapture {
     ///
     /// Slot `n` is due `n / fps` seconds after the epoch, measured on the QPC
     /// clock at every call, so the stream cannot drift. Every index is
-    /// returned exactly once, in order. When the caller arrives a whole slot
-    /// or more late, the missed slots are returned at once as repeats.
+    /// returned exactly once, in order.
+    ///
+    /// A caller that arrives late gets the overdue slots without waiting.
+    /// An overdue slot repeats the previous picture, without GPU work, when
+    /// the slot after it is due as well and a slot looked for a new picture
+    /// less than one slot length ago. So a burst of overdue slots is one
+    /// capture followed by repeats, the slot that brings the caller level
+    /// with the clock always looks for the newest picture, and a caller that
+    /// needs longer than a slot for every call still gets a new picture
+    /// with every call: a lower effective frame rate, never a frozen
+    /// picture. The outage checks run in every slot, overdue or not.
     ///
     /// Nothing on this path allocates in this crate or blocks on anything but
     /// the slot timer, except when the output pool has to grow or a capture
     /// session is being rebuilt after an outage.
     ///
     /// Call it from one dedicated thread. Unless the tuning says otherwise,
-    /// the first call raises that thread's priority (see [`PacingThread`]).
+    /// the first call raises that thread's priority until the capture is
+    /// dropped (see [`PacingThread`]).
     ///
     /// # Errors
     ///
     /// Only [`Error::DeviceLost`]: the Direct3D device was removed. The slot
     /// counter does not advance; call
-    /// [`replace_device`](Self::replace_device) and continue. Every other
-    /// failure is handled internally by repeating the last good frame while
-    /// the capture session is rebuilt.
+    /// [`replace_device`](Self::replace_device) and continue. Until then
+    /// every further call blocks until the next slot boundary and fails
+    /// again, so a caller that retries in a loop wakes once per slot instead
+    /// of spinning. Every other failure is handled internally by repeating
+    /// the last good frame while the capture session is rebuilt.
     pub fn next_frame(&mut self) -> Result<Frame, Error> {
-        self.raise_thread_priority();
-        let index = self.next_index;
-        let due = slot_due(self.epoch, index, self.config.format.fps);
-        let now = self.timer.wait_until(due);
         if self.device_lost {
+            let boundary = self.pacer.retry_due(qpc_ticks());
+            self.wait_until(boundary);
             return Err(Error::DeviceLost);
         }
-        let lateness = now - due;
+        let index = self.pacer.next_index();
+        let due = self.pacer.due();
+        let now = self.wait_until(due);
         let mut info = SlotInfo {
-            lateness: ticks_to_duration(lateness),
+            lateness: ticks_to_duration(now - due),
             ..SlotInfo::default()
         };
-        if lateness >= self.slot_ticks {
-            // The following slot is already due: hand this one out as a
-            // repeat without touching the GPU and catch up.
-            self.stats.caught_up += 1;
-        } else if let Err(error) = self.service(now, &mut info) {
+        let work = self.pacer.work(now);
+        if let Err(error) = self.service(now, work, &mut info) {
             tracing::error!(%error, "Direct3D device lost; capture is waiting for a new device");
             self.device_lost = true;
             self.stats.device_losses += 1;
             return Err(Error::DeviceLost);
+        }
+        if work == SlotWork::Repeat {
+            self.stats.caught_up += 1;
         }
         info.gpu_time = self.gpu.converter.take_gpu_time();
 
@@ -323,12 +218,20 @@ impl MonitorCapture {
             self.stats.converted += 1;
         }
         self.last_slot = info;
-        self.next_index = index + 1;
+        self.pacer.advance();
         Ok(Frame {
             index,
             texture: self.gpu.last.clone(),
             repeated,
         })
+    }
+
+    /// The index the next successful [`next_frame`](Self::next_frame) call
+    /// returns. Pass it to [`FirstSlot::Index`] to continue this capture's
+    /// sequence with a new one.
+    #[must_use]
+    pub fn next_index(&self) -> u64 {
+        self.pacer.next_index()
     }
 
     /// Moves capture to a new device after [`Error::DeviceLost`] (or at any
@@ -343,6 +246,7 @@ impl MonitorCapture {
         self.gpu = Gpu::new(graphics, &self.config)?;
         self.device_lost = false;
         self.retry_at = 0;
+        self.health_at = 0;
         tracing::info!("capture moved to a new Direct3D device");
         Ok(())
     }
@@ -378,51 +282,69 @@ impl MonitorCapture {
         self.pending_fault = Some(fault);
     }
 
-    /// Raises the calling thread's priority once per thread.
-    fn raise_thread_priority(&mut self) {
-        if self.config.tuning.pacing_thread != PacingThread::Highest {
-            return;
-        }
-        // SAFETY: no arguments; reads the calling thread's id.
-        let thread = unsafe { GetCurrentThreadId() };
-        if thread == self.paced_thread {
-            return;
-        }
-        self.paced_thread = thread;
-        // SAFETY: the pseudo-handle from `GetCurrentThread` is always valid
-        // for the calling thread.
-        let raised = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
-        if let Err(error) = raised {
-            tracing::warn!(%error, "the pacing thread's priority could not be raised");
+    /// Changes how long a session may deliver no frame before it is
+    /// replaced (20 seconds unless set). For the probe and tests.
+    #[doc(hidden)]
+    pub fn set_silence_limit(&mut self, limit: Duration) {
+        self.silence_limit = i64::try_from(limit.as_nanos() / 100).unwrap_or(i64::MAX);
+    }
+
+    /// Sleeps until `due` (QPC ticks) with the thread priority the tuning
+    /// asks for and returns the QPC time it woke at.
+    fn wait_until(&mut self, due: i64) -> i64 {
+        match self.config.tuning.pacing_thread {
+            PacingThread::Unchanged => self.timer.wait_until(due),
+            PacingThread::Highest => {
+                if !self.raised.as_ref().is_some_and(RaisedThread::is_current) {
+                    // `next_frame` moved to this thread (or this is the first
+                    // call). Dropping the old value first gives the thread
+                    // that was raised before its own priority back.
+                    self.raised = None;
+                    self.raised = Some(RaisedThread::raise_current());
+                }
+                self.timer.wait_until(due)
+            }
+            PacingThread::HighestWhileWaiting => {
+                let now = qpc_ticks();
+                if due <= now {
+                    // An overdue slot: no wait, so nothing to be punctual for.
+                    return now;
+                }
+                raised_during(|| self.timer.wait_until(due))
+            }
         }
     }
 
-    /// Everything a slot does besides waiting: watch for outages, take the
-    /// newest captured frame and convert it. An `Err` means the device is
-    /// lost; session-level failures are absorbed here.
-    fn service(&mut self, now: i64, info: &mut SlotInfo) -> Result<(), Error> {
+    /// Everything a slot does besides waiting: watch for outages and, when
+    /// `work` says so, take the newest captured frame and convert it. An
+    /// `Err` means the device is lost; session-level failures are absorbed
+    /// here.
+    fn service(&mut self, now: i64, work: SlotWork, info: &mut SlotInfo) -> Result<(), Error> {
         let fault = self.pending_fault.take();
         if fault == Some(Fault::DeviceLost) {
             return Err(Error::DeviceLost);
         }
-        // Once a second: a removed device makes draw calls silently do
-        // nothing, and a monitor that stopped being the primary one never
-        // raises `Closed`, so both are polled.
-        let health_check = self
-            .next_index
-            .is_multiple_of(u64::from(self.config.format.fps));
+        // Once a second by the clock, not by slot count, so that a caller
+        // that is behind is checked as often as one that keeps up: a removed
+        // device makes draw calls silently do nothing, and a monitor that
+        // stopped being the captured one never raises `Closed`, so both are
+        // polled.
+        let health_check = now >= self.health_at;
         if health_check {
+            self.health_at = now + HEALTH_TICKS;
             self.gpu.graphics.check_alive()?;
         }
 
-        let Some(session) = &self.gpu.session else {
+        let Some(session) = &mut self.gpu.session else {
             if now >= self.retry_at {
                 self.restart_session(now)?;
             }
             return Ok(());
         };
-        if fault == Some(Fault::ItemClosed) {
-            session.mark_closed();
+        match fault {
+            Some(Fault::ItemClosed) => session.mark_closed(),
+            Some(Fault::SilentSession) => session.mute(),
+            _ => {}
         }
         if session.is_closed() {
             tracing::warn!("capture item closed; restarting the session");
@@ -430,8 +352,10 @@ impl MonitorCapture {
             self.drop_session(now);
             return Ok(());
         }
-        if health_check && !session.monitor_is_primary() {
-            tracing::warn!("the captured monitor is no longer the primary; restarting the session");
+        if health_check && !session.monitor_is_target() {
+            tracing::warn!(
+                "the captured monitor is no longer the one to capture; restarting the session"
+            );
             self.stats.session_failures += 1;
             self.drop_session(now);
             return Ok(());
@@ -439,12 +363,18 @@ impl MonitorCapture {
 
         let outcome = if fault == Some(Fault::SessionFailure) {
             Err(Error::UnexpectedTexture("injected session failure"))
+        } else if work == SlotWork::Capture {
+            self.pacer.captured(now);
+            self.gpu.capture_newest(now, info, &mut self.stats)
         } else {
-            self.gpu.capture_newest(info, &mut self.stats)
+            // Not looking for a picture, but a frame the GPU has finished
+            // with since the last slot can still go back to the compositor.
+            self.gpu.release_finished();
+            Ok(())
         };
         match outcome {
-            Ok(()) => Ok(()),
-            Err(error) if error.is_device_lost() => Err(error),
+            Ok(()) => {}
+            Err(error) if error.is_device_lost() => return Err(error),
             Err(error) => {
                 // A capture call failed. If that is because the device died,
                 // say so; otherwise rebuild just the session.
@@ -452,9 +382,18 @@ impl MonitorCapture {
                 tracing::warn!(%error, "capture session failed; restarting it");
                 self.stats.session_failures += 1;
                 self.drop_session(now);
-                Ok(())
+                return Ok(());
             }
         }
+        let silent = self
+            .gpu
+            .session
+            .as_ref()
+            .map_or(0, |session| session.silent_for(now));
+        if work == SlotWork::Capture && silent >= self.silence_limit {
+            self.replace_silent_session(now, silent)?;
+        }
+        Ok(())
     }
 
     fn drop_session(&mut self, now: i64) {
@@ -474,6 +413,41 @@ impl MonitorCapture {
                 self.gpu.graphics.check_alive()?;
                 tracing::debug!(%error, "capture session could not start yet");
                 self.retry_at = now + RETRY_TICKS;
+                Ok(())
+            }
+        }
+    }
+
+    /// The watchdog: the session has delivered no frame for the silence
+    /// limit. Either the screen did not change or the session died without
+    /// saying so; the two cannot be told apart and a new session is cheap,
+    /// so it is replaced either way. The new session is started before the
+    /// old one ends: the monitor is never without a capture session, so the
+    /// compositor has no reason to change how it presents (a game would
+    /// show that as a hitch).
+    fn replace_silent_session(&mut self, now: i64, silent: i64) -> Result<(), Error> {
+        match Session::start(&self.gpu.graphics, &session_options(&self.config)) {
+            Ok(session) => {
+                self.gpu.end_session();
+                self.gpu.session = Some(session);
+                self.stats.session_restarts += 1;
+                self.stats.watchdog_restarts += 1;
+                tracing::debug!(
+                    silent_ms = silent / 10_000,
+                    "no captured frame for a long time; capture session replaced"
+                );
+                Ok(())
+            }
+            Err(error) if error.is_device_lost() => Err(error),
+            Err(error) => {
+                self.gpu.graphics.check_alive()?;
+                // Capture cannot start right now (secure desktop, display
+                // asleep), which also explains the silence. Keep the old
+                // session and look again after another silence limit.
+                tracing::debug!(%error, "a silent capture session could not be replaced yet");
+                if let Some(session) = &mut self.gpu.session {
+                    session.restart_silence(now);
+                }
                 Ok(())
             }
         }
@@ -517,15 +491,29 @@ struct Gpu {
     converter: Converter,
     pool: TexturePool,
     session: Option<Session>,
-    /// The captured frame behind `last`, kept open until the next conversion
-    /// so its buffer cannot go back to the compositor while the GPU may
-    /// still be reading it.
-    held: Option<Direct3D11CaptureFrame>,
+    /// Captured frames whose buffers have not gone back to the compositor,
+    /// oldest first. The newest is the frame behind `last`: it stays open
+    /// until its successor has been converted, which is what limits the
+    /// compositor to one screen copy per output frame (see [`Tuning`]). The
+    /// older ones are only still here when the GPU had not finished reading
+    /// them at that point; each goes back as soon as it has.
+    held: VecDeque<HeldFrame>,
     /// The picture the current slot shows: the last conversion, or black.
     last: SharedTexture,
     /// True until `last` has been handed out once.
     fresh: bool,
 }
+
+/// A captured frame that has been converted, and the conversion that reads
+/// its buffer.
+#[derive(Debug)]
+struct HeldFrame {
+    frame: Direct3D11CaptureFrame,
+    conversion: ConversionId,
+}
+
+/// Room for every buffer a frame pool can have, so `Gpu::held` never grows.
+const HELD_CAPACITY: usize = 9;
 
 impl Gpu {
     fn new(graphics: &GraphicsDevice, config: &CaptureConfig) -> Result<Self, Error> {
@@ -560,7 +548,7 @@ impl Gpu {
             converter,
             pool,
             session,
-            held: None,
+            held: VecDeque::with_capacity(HELD_CAPACITY),
             last: black,
             fresh: true,
         })
@@ -568,11 +556,17 @@ impl Gpu {
 
     /// Takes the newest captured frame, if any, and converts it into a
     /// pooled texture that becomes `last`.
-    fn capture_newest(&mut self, info: &mut SlotInfo, stats: &mut Stats) -> Result<(), Error> {
+    fn capture_newest(
+        &mut self,
+        now: i64,
+        info: &mut SlotInfo,
+        stats: &mut Stats,
+    ) -> Result<(), Error> {
+        self.release_finished();
         let Some(session) = &mut self.session else {
             return Ok(());
         };
-        let (frame, arrivals) = session.take_newest()?;
+        let (frame, arrivals) = session.take_newest(now)?;
         info.arrivals = arrivals;
         stats.source_frames += u64::from(arrivals);
         let Some(frame) = frame else {
@@ -589,15 +583,17 @@ impl Gpu {
             stats,
         );
         match result {
-            Ok(Some((texture, source_time))) => {
+            Ok(Some((texture, source_time, conversion))) => {
                 self.last = texture;
                 self.fresh = true;
                 info.source_time = source_time;
-                // The previous frame's conversion was flushed a whole slot
-                // ago; its buffer can go back to the compositor now. The
-                // new frame stays open until the next conversion.
-                if let Some(previous) = self.held.replace(frame) {
-                    close_frame(&previous);
+                // The new frame stays open until the next conversion. The
+                // previous one goes back to the compositor now, provided the
+                // GPU has finished the conversion that reads it: normally it
+                // was flushed a whole slot ago and is long done.
+                self.held.push_back(HeldFrame { frame, conversion });
+                if !self.release_finished() {
+                    stats.release_deferred += 1;
                 }
                 Ok(())
             }
@@ -612,10 +608,34 @@ impl Gpu {
         }
     }
 
-    /// Ends the capture session, returning any frame still held.
+    /// Returns to the compositor every superseded frame whose conversion the
+    /// GPU has completed, oldest first, and reports whether only the newest
+    /// frame is still held. Never waits: a frame the GPU is still reading
+    /// stays open, which leaves the compositor without a free buffer, so
+    /// under a GPU stall capture slows down to what the GPU gets done
+    /// instead of handing the compositor a buffer that is being read.
+    fn release_finished(&mut self) -> bool {
+        while self.held.len() > 1 {
+            let finished = self
+                .held
+                .front()
+                .is_none_or(|held| self.converter.is_finished(held.conversion));
+            if !finished {
+                return false;
+            }
+            if let Some(held) = self.held.pop_front() {
+                close_frame(&held.frame);
+            }
+        }
+        true
+    }
+
+    /// Ends the capture session, returning every frame still held. The
+    /// session's buffers are not reused by anyone after this, and Direct3D
+    /// keeps a texture alive for as long as queued commands refer to it.
     fn end_session(&mut self) {
-        if let Some(frame) = self.held.take() {
-            close_frame(&frame);
+        for held in self.held.drain(..) {
+            close_frame(&held.frame);
         }
         self.session = None;
     }
@@ -625,19 +645,20 @@ impl Gpu {
         session: &mut Session,
         converter: &mut Converter,
         pool: &mut TexturePool,
-        held: &mut Option<Direct3D11CaptureFrame>,
+        held: &mut VecDeque<HeldFrame>,
         frame: &Direct3D11CaptureFrame,
         stats: &mut Stats,
-    ) -> Result<Option<(SharedTexture, Option<i64>)>, Error> {
+    ) -> Result<Option<(SharedTexture, Option<i64>, ConversionId)>, Error> {
         let content = frame
             .ContentSize()
             .context("Direct3D11CaptureFrame::ContentSize")?;
         if session.needs_resize(content) {
             // The display mode changed. Give back every old buffer, then
-            // recreate the pool at the new size. This frame still has the
+            // recreate the pool at the new size (the old buffers are
+            // discarded with it, not refilled). This frame still has the
             // old buffer size; the next one is right.
-            if let Some(previous) = held.take() {
-                close_frame(&previous);
+            for previous in held.drain(..) {
+                close_frame(&previous.frame);
             }
             session.resize(graphics, content)?;
             stats.pool_recreations += 1;
@@ -653,31 +674,12 @@ impl Gpu {
             stats.pool_exhausted += 1;
             return Ok(None);
         };
-        converter.convert(&source.view, source.width, source.height, target.slot())?;
+        let conversion =
+            converter.convert(&source.view, source.width, source.height, target.slot())?;
         let source_time = frame.SystemRelativeTime().ok().map(|time| time.duration);
-        Ok(Some((target, source_time)))
+        Ok(Some((target, source_time, conversion)))
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn capture_objects_can_move_between_threads() {
-        fn assert_send<T: Send + 'static>() {}
-        assert_send::<MonitorCapture>();
-        assert_send::<Frame>();
-        assert_send::<SharedTexture>();
-        assert_send::<GraphicsDevice>();
-    }
-
-    #[test]
-    fn odd_or_empty_formats_are_rejected() {
-        let ok = OutputFormat::QHD_60;
-        assert!(validate(ok).is_ok());
-        assert!(validate(OutputFormat { width: 2559, ..ok }).is_err());
-        assert!(validate(OutputFormat { height: 0, ..ok }).is_err());
-        assert!(validate(OutputFormat { fps: 0, ..ok }).is_err());
-    }
-}
+mod tests;

@@ -705,3 +705,37 @@ fn gpu_timing_reports_plausible_times() {
     );
     assert!(times[times.len() / 2] < Duration::from_millis(5));
 }
+
+#[test]
+fn every_conversion_is_reported_finished_soon_after_it_was_issued() {
+    let graphics = GraphicsDevice::new().unwrap();
+    let mut converter = Converter::new(&graphics, OUT_W, OUT_H, GpuTiming::Off).unwrap();
+    let mut pool = TexturePool::new(graphics.device(), OUT_W, OUT_H, 2, 2).unwrap();
+    let view = upload(&graphics, &colour_bars());
+    let mut waits = Vec::new();
+    // More conversions than there are queries, so every query is reissued.
+    for round in 0..3 * FINISHED_QUERIES {
+        let target = pool.acquire().unwrap().unwrap();
+        let id = converter
+            .convert(&view, OUT_W, OUT_H, target.slot())
+            .unwrap();
+        let issued = std::time::Instant::now();
+        // Polling only: `is_finished` must never be what makes the GPU run.
+        while !converter.is_finished(id) {
+            assert!(
+                issued.elapsed() < Duration::from_secs(2),
+                "conversion {round} was never reported finished"
+            );
+            std::thread::sleep(Duration::from_micros(50));
+        }
+        waits.push(issued.elapsed());
+    }
+    waits.sort();
+    println!(
+        "time from issuing a conversion to its finished report over {} conversions: median {:?}, max {:?}",
+        waits.len(),
+        waits[waits.len() / 2],
+        waits[waits.len() - 1]
+    );
+    assert!(waits[waits.len() / 2] < Duration::from_millis(16));
+}

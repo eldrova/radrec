@@ -1,10 +1,8 @@
 //! The Direct3D 11 device shared by capture and the encoder.
 
-use std::ffi::OsStr;
-use std::os::windows::ffi::OsStrExt as _;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::OnceLock;
 
-use windows::Win32::Foundation::{HMODULE, LPARAM, POINT, RECT};
+use windows::Win32::Foundation::{FALSE, HMODULE, LPARAM, POINT, RECT, TRUE};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
 };
@@ -16,15 +14,15 @@ use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ERROR_NOT_FOUND, IDXGIAdapter1, IDXGIFactory1,
 };
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTOPRIMARY, MONITORINFOEXW,
-    MonitorFromPoint,
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
+    MONITORINFOEXW, MonitorFromPoint,
 };
 use windows::core::{BOOL, Interface};
 
 use crate::{Context, Error, is_device_lost_code};
 
 /// A Direct3D 11 device and its immediate context on the adapter that drives
-/// the primary monitor.
+/// the captured monitor (the primary one; see [`MONITOR_OVERRIDE`]).
 ///
 /// Created with BGRA and video support and with multithread protection on, so
 /// the capture thread and the encoder's threads may all use the immediate
@@ -37,11 +35,12 @@ pub struct GraphicsDevice {
 }
 
 impl GraphicsDevice {
-    /// Creates the device on the adapter whose output is the primary monitor.
+    /// Creates the device on the adapter whose output is the captured
+    /// monitor.
     ///
     /// # Errors
     ///
-    /// [`Error::NoPrimaryAdapter`] when no adapter output matches the primary
+    /// [`Error::NoPrimaryAdapter`] when no adapter output matches that
     /// monitor (for example during a driver restart), or the failing DXGI /
     /// Direct3D call.
     pub fn new() -> Result<Self, Error> {
@@ -112,83 +111,99 @@ impl GraphicsDevice {
     }
 }
 
-/// Test override: a display device name (e.g. `\\.\DISPLAY2`) to capture
-/// instead of the primary monitor.
-const MONITOR_OVERRIDE: &str = "RC_CAPTURE_MONITOR";
+/// Environment variable that makes this crate capture another monitor than
+/// the primary one. It holds a display device name such as `\\.\DISPLAY2`.
+/// For tests on a machine whose primary monitor is in use; the recorder
+/// itself always captures the primary monitor.
+pub const MONITOR_OVERRIDE: &str = "RC_CAPTURE_MONITOR";
 
-/// The monitor to capture: the primary one (whose top-left corner is the
-/// desktop origin), unless [`MONITOR_OVERRIDE`] names a monitor that exists.
-pub(crate) fn primary_monitor() -> HMONITOR {
-    /// The handle last logged, so the choice is logged when it changes and
-    /// not on every health check.
-    static LOGGED: AtomicUsize = AtomicUsize::new(0);
-    let wanted = std::env::var_os(MONITOR_OVERRIDE);
-    let named = wanted.as_deref().and_then(monitor_named);
-    // SAFETY: no pointers are passed; with MONITOR_DEFAULTTOPRIMARY the call
-    // always returns a monitor handle.
-    let monitor = named
-        .unwrap_or_else(|| unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) });
-    if LOGGED.swap(monitor.0.addr(), Ordering::Relaxed) != monitor.0.addr() {
-        match (&wanted, named) {
-            (Some(name), Some(_)) => {
-                tracing::warn!(monitor = ?name, "{MONITOR_OVERRIDE}: capturing this monitor instead of the primary");
-            }
-            (Some(name), None) => {
-                tracing::warn!(monitor = ?name, "{MONITOR_OVERRIDE}: no such monitor; capturing the primary");
-            }
-            (None, _) => tracing::info!("capturing the primary monitor"),
+/// The monitor this crate captures: the one [`MONITOR_OVERRIDE`] names when
+/// it is set and that display is attached, otherwise the primary monitor.
+/// The only place the target monitor is decided.
+pub(crate) fn target_monitor() -> HMONITOR {
+    static OVERRIDE: OnceLock<Option<String>> = OnceLock::new();
+    let wanted = OVERRIDE.get_or_init(|| {
+        let name = std::env::var(MONITOR_OVERRIDE).ok()?;
+        let name = name.trim();
+        (!name.is_empty()).then(|| name.to_owned())
+    });
+    if let Some(name) = wanted {
+        if let Some(monitor) = find_monitor(name) {
+            return monitor;
         }
+        static WARNED: OnceLock<()> = OnceLock::new();
+        WARNED.get_or_init(|| {
+            tracing::warn!(
+                wanted = %name,
+                "{MONITOR_OVERRIDE} names no attached display; capturing the primary monitor"
+            );
+        });
     }
-    monitor
+    primary_monitor()
 }
 
-/// The monitor whose display device name is `name`, compared without case.
-fn monitor_named(name: &OsStr) -> Option<HMONITOR> {
-    unsafe extern "system" fn collect(
-        monitor: HMONITOR,
-        _dc: HDC,
-        _rect: *mut RECT,
-        list: LPARAM,
-    ) -> BOOL {
-        // SAFETY: `list` is the address of the `Vec` passed to
-        // `EnumDisplayMonitors` below, which outlives the enumeration and
-        // is not touched by anything else while it runs.
-        let monitors = unsafe { &mut *(list.0 as *mut Vec<HMONITOR>) };
-        monitors.push(monitor);
-        true.into()
+/// The primary monitor: the one whose top-left corner is the desktop origin.
+fn primary_monitor() -> HMONITOR {
+    // SAFETY: no pointers are passed; with MONITOR_DEFAULTTOPRIMARY the call
+    // always returns a monitor handle.
+    unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) }
+}
+
+/// The display device name of a monitor (`\\.\DISPLAY1`), or an empty
+/// string when the handle is no longer valid.
+pub(crate) fn monitor_name(monitor: HMONITOR) -> String {
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = u32::try_from(size_of::<MONITORINFOEXW>()).unwrap_or(0);
+    // SAFETY: `info` is a live MONITORINFOEXW whose first field is the
+    // MONITORINFO the call writes through, and `cbSize` tells the system the
+    // larger structure is there. An invalid handle only makes the call fail.
+    let known = unsafe { GetMonitorInfoW(monitor, (&raw mut info).cast::<MONITORINFO>()) };
+    if !known.as_bool() {
+        return String::new();
     }
-    let wanted: Vec<u16> = name.encode_wide().collect();
-    let mut monitors: Vec<HMONITOR> = Vec::new();
-    // SAFETY: the callback only runs during this call and receives the
-    // address of `monitors`, which is live for the whole call.
-    let _ = unsafe {
-        EnumDisplayMonitors(
-            None,
-            None,
-            Some(collect),
-            LPARAM(&raw mut monitors as isize),
-        )
-    };
-    monitors.into_iter().find(|&monitor| {
-        let mut info = MONITORINFOEXW::default();
-        info.monitorInfo.cbSize = u32::try_from(size_of::<MONITORINFOEXW>()).unwrap_or(0);
-        // SAFETY: `info` is a live MONITORINFOEXW with its size set, which is
-        // what the call may fill when given a pointer to its first member.
-        let filled = unsafe { GetMonitorInfoW(monitor, (&raw mut info).cast()) }.as_bool();
-        let len = info
-            .szDevice
-            .iter()
-            .position(|&unit| unit == 0)
-            .unwrap_or(info.szDevice.len());
-        let device = info.szDevice.get(..len).unwrap_or_default();
-        filled
-            && String::from_utf16_lossy(device)
-                .eq_ignore_ascii_case(&String::from_utf16_lossy(&wanted))
-    })
+    let length = info
+        .szDevice
+        .iter()
+        .position(|unit| *unit == 0)
+        .unwrap_or(info.szDevice.len());
+    String::from_utf16_lossy(info.szDevice.get(..length).unwrap_or_default())
+}
+
+/// The attached monitor with the given display device name.
+fn find_monitor(name: &str) -> Option<HMONITOR> {
+    struct Search<'a> {
+        name: &'a str,
+        found: Option<HMONITOR>,
+    }
+
+    // SAFETY: the contract of this callback is that `data` holds the address
+    // of a live `Search` nobody else is using. Its only caller is
+    // `EnumDisplayMonitors` below, which is given exactly that.
+    unsafe extern "system" fn visit(monitor: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
+        let search = std::ptr::with_exposed_provenance_mut::<Search>(data.0.cast_unsigned());
+        // SAFETY: `data` is the address of the `Search` that `find_monitor`
+        // passed to `EnumDisplayMonitors`, which calls back on the same
+        // thread before it returns, so the value is alive and not otherwise
+        // borrowed.
+        let search = unsafe { &mut *search };
+        if monitor_name(monitor).eq_ignore_ascii_case(search.name) {
+            search.found = Some(monitor);
+            return FALSE;
+        }
+        TRUE
+    }
+
+    let mut search = Search { name, found: None };
+    let data = LPARAM((&raw mut search).expose_provenance().cast_signed());
+    // SAFETY: `visit` matches the callback signature and only dereferences
+    // `data`, which points at `search` for the whole (synchronous) call. The
+    // result is not checked: stopping the enumeration early reports failure.
+    let _ = unsafe { EnumDisplayMonitors(None, None, Some(visit), data) };
+    search.found
 }
 
 fn primary_adapter() -> Result<IDXGIAdapter1, Error> {
-    let monitor = primary_monitor();
+    let monitor = target_monitor();
     // SAFETY: plain factory creation; the result is an owned COM pointer.
     let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.context("CreateDXGIFactory1")?;
     for adapter_index in 0.. {

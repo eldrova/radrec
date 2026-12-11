@@ -1,4 +1,4 @@
-//! One Windows.Graphics.Capture session on the primary monitor.
+//! One Windows.Graphics.Capture session on the captured monitor.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -26,7 +26,8 @@ use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemIntero
 use windows::core::{IInspectable, Interface};
 
 use crate::capture::{Border, CursorCapture};
-use crate::device::{GraphicsDevice, primary_monitor};
+use crate::clock::qpc_ticks;
+use crate::device::{GraphicsDevice, monitor_name, target_monitor};
 use crate::{Context, Error};
 
 #[derive(Debug, Clone, Copy)]
@@ -40,6 +41,13 @@ pub(crate) struct SessionOptions {
 /// Asks Windows for permission to capture without the yellow border. Needed
 /// once per process before `IsBorderRequired` can be turned off; an
 /// unpackaged desktop application is granted it without a prompt.
+///
+/// `join` blocks the calling thread without pumping messages. That is safe
+/// on any thread, a single-threaded apartment included: the completion
+/// handler `join` installs is agile and is called on the thread that
+/// completes the operation, and for an unpackaged process the operation
+/// completes without the caller's message loop (measured from an STA thread
+/// that does not pump: `start` returns in the usual 50 ms, access granted).
 pub(crate) fn request_borderless_access() {
     let status = GraphicsCaptureAccess::RequestAccessAsync(GraphicsCaptureAccessKind::Borderless)
         .and_then(|operation| operation.join());
@@ -62,6 +70,10 @@ pub(crate) struct Session {
     size: SizeInt32,
     buffers: i32,
     views: ViewCache,
+    /// QPC time a frame last came out of the pool, or the session started.
+    last_frame_at: i64,
+    /// Fault injection: frames are no longer taken from the pool.
+    muted: bool,
 }
 
 /// An `HMONITOR` value kept only for comparison, never dereferenced.
@@ -75,12 +87,13 @@ impl From<HMONITOR> for MonitorHandle {
 }
 
 impl Session {
-    /// Starts capturing the primary monitor.
+    /// Starts capturing the target monitor (the primary one unless a test
+    /// overrides it, see [`crate::MONITOR_OVERRIDE`]).
     pub(crate) fn start(
         graphics: &GraphicsDevice,
         options: &SessionOptions,
     ) -> Result<Self, Error> {
-        let monitor = primary_monitor();
+        let monitor = target_monitor();
         let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
             .context("GraphicsCaptureItem interop factory")?;
         // SAFETY: `monitor` is a handle value just returned by the system; an
@@ -136,6 +149,7 @@ impl Session {
 
         session.StartCapture().context("StartCapture")?;
         tracing::info!(
+            monitor = %monitor_name(monitor),
             width = size.Width,
             height = size.Height,
             buffers,
@@ -152,6 +166,8 @@ impl Session {
             size,
             buffers,
             views: ViewCache::default(),
+            last_frame_at: qpc_ticks(),
+            muted: false,
         })
     }
 
@@ -165,15 +181,37 @@ impl Session {
         self.closed.store(true, Ordering::Release);
     }
 
-    /// True while the session's monitor is still the primary monitor.
-    pub(crate) fn monitor_is_primary(&self) -> bool {
-        self.monitor == primary_monitor().into()
+    /// True while the session's monitor is still the one to capture.
+    pub(crate) fn monitor_is_target(&self) -> bool {
+        self.monitor == target_monitor().into()
     }
 
-    /// Takes every frame waiting in the pool and returns the newest together
-    /// with the number taken; the older ones are closed at once so their
-    /// buffers go straight back to the compositor.
-    pub(crate) fn take_newest(&self) -> Result<(Option<Direct3D11CaptureFrame>, u32), Error> {
+    /// Makes the session behave as if it had silently stopped delivering
+    /// frames (fault injection).
+    pub(crate) fn mute(&mut self) {
+        self.muted = true;
+    }
+
+    /// How long, in QPC ticks at `now`, the session has delivered nothing.
+    pub(crate) fn silent_for(&self, now: i64) -> i64 {
+        now.saturating_sub(self.last_frame_at)
+    }
+
+    /// Starts the silence count again from `now`.
+    pub(crate) fn restart_silence(&mut self, now: i64) {
+        self.last_frame_at = now;
+    }
+
+    /// Takes every frame waiting in the pool at `now` (QPC ticks) and
+    /// returns the newest together with the number taken; the older ones are
+    /// closed at once so their buffers go straight back to the compositor.
+    pub(crate) fn take_newest(
+        &mut self,
+        now: i64,
+    ) -> Result<(Option<Direct3D11CaptureFrame>, u32), Error> {
+        if self.muted {
+            return Ok((None, 0));
+        }
         let mut newest: Option<Direct3D11CaptureFrame> = None;
         let mut taken = 0_u32;
         // Bounded: closing a frame frees a buffer the compositor may refill
@@ -198,6 +236,9 @@ impl Session {
                     });
                 }
             }
+        }
+        if taken > 0 {
+            self.last_frame_at = now;
         }
         Ok((newest, taken))
     }

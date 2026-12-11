@@ -75,7 +75,11 @@ impl Deref for SharedTexture {
 /// The pool keeps one `Arc` per texture for itself. A texture is free exactly
 /// when that is the only reference: handles can only be cloned from an
 /// existing handle, so a count of one can never rise behind the pool's back,
-/// and no lock or drop hook is needed to "return" a texture.
+/// and no lock or drop hook is needed to "return" a texture. Uniqueness is
+/// established with `Arc::get_mut`, the standard library's own proof of
+/// exclusive access: it synchronises with the drop of the last other handle
+/// on whatever thread that happened, which a bare `Arc::strong_count` (a
+/// relaxed load) does not.
 #[derive(Debug)]
 pub(crate) struct TexturePool {
     device: ID3D11Device,
@@ -110,8 +114,11 @@ impl TexturePool {
     /// A texture nobody else holds, creating one if all are in use.
     /// `Ok(None)` when the pool is at its cap and every texture is held.
     pub(crate) fn acquire(&mut self) -> Result<Option<SharedTexture>, Error> {
-        if let Some(free) = self.slots.iter().find(|slot| Arc::strong_count(slot) == 1) {
-            return Ok(Some(SharedTexture(Arc::clone(free))));
+        for slot in &mut self.slots {
+            // `Some` proves no handle to this texture exists anywhere.
+            if Arc::get_mut(slot).is_some() {
+                return Ok(Some(SharedTexture(Arc::clone(slot))));
+            }
         }
         if self.slots.len() >= self.capacity {
             return Ok(None);
