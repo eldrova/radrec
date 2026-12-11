@@ -14,6 +14,9 @@
 //!   --seconds <n>          stop after n seconds (default: run until "q")
 //!   --table-every <n>      print the candidate table every n seconds
 //!   --all                  in tables, also list rows with no signal
+//!   --callback-panic       the change callback panics every time (the
+//!                          detector must survive it)
+//!   --callback-sleep <ms>  the change callback blocks this long
 //! ```
 //!
 //! While live: press Enter for a candidate table, `q` then Enter to quit.
@@ -37,6 +40,8 @@ struct Args {
     seconds: Option<u64>,
     table_every: Option<u64>,
     rows: Rows,
+    callback_panic: bool,
+    callback_sleep: Duration,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -46,6 +51,8 @@ fn parse_args() -> Result<Args, String> {
         seconds: None,
         table_every: None,
         rows: Rows::WithSignal,
+        callback_panic: false,
+        callback_sleep: Duration::ZERO,
     };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
@@ -75,6 +82,13 @@ fn parse_args() -> Result<Args, String> {
                 );
             }
             "--all" => args.rows = Rows::All,
+            "--callback-panic" => args.callback_panic = true,
+            "--callback-sleep" => {
+                let ms: u64 = value("--callback-sleep")?
+                    .parse()
+                    .map_err(|e| format!("--callback-sleep: {e}"))?;
+                args.callback_sleep = Duration::from_millis(ms);
+            }
             other => return Err(format!("unknown argument {other:?}")),
         }
     }
@@ -157,9 +171,23 @@ fn print_apps() {
 
 fn start(args: &Args, tx: Option<mpsc::Sender<(Duration, State)>>) -> Detector {
     let t0 = Instant::now();
+    // Lets a test script line its own clock up with the times printed below.
+    if let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        println!("  t0 = unix ms {}", now.as_millis());
+    }
+    let (panics, sleep) = (args.callback_panic, args.callback_sleep);
+    #[expect(
+        clippy::panic,
+        reason = "--callback-panic: a deliberately misbehaving consumer"
+    )]
     let on_change: Box<dyn FnMut(State) + Send> = Box::new(move |state| {
         if let Some(tx) = &tx {
             let _ = tx.send((t0.elapsed(), state));
+        }
+        // Misbehaving consumers, to show the detector survives them.
+        std::thread::sleep(sleep);
+        if panics {
+            panic!("detect_probe --callback-panic");
         }
     });
     match Detector::start(args.config.clone(), on_change) {
@@ -224,6 +252,19 @@ fn live(args: &Args) {
         }
     }
     print_cpu(&detector, started.elapsed(), mark);
+    println!(
+        "  detector thread: alive {}, last poll {} ms ago, {} restart(s), {} callback panic(s), current: {}",
+        detector.is_alive(),
+        detector
+            .last_poll_age()
+            .map_or_else(|| "-".to_owned(), |d| d.as_millis().to_string()),
+        detector.restarts(),
+        detector.callback_panics(),
+        match detector.current() {
+            State::Desktop => "DESKTOP".to_owned(),
+            State::Game(g) => format!("GAME pid {} audio pid {}", g.pid, g.audio_pid),
+        }
+    );
 }
 
 /// Detector-thread counters at one moment.

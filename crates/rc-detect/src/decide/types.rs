@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::library::Source;
@@ -16,9 +17,12 @@ pub enum Evidence {
     UserList,
     /// Inside a store's install folder.
     Library(Source),
-    /// In Windows' own known-games list.
+    /// In Windows' own known-games list. Dormant on the target machine:
+    /// its Windows build records no executable paths there, so this is
+    /// never produced (see [`crate::library::Library::known_game_exes`]).
     KnownGame,
-    /// Covers the monitor and keeps the 3D engine busy.
+    /// Covers its monitor and keeps the 3D engine busy (a light load only
+    /// counts in the foreground with sound, or in exclusive fullscreen).
     Behaviour,
 }
 
@@ -63,7 +67,9 @@ pub enum Veto {
     UserNever(String),
     /// On the built-in blocklist.
     Builtin(BlockCategory),
-    /// The file name marks a helper (the marker found).
+    /// The file name marks a helper (the marker found). Unmistakable names
+    /// always veto; a word that games also use only when a plainly named
+    /// executable of the same install is (or just was) a candidate.
     Helper(&'static str),
     /// Lives in the Windows directory.
     System,
@@ -97,8 +103,11 @@ pub struct WindowObs {
     pub title: String,
     pub width: i32,
     pub height: i32,
-    /// The window rectangle contains its monitor's rectangle.
+    /// The window rectangle contains the rectangle of the monitor the
+    /// window is on (not necessarily the primary one).
     pub covers_monitor: bool,
+    /// Iconic. `width` and `height` are then the 160x28 placeholder
+    /// Windows reports, not the restored size.
     pub minimized: bool,
 }
 
@@ -123,7 +132,9 @@ pub(crate) struct GpuObs {
 pub(crate) struct ProcessObs {
     pub pid: u32,
     pub parent_pid: u32,
-    pub exe_name: String,
+    /// Shared with the sampler's process list, so a poll does not copy
+    /// a few hundred names.
+    pub exe_name: Arc<str>,
     pub exe_path: Option<PathBuf>,
     pub window: Option<WindowObs>,
     pub gpu: Option<GpuObs>,

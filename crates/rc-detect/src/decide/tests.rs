@@ -1,27 +1,30 @@
 //! Scenario tests for the decision engine. Each test drives the engine
-//! through a sequence of polls one second apart.
+//! through a sequence of polls one second apart. The helpers are shared
+//! with `regressions.rs`.
+
+use std::path::PathBuf;
 
 use super::*;
 use crate::library::Source;
 use crate::rules::BlockCategory;
 
-const SELF: u32 = 1;
-const EXPLORER: u32 = 100;
-const STEAM: u32 = 200;
+pub(super) const SELF: u32 = 1;
+pub(super) const EXPLORER: u32 = 100;
+pub(super) const STEAM: u32 = 200;
 
-fn secs(s: u64) -> Duration {
+pub(super) fn secs(s: u64) -> Duration {
     Duration::from_secs(s)
 }
 
 #[derive(Clone)]
-struct P(ProcessObs);
+pub(super) struct P(pub(super) ProcessObs);
 
-fn proc(pid: u32, parent: u32, path: &str) -> P {
+pub(super) fn proc(pid: u32, parent: u32, path: &str) -> P {
     let exe_name = path.rsplit('\\').next().unwrap_or(path).to_owned();
     P(ProcessObs {
         pid,
         parent_pid: parent,
-        exe_name,
+        exe_name: exe_name.into(),
         exe_path: Some(PathBuf::from(path)),
         window: None,
         gpu: None,
@@ -32,7 +35,7 @@ fn proc(pid: u32, parent: u32, path: &str) -> P {
 }
 
 impl P {
-    fn window(mut self, title: &str, w: i32, h: i32) -> Self {
+    pub(super) fn window(mut self, title: &str, w: i32, h: i32) -> Self {
         self.0.window = Some(WindowObs {
             title: title.into(),
             width: w,
@@ -42,31 +45,47 @@ impl P {
         });
         self
     }
-    fn fullscreen(self, title: &str) -> Self {
+    pub(super) fn fullscreen(self, title: &str) -> Self {
         self.window(title, 2560, 1440)
     }
-    fn minimized(mut self) -> Self {
+    /// Fullscreen on the secondary monitor of the target machine
+    /// (2048x1152): smaller than the primary, yet it covers its monitor.
+    pub(super) fn fullscreen_on_second_monitor(mut self, title: &str) -> Self {
+        self = self.window(title, 2048, 1152);
         if let Some(w) = self.0.window.as_mut() {
-            w.minimized = true;
-            w.covers_monitor = false;
+            w.covers_monitor = true;
         }
         self
     }
-    fn gpu(mut self, three_d: f32) -> Self {
+    /// What the sampler really reports for an iconic window: the 160x28
+    /// rectangle Windows parks at -32000,-32000, not the restored size.
+    pub(super) fn minimized(mut self) -> Self {
+        if let Some(w) = self.0.window.as_mut() {
+            w.minimized = true;
+            w.covers_monitor = false;
+            w.width = 160;
+            w.height = 28;
+        }
+        self
+    }
+    pub(super) fn gpu(mut self, three_d: f32) -> Self {
         self.0.gpu = Some(GpuObs {
             three_d,
             video: 0.0,
         });
         self
     }
-    fn video(mut self, three_d: f32, video: f32) -> Self {
+    pub(super) fn video(mut self, three_d: f32, video: f32) -> Self {
         self.0.gpu = Some(GpuObs { three_d, video });
         self
     }
-    fn lib(mut self, name: &str, root: &str) -> Self {
+    pub(super) fn lib(self, name: &str, root: &str) -> Self {
+        self.lib_from(name, root, Source::Steam)
+    }
+    pub(super) fn lib_from(mut self, name: &str, root: &str, source: Source) -> Self {
         self.0.library = Some(LibraryHit {
             name: name.into(),
-            source: Source::Steam,
+            source,
             root: PathBuf::from(root),
         });
         self
@@ -75,13 +94,17 @@ impl P {
         self.0.known_game = true;
         self
     }
-    fn audio(mut self, state: AudioState) -> Self {
+    pub(super) fn no_path(mut self) -> Self {
+        self.0.exe_path = None;
+        self
+    }
+    pub(super) fn audio(mut self, state: AudioState) -> Self {
         self.0.audio = Some(state);
         self
     }
 }
 
-fn base() -> Vec<P> {
+pub(super) fn base() -> Vec<P> {
     vec![
         proc(EXPLORER, 4, "C:\\Windows\\explorer.exe").window("", 2560, 1440),
         proc(STEAM, EXPLORER, "C:\\Program Files (x86)\\Steam\\steam.exe")
@@ -89,75 +112,93 @@ fn base() -> Vec<P> {
     ]
 }
 
-const CP_ROOT: &str = "C:\\Steam\\steamapps\\common\\Cyberpunk 2077";
-const CP_EXE: &str = "C:\\Steam\\steamapps\\common\\Cyberpunk 2077\\bin\\x64\\Cyberpunk2077.exe";
+pub(super) const CP_ROOT: &str = "C:\\Steam\\steamapps\\common\\Cyberpunk 2077";
+pub(super) const CP_EXE: &str =
+    "C:\\Steam\\steamapps\\common\\Cyberpunk 2077\\bin\\x64\\Cyberpunk2077.exe";
 const CP_LAUNCHER: &str = "C:\\Steam\\steamapps\\common\\Cyberpunk 2077\\REDprelauncher.exe";
 
-struct Sim {
-    engine: Engine,
-    t: u64,
+pub(super) struct Sim {
+    pub(super) engine: Engine,
+    t_ms: u64,
+    step_ms: u64,
 }
 
 impl Sim {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self::with(DetectorConfig::default())
     }
-    fn with(config: DetectorConfig) -> Self {
+    pub(super) fn with(config: DetectorConfig) -> Self {
         Self {
             engine: Engine::new(&config),
-            t: 0,
+            t_ms: 0,
+            step_ms: u64::try_from(config.clamped_interval().as_millis()).unwrap(),
         }
     }
-    /// One poll with these processes and this foreground pid.
-    fn poll(&mut self, procs: &[P], fg: Option<u32>) -> State {
-        self.poll_full(procs, fg, Shell::Normal)
+    /// A detector polling every `ms` milliseconds. `period_ms` is the real
+    /// distance between polls (the interval plus the poll's own run time).
+    pub(super) fn with_interval(ms: u64, period_ms: u64) -> Self {
+        let mut sim = Self::with(DetectorConfig {
+            poll_interval: Duration::from_millis(ms),
+            ..DetectorConfig::default()
+        });
+        sim.step_ms = period_ms;
+        sim
     }
-    fn poll_full(&mut self, procs: &[P], fg: Option<u32>, shell: Shell) -> State {
+    pub(super) fn now(&self) -> Duration {
+        Duration::from_millis(self.t_ms)
+    }
+    fn observation(&self, procs: &[P], fg: Option<u32>, shell: Shell) -> Observation {
         let mut all: Vec<ProcessObs> = base().into_iter().map(|p| p.0).collect();
         all.extend(procs.iter().map(|p| p.0.clone()));
-        let obs = Observation {
-            now: secs(self.t),
+        Observation {
+            now: self.now(),
             processes: all,
             foreground_pid: fg,
             exclusive_fullscreen: shell == Shell::ExclusiveFullscreen,
             audio_sampled: true,
             self_pid: SELF,
-        };
-        self.t += 1;
-        self.engine.step(&obs, Report::StateOnly).0
+        }
+    }
+    /// One poll with these processes and this foreground pid.
+    pub(super) fn poll(&mut self, procs: &[P], fg: Option<u32>) -> State {
+        self.poll_full(procs, fg, Shell::Normal)
+    }
+    pub(super) fn poll_full(&mut self, procs: &[P], fg: Option<u32>, shell: Shell) -> State {
+        let obs = self.observation(procs, fg, shell);
+        self.t_ms += self.step_ms;
+        self.engine.step(&obs, Report::StateOnly).0.clone()
     }
     /// `n` identical polls; returns the last state.
-    fn run(&mut self, n: usize, procs: &[P], fg: Option<u32>) -> State {
+    pub(super) fn run(&mut self, n: usize, procs: &[P], fg: Option<u32>) -> State {
         let mut state = State::Desktop;
         for _ in 0..n {
             state = self.poll(procs, fg);
         }
         state
     }
-    fn table(&mut self, procs: &[P], fg: Option<u32>) -> Vec<Candidate> {
-        let mut all: Vec<ProcessObs> = base().into_iter().map(|p| p.0).collect();
-        all.extend(procs.iter().map(|p| p.0.clone()));
-        let obs = Observation {
-            now: secs(self.t),
-            processes: all,
-            foreground_pid: fg,
-            exclusive_fullscreen: false,
-            audio_sampled: true,
-            self_pid: SELF,
-        };
-        self.t += 1;
+    pub(super) fn table(&mut self, procs: &[P], fg: Option<u32>) -> Vec<Candidate> {
+        let obs = self.observation(procs, fg, Shell::Normal);
+        self.t_ms += self.step_ms;
         self.engine.step(&obs, Report::Candidates).1.unwrap()
+    }
+    /// The verdict column of the candidate table for one process.
+    pub(super) fn status(&mut self, procs: &[P], fg: Option<u32>, pid: u32) -> String {
+        self.table(procs, fg)
+            .into_iter()
+            .find(|c| c.pid == pid)
+            .map(|c| c.status)
+            .unwrap()
     }
 }
 
 /// What `SHQueryUserNotificationState` reports in a simulated poll.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Shell {
+pub(super) enum Shell {
     Normal,
     ExclusiveFullscreen,
 }
 
-fn game(state: &State) -> &Game {
+pub(super) fn game(state: &State) -> &Game {
     match state {
         State::Game(g) => Some(g),
         State::Desktop => None,
@@ -165,14 +206,14 @@ fn game(state: &State) -> &Game {
     .expect("expected a game, got desktop")
 }
 
-fn pid(state: &State) -> Option<u32> {
+pub(super) fn pid(state: &State) -> Option<u32> {
     match state {
         State::Game(g) => Some(g.pid),
         State::Desktop => None,
     }
 }
 
-fn cyberpunk() -> P {
+pub(super) fn cyberpunk() -> P {
     proc(1000, STEAM, CP_EXE)
         .fullscreen("Cyberpunk 2077 (C) 2020 by CD Projekt RED")
         .lib("Cyberpunk 2077", CP_ROOT)
@@ -276,14 +317,14 @@ fn unnamed_launcher_hands_over_to_game_in_same_folder() {
 }
 
 #[test]
-fn launcher_exits_then_game_appears_within_grace() {
+fn launcher_exits_then_game_appears_within_the_reentry_grace() {
     let mut sim = Sim::new();
     let launcher = proc(900, STEAM, "D:\\Lib\\steamapps\\common\\Game\\Game.exe")
         .window("Game", 1280, 720)
         .lib("Game", "D:\\Lib\\steamapps\\common\\Game");
     assert_eq!(pid(&sim.run(3, &[launcher], Some(900))), Some(900));
-    // Launcher gone, game not up yet: still reported (grace).
-    assert_eq!(pid(&sim.run(2, &[], Some(EXPLORER))), Some(900));
+    // Launcher gone, game not up yet: nothing to capture, so desktop.
+    assert_eq!(sim.run(2, &[], Some(EXPLORER)), State::Desktop);
     let real = proc(
         950,
         STEAM,
@@ -297,13 +338,12 @@ fn launcher_exits_then_game_appears_within_grace() {
 }
 
 #[test]
-fn exit_returns_to_desktop_after_grace() {
+fn exit_returns_to_desktop_at_once() {
     let mut sim = Sim::new();
     assert_eq!(pid(&sim.run(3, &[cyberpunk()], Some(1000))), Some(1000));
-    for _ in 0..EXIT_GRACE.as_secs() {
-        assert_eq!(pid(&sim.poll(&[], Some(EXPLORER))), Some(1000));
-    }
+    // Review finding 3: the dead pid used to be reported for five seconds.
     assert_eq!(sim.poll(&[], Some(EXPLORER)), State::Desktop);
+    assert_eq!(sim.run(40, &[], Some(EXPLORER)), State::Desktop);
 }
 
 #[test]
@@ -353,7 +393,7 @@ fn behaviour_low_gpu_fullscreen_is_not_a_game() {
     let mut sim = Sim::new();
     let viewer = proc(2100, EXPLORER, "E:\\Tools\\viewer.exe")
         .fullscreen("Slides")
-        .gpu(1.5);
+        .gpu(0.5);
     assert_eq!(
         sim.run(30, std::slice::from_ref(&viewer), Some(2100)),
         State::Desktop
@@ -376,7 +416,7 @@ fn behaviour_windowed_high_gpu_is_not_a_game() {
 fn unknown_video_player_decoding_video_is_not_a_game() {
     let mut sim = Sim::new();
     let player = proc(2300, EXPLORER, "E:\\Apps\\FancyPlayer\\fancy.exe")
-        .fullscreen("movie.mkv")
+        .fullscreen("Fancy Player")
         .video(12.0, 6.0);
     assert_eq!(
         sim.run(30, std::slice::from_ref(&player), Some(2300)),
@@ -478,14 +518,32 @@ fn never_list_beats_always_list() {
     assert_eq!(sim.run(10, &[x], Some(2700)), State::Desktop);
 }
 
+/// The Windows known-games rule is dormant on the target machine: its
+/// registry list holds no executable paths (58 entries, none with
+/// `MatchedExeFullPath`), so `known_game` is never set by the sampler. This
+/// only shows the rule still works if a later Windows build fills the list;
+/// it says nothing about any game on this machine.
 #[test]
-fn known_games_list_is_strong_evidence() {
+fn dormant_known_games_rule_works_when_fed_by_hand() {
     let mut sim = Sim::new();
     let g = proc(2800, EXPLORER, "E:\\Somewhere\\thing.exe")
         .window("Thing", 1280, 720)
         .known();
     let s = sim.run(3, &[g], None);
     assert_eq!(game(&s).evidence, Evidence::KnownGame);
+}
+
+/// No decision about the installed games needs the known-games list: a
+/// library game is found with `known_game` unset, and a windowed program
+/// outside every library stays desktop without it.
+#[test]
+fn nothing_depends_on_the_known_games_list() {
+    let mut sim = Sim::new();
+    assert!(!cyberpunk().0.known_game);
+    assert_eq!(pid(&sim.run(3, &[cyberpunk()], Some(1000))), Some(1000));
+    let mut sim = Sim::new();
+    let plain = proc(2800, EXPLORER, "E:\\Somewhere\\thing.exe").window("Thing", 1280, 720);
+    assert_eq!(sim.run(10, &[plain], Some(2800)), State::Desktop);
 }
 
 #[test]
@@ -664,11 +722,11 @@ fn audio_from_a_sibling_without_common_parent_uses_the_sibling() {
         .audio(AudioState::Active);
     let s = sim.run(3, &[g.clone(), snd.clone()], Some(5001));
     assert_eq!(game(&s).audio_pid, 5002);
-    // Once the game opens its own session, its own tree wins.
+    // Once the game plays itself, its own tree wins.
     let s = sim.poll(&[g.audio(AudioState::Active), snd], Some(5001));
     assert_eq!(game(&s).audio_pid, 5001);
     assert!(
-        game(&s).reason.contains("cannot be captured together"),
+        game(&s).reason.contains("process tree renders"),
         "{}",
         game(&s).reason
     );
@@ -706,7 +764,7 @@ fn audio_from_a_sibling_after_the_launcher_exited() {
 }
 
 #[test]
-fn audio_choice_does_not_flap_between_siblings() {
+fn audio_choice_follows_the_playing_sibling_but_does_not_flap() {
     let mut sim = Sim::new();
     let root = "D:\\L\\steamapps\\common\\Sib";
     let g = proc(5001, STEAM, &format!("{root}\\sib.exe"))
@@ -722,19 +780,23 @@ fn audio_choice_does_not_flap_between_siblings() {
             .lib("Sib", root)
             .audio(s)
     };
-    let s = sim.run(
-        3,
-        &[g.clone(), a(AudioState::Active), b(AudioState::Inactive)],
-        Some(5001),
-    );
-    assert_eq!(game(&s).audio_pid, 5002);
-    // b becomes the active one; a keeps its (now idle) session.
-    let s = sim.run(
-        3,
-        &[g, a(AudioState::Inactive), b(AudioState::Active)],
-        Some(5001),
-    );
-    assert_eq!(game(&s).audio_pid, 5002);
+    use AudioState::{Active, Inactive};
+    // (a's session, b's session, expected audio pid)
+    let steps = [
+        (Active, Inactive, 5002),
+        // Both play: the choice stays.
+        (Active, Active, 5002),
+        // Only b plays now: the sound is there, so the capture moves.
+        (Inactive, Active, 5003),
+        // Both play again: no move back.
+        (Active, Active, 5003),
+        // A pause: the widened choice is kept.
+        (Inactive, Inactive, 5003),
+    ];
+    for (i, (sa, sb, expected)) in steps.into_iter().enumerate() {
+        let s = sim.run(3, &[g.clone(), a(sa), b(sb)], Some(5001));
+        assert_eq!(game(&s).audio_pid, expected, "step {i}");
+    }
 }
 
 #[test]
@@ -749,8 +811,9 @@ fn low_gpu_window_in_the_same_folder_does_not_inherit_an_exited_game() {
         .fullscreen("Menu")
         .gpu(0.5);
     let mut last = State::Desktop;
-    for _ in 0..=EXIT_GRACE.as_secs() {
+    for _ in 0..=REENTRY_GRACE.as_secs() {
         last = sim.poll(std::slice::from_ref(&menu), Some(2001));
+        assert_eq!(last, State::Desktop);
     }
     assert_eq!(last, State::Desktop);
 }
@@ -780,8 +843,9 @@ fn pid_reuse_is_not_the_old_game() {
     // pid 1000 now belongs to an unrelated program.
     let other = proc(1000, EXPLORER, "C:\\Tools\\other.exe");
     let mut last = State::Desktop;
-    for _ in 0..=EXIT_GRACE.as_secs() {
+    for _ in 0..=REENTRY_GRACE.as_secs() {
         last = sim.poll(std::slice::from_ref(&other), Some(EXPLORER));
+        assert_eq!(last, State::Desktop);
     }
     assert_eq!(last, State::Desktop);
 }
@@ -843,7 +907,7 @@ fn needs_audio_once_behaviour_candidate_looks_like_a_game() {
     let mut procs: Vec<ProcessObs> = base().into_iter().map(|p| p.0).collect();
     procs.push(g.0);
     let obs = Observation {
-        now: secs(sim.t),
+        now: sim.now(),
         processes: procs,
         foreground_pid: Some(2000),
         exclusive_fullscreen: false,
