@@ -28,6 +28,7 @@ impl<V: InterfaceVtable> AmfPtr<V> {
     /// `raw` must be null, or point to a live AMF object whose vtable has the
     /// layout `V` and of which the caller owns one reference. That reference
     /// is transferred to the returned value.
+    // ohmyrust:allow UNDOCUMENTED_UNSAFE reason="declares an unsafe fn; the caller's obligations are the Safety section above and each call site justifies them"
     pub(crate) unsafe fn from_raw(raw: *mut Object<V>) -> Option<Self> {
         NonNull::new(raw).map(Self)
     }
@@ -58,6 +59,7 @@ impl<V: InterfaceVtable> AmfPtr<V> {
     ///
     /// `interface_id` must be the IID of an interface whose vtable has the
     /// layout `U`.
+    // ohmyrust:allow UNDOCUMENTED_UNSAFE reason="declares an unsafe fn; the caller's obligations are the Safety section above and each call site justifies them"
     pub(crate) unsafe fn query<U: InterfaceVtable>(
         &self,
         interface_id: &Guid,
@@ -77,7 +79,10 @@ impl<V: InterfaceVtable> AmfPtr<V> {
     }
 }
 
-impl<V: InterfaceVtable> Clone for AmfPtr<V> {
+/// Only the base interface can be cloned. A pointer to a context or a
+/// component is therefore the crate's single handle to that object, which
+/// is what their `Send` implementations (see `objects.rs`) rely on.
+impl Clone for AmfPtr<InterfaceVtbl> {
     fn clone(&self) -> Self {
         // SAFETY: `self` is a live object; `Acquire` adds the reference the
         // new `AmfPtr` will own.

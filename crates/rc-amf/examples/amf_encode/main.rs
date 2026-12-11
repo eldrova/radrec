@@ -51,6 +51,7 @@ Input
 
 Run
   --paced                 submit at the configured frame rate instead of as fast as possible
+                          (applies to --churn as well)
   --out <file.ivf>        output file (default out\\amf_encode.ivf)
   --no-output             do not write a file
   --force-key <a,b,..>    force key frames at these frame indexes
@@ -525,20 +526,32 @@ fn print_memory(label: &str, memory: MemoryUsage) {
 
 /// Creates and drops `rounds` encoders, each left in a different state:
 /// a varying number of frames inside, polled or not, finished or not.
+/// With `frame_interval` the frames are submitted at that pace.
 fn churn(
     rounds: u64,
     runtime: &AmfRuntime,
     gpu: &support::Gpu,
     source: &mut Source,
     config: &Av1EncoderConfig,
+    frame_interval: Option<Duration>,
 ) -> AnyResult<()> {
     let before = MemoryUsage::read(&gpu.adapter);
     let started = Instant::now();
     let guards = Arc::new(GuardStats::default());
     let mut submitted = 0u64;
+    // Surfaces AMF still held when an encoder was about to be dropped, and
+    // guards that were still alive right after each drop.
+    let mut held_before_drop = 0u64;
+    let mut alive_after_drop = 0i64;
+    let mut quarter_memory = Vec::new();
     for round in 0..rounds {
         let mut encoder = Av1Encoder::new(runtime, &gpu.device, config)?;
+        let round_started = Instant::now();
         for index in 0..round % 40 {
+            if let Some(interval) = frame_interval {
+                let due = round_started + interval.mul_f64(float(index));
+                std::thread::sleep(due.saturating_duration_since(Instant::now()));
+            }
             let Some(frame) = source.frame(index)? else {
                 break;
             };
@@ -555,15 +568,27 @@ fn churn(
         if round % 3 == 0 {
             encoder.finish()?;
         }
+        held_before_drop += encoder.surface_counts().outstanding();
         drop(encoder);
+        alive_after_drop += guards.live.load(Ordering::Acquire);
+        if rounds >= 4 && (round + 1) % (rounds / 4) == 0 {
+            quarter_memory.push((round + 1, MemoryUsage::read(&gpu.adapter)));
+        }
     }
     println!(
-        "churn: {rounds} encoders created and dropped in {:.2} s, {submitted} frames submitted, {} guards still alive",
+        "churn: {rounds} encoders created and dropped in {:.2} s, {submitted} frames submitted; AMF held {held_before_drop} surfaces in all when the encoders were dropped, {alive_after_drop} guards were alive after a drop, {} are alive now",
         started.elapsed().as_secs_f64(),
         guards.live.load(Ordering::Acquire)
     );
+    println!(
+        "churn guard threads: {} guards dropped on the encoder's thread, {} on other threads",
+        guards.dropped_on_encoder_thread.load(Ordering::Acquire),
+        guards.dropped_elsewhere.load(Ordering::Acquire)
+    );
     print_memory("before churn", before);
-    print_memory("after churn", MemoryUsage::read(&gpu.adapter));
+    for (round, memory) in quarter_memory {
+        print_memory(&format!("after {round}"), memory);
+    }
     Ok(())
 }
 
@@ -629,8 +654,13 @@ fn run(options: &Options) -> AnyResult<()> {
         (Some(path), None) => println!("input: {} (streamed)", path.display()),
         (None, None) => {}
     }
+    let frame_interval = Duration::from_secs_f64(
+        f64::from(config.frame_rate.den) / f64::from(config.frame_rate.num),
+    );
+    let _timer = options.paced.then(TimerResolution::new);
     if options.churn > 0 {
-        churn(options.churn, &runtime, &gpu, &mut source, config)?;
+        let pace = options.paced.then_some(frame_interval);
+        churn(options.churn, &runtime, &gpu, &mut source, config, pace)?;
     }
     let memory_before = MemoryUsage::read(&gpu.adapter);
 
@@ -699,10 +729,6 @@ fn run(options: &Options) -> AnyResult<()> {
     };
     let guard_stats = Arc::new(GuardStats::default());
 
-    let frame_interval = Duration::from_secs_f64(
-        f64::from(config.frame_rate.den) / f64::from(config.frame_rate.num),
-    );
-    let _timer = options.paced.then(TimerResolution::new);
     let mut accepted = 0u64;
     let mut dropped = 0u64;
     let mut retries = 0u64;
@@ -967,6 +993,13 @@ fn run(options: &Options) -> AnyResult<()> {
         );
     }
     println!(
+        "guard threads: {} guards dropped on the encoder's thread, {} on other threads",
+        guard_stats
+            .dropped_on_encoder_thread
+            .load(Ordering::Acquire),
+        guard_stats.dropped_elsewhere.load(Ordering::Acquire)
+    );
+    println!(
         "lifecycle: new() took {:.1} ms, finish() {:.1} ms, drop {:.1} ms; texture pool size {}",
         creation_time.as_secs_f64() * 1000.0,
         finish_time.as_secs_f64() * 1000.0,
@@ -986,6 +1019,12 @@ fn run(options: &Options) -> AnyResult<()> {
 }
 
 fn main() -> AnyResult<()> {
+    // The library reports trouble (a surface AMF never released, a guard
+    // that panicked) through `tracing`; show it.
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_max_level(tracing::Level::WARN)
+        .init();
     match parse_options()? {
         Some(options) => run(&options),
         None => {

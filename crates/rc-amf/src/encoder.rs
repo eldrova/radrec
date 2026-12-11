@@ -1,5 +1,7 @@
 //! The AV1 encoder: textures in, `rc_core::Packet`s out.
 
+mod drain;
+
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::thread;
@@ -13,10 +15,12 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12;
 
 use crate::config::{Av1EncoderConfig, Required};
 use crate::error::{AmfResult, Error};
-use crate::ffi::objects::{DeviceProtection, create_nv12_texture, protect_device, texture_desc};
+use crate::ffi::objects::{
+    DeviceProtection, create_nv12_texture, device_removed_reason, protect_device, texture_desc,
+};
 use crate::ffi::observer::{SurfaceCounts, SurfaceTracker};
 use crate::ffi::ptr::AmfPtr;
-use crate::ffi::sys::{self, ComponentVtbl, ContextVtbl, DataVtbl};
+use crate::ffi::sys::{self, ComponentVtbl, ContextVtbl, DataVtbl, RawResult};
 use crate::ffi::variant::PropertyValue;
 use crate::obu::{SequenceHeaderStart, TemporalUnitInfo, sequence_header_obu};
 use crate::props;
@@ -71,12 +75,11 @@ pub struct EncoderStats {
     pub sequence_header_mismatches: u64,
 }
 
-/// The AMF objects of one encoding session, torn down in the order AMF's
-/// samples use: terminate and release the component, then terminate the
-/// context.
+/// The AMF objects of one encoding session. Both are `Some` from creation
+/// until [`Session::close`].
 struct Session {
     component: Option<AmfPtr<ComponentVtbl>>,
-    context: AmfPtr<ContextVtbl>,
+    context: Option<AmfPtr<ContextVtbl>>,
 }
 
 impl Session {
@@ -85,10 +88,18 @@ impl Session {
             .as_ref()
             .ok_or(Error::Finished("the encoder component"))
     }
-}
 
-impl Drop for Session {
-    fn drop(&mut self) {
+    fn context(&self) -> Result<&AmfPtr<ContextVtbl>, Error> {
+        self.context
+            .as_ref()
+            .ok_or(Error::Finished("the encoder context"))
+    }
+
+    /// Tears the session down in the order AMF's samples use: flush,
+    /// terminate and release the component, then terminate and release the
+    /// context. AMF destroys the input surfaces it still holds somewhere in
+    /// here. Does nothing the second time.
+    fn close(&mut self) {
         if let Some(component) = self.component.take() {
             // Flush discards frames still queued, so Terminate does not have
             // to encode them first.
@@ -102,10 +113,24 @@ impl Drop for Session {
                 );
             }
         }
-        let terminate = self.context.terminate();
-        if terminate != sys::AMF_OK {
-            tracing::warn!(result = %AmfResult(terminate), "AMF context did not terminate cleanly");
+        if let Some(context) = self.context.take() {
+            let terminate = context.terminate();
+            if terminate != sys::AMF_OK {
+                tracing::warn!(
+                    result = %AmfResult(terminate),
+                    "AMF context did not terminate cleanly"
+                );
+            }
         }
+    }
+}
+
+impl Drop for Session {
+    /// For a session that never became an encoder (creation failed half
+    /// way). An encoder closes its session itself, in [`Av1Encoder`]'s
+    /// `Drop`.
+    fn drop(&mut self) {
+        self.close();
     }
 }
 
@@ -122,16 +147,25 @@ impl Drop for Session {
 ///
 /// The encoder is `Send` and must be used from one thread at a time.
 ///
+/// # Keep-alive guards
+///
+/// Every guard passed to [`submit`](Self::submit) is dropped on the thread
+/// that calls the encoder, never inside AMF: during the call in which AMF
+/// lets go of the frame's texture or, if AMF does that on a thread of its
+/// own, at the start of the next `submit`, `poll` or `finish`, and at the
+/// latest when the encoder is dropped. A panic in a guard's `Drop` is
+/// caught, logged as an error and otherwise ignored.
+///
 /// # Side effect on the device
 ///
 /// [`new`](Self::new) turns on `ID3D11Multithread` protection for the
 /// device, because AMF uses the device from its own threads.
 pub struct Av1Encoder {
-    // Field order matters: `session` is dropped first, which terminates the
-    // encoder and makes AMF release every surface (and with it every
-    // keep-alive guard) before the rest goes away.
+    // Teardown order is set by `Drop for Av1Encoder`, not by field order.
     session: Session,
     tracker: SurfaceTracker,
+    /// Asked for its removed reason when a call fails.
+    device: ID3D11Device,
     config: Av1EncoderConfig,
     sequence_header: Arc<[u8]>,
     pending: VecDeque<Packet>,
@@ -151,8 +185,10 @@ impl Av1Encoder {
     /// Creates and initialises an encoder on `device`.
     ///
     /// Fails with [`Error::InvalidConfig`] before touching AMF if the
-    /// configuration is inconsistent, and with [`Error::Property`] if the
-    /// driver rejects a setting the configuration asks for.
+    /// configuration is inconsistent, with [`Error::Property`] if the
+    /// driver rejects a setting the configuration asks for, and with
+    /// [`Error::DeviceLost`] if creation fails because `device` has been
+    /// removed.
     ///
     /// This encodes one blank frame on a throwaway session first, to learn
     /// the sequence header the stream will carry: the `Av1ExtraData` AMF
@@ -165,6 +201,15 @@ impl Av1Encoder {
         config: &Av1EncoderConfig,
     ) -> Result<Self, Error> {
         config.validate()?;
+        Self::create(runtime, device, config)
+            .map_err(|error| error.or_device_lost(|| device_removed_reason(device)))
+    }
+
+    fn create(
+        runtime: &AmfRuntime,
+        device: &ID3D11Device,
+        config: &Av1EncoderConfig,
+    ) -> Result<Self, Error> {
         if protect_device(device)? == DeviceProtection::TurnedOn {
             tracing::debug!("enabled ID3D11Multithread protection on the encoder's device");
         }
@@ -219,11 +264,10 @@ impl Av1Encoder {
     ) -> Result<Self, Error> {
         let mut session = Session {
             component: None,
-            context: runtime.create_context(device)?,
+            context: Some(runtime.create_context(device)?),
         };
-        let component = session
-            .component
-            .insert(runtime.create_av1_encoder(&session.context)?);
+        let component = runtime.create_av1_encoder(session.context()?)?;
+        let component = session.component.insert(component);
 
         let mut ignored_settings = Vec::new();
         for setting in config.settings() {
@@ -252,6 +296,7 @@ impl Av1Encoder {
         Ok(Self {
             session,
             tracker: SurfaceTracker::default(),
+            device: device.clone(),
             config: config.clone(),
             sequence_header,
             pending: VecDeque::with_capacity(16),
@@ -302,7 +347,8 @@ impl Av1Encoder {
     }
 
     /// How many input surfaces AMF has taken and given back. The difference
-    /// is the number of textures (and keep-alive guards) it holds right now.
+    /// is the number of textures it holds right now. Their keep-alive guards
+    /// are dropped on the calling thread: see [`Av1Encoder`].
     #[must_use]
     pub fn surface_counts(&self) -> SurfaceCounts {
         self.tracker.counts()
@@ -335,7 +381,7 @@ impl Av1Encoder {
             .interface()
             .ok_or(Error::UnexpectedOutput("Av1ExtraData holds no buffer"))?
             .to_buffer()?
-            .bytes()
+            .bytes()?
             .to_vec())
     }
 
@@ -345,10 +391,15 @@ impl Av1Encoder {
     /// encoder's device, not an array slice, and (when pre-analysis is on)
     /// created with `D3D11_BIND_SHADER_RESOURCE`. AMF reads it after this
     /// call returns, so its contents must not change until `keep_alive` is
-    /// dropped, which happens when AMF releases the texture (on an AMF
-    /// thread or inside a later call on this encoder) or before this
-    /// function returns an error. The guard's `Drop` must not call back into
-    /// this encoder.
+    /// dropped.
+    ///
+    /// `keep_alive` is dropped once AMF has released the texture, always on
+    /// the thread calling this encoder and never inside an AMF call (see
+    /// [`Av1Encoder`]). If the frame was never handed to AMF, or AMF refused
+    /// it ([`Error::Overloaded`]), the guard is dropped before this function
+    /// returns. If `SubmitInput` itself fails, AMF may have kept a reference
+    /// to the texture; the guard is then dropped when AMF lets go, at the
+    /// latest when the encoder is dropped, which that error calls for anyway.
     ///
     /// The same texture may be submitted again for later frame indexes while
     /// earlier submissions are still inside the encoder: every call wraps it
@@ -362,7 +413,8 @@ impl Av1Encoder {
     /// [`Error::Overloaded`] if the encoder kept answering `AMF_INPUT_FULL`
     /// for [`Av1EncoderConfig::input_full_timeout`]: the frame was not taken,
     /// the encoder is still usable and the same or a later frame index may be
-    /// submitted next. Any other error means the encoder should be dropped.
+    /// submitted next. Any other error means the encoder should be dropped;
+    /// [`Error::DeviceLost`] means the device must be rebuilt as well.
     pub fn submit(
         &mut self,
         texture: &ID3D11Texture2D,
@@ -370,6 +422,16 @@ impl Av1Encoder {
         frame_type: FrameType,
         keep_alive: Box<dyn Send>,
     ) -> Result<(), Error> {
+        self.tracker.release_parked();
+        let result = self.submit_frame(texture, frame_index, frame_type, keep_alive);
+        // A frame AMF did not take has given its surface back by now, which
+        // parked its guard: release it before reporting the failure.
+        self.tracker.release_parked();
+        result.map_err(|error| self.diagnose(error))
+    }
+
+    /// Checks that frame `frame_index` in `texture` may be submitted now.
+    fn check_submission(&self, texture: &ID3D11Texture2D, frame_index: u64) -> Result<i64, Error> {
         if self.finished {
             return Err(Error::Finished("submit"));
         }
@@ -382,16 +444,33 @@ impl Av1Encoder {
             });
         }
         self.check_texture(texture)?;
+        i64::try_from(frame_index).map_err(|_| Error::InvalidTexture("frame index exceeds i64"))
+    }
 
-        // From here on `keep_alive` belongs to the surface: dropping the
-        // surface (on any error path below) drops the guard.
-        let surface = self
-            .tracker
-            .wrap(&self.session.context, texture, keep_alive)?;
+    fn submit_frame(
+        &mut self,
+        texture: &ID3D11Texture2D,
+        frame_index: u64,
+        frame_type: FrameType,
+        keep_alive: Box<dyn Send>,
+    ) -> Result<(), Error> {
+        let checked = self
+            .check_submission(texture, frame_index)
+            .and_then(|index| Ok((index, self.session.context()?)));
+        let (index, context) = match checked {
+            Ok(checked) => checked,
+            Err(error) => {
+                self.tracker.discard(keep_alive);
+                return Err(error);
+            }
+        };
+
+        // From here on `keep_alive` belongs to the surface: when AMF
+        // destroys the surface (which dropping it on any error path below
+        // makes it do) the guard is parked for `submit` to release.
+        let surface = self.tracker.wrap(context, texture, keep_alive)?;
         surface.set_pts(self.config.pts_100ns(frame_index));
         surface.set_duration(self.frame_duration_100ns);
-        let index = i64::try_from(frame_index)
-            .map_err(|_| Error::InvalidTexture("frame index exceeds i64"))?;
         surface.set_property(props::FRAME_INDEX, &PropertyValue::Int64(index))?;
         if frame_type == FrameType::ForceKey {
             surface.set_property(
@@ -459,9 +538,13 @@ impl Av1Encoder {
     ///
     /// Each packet is one AV1 temporal unit; see the crate documentation for
     /// the exact byte layout.
+    ///
+    /// After a failed [`finish`](Self::finish) this still returns, one by
+    /// one, the packets that had been received before the failure.
     pub fn poll(&mut self) -> Result<Option<Packet>, Error> {
+        self.tracker.release_parked();
         if self.pending.is_empty() && !self.end_of_stream {
-            self.pull_output()?;
+            self.pull_output().map_err(|error| self.diagnose(error))?;
         }
         Ok(self.pending.pop_front())
     }
@@ -474,55 +557,23 @@ impl Av1Encoder {
     /// long as encoding the frames still queued (a few frames' worth; with
     /// lookahead, the lookahead depth). Fails with [`Error::DrainTimeout`]
     /// if the encoder stops producing output before reaching the end.
+    ///
+    /// No packet is lost when this fails: the ones received up to then stay
+    /// queued, so call [`poll`](Self::poll) until it returns `None` or an
+    /// error to collect them.
     pub fn finish(&mut self) -> Result<Vec<Packet>, Error> {
         if self.finished {
             return Err(Error::Finished("finish"));
         }
         self.finished = true;
+        self.tracker.release_parked();
+        drain::finish(self, FINISH_STALL_TIMEOUT).map_err(|error| self.diagnose(error))
+    }
 
-        let started = Instant::now();
-        let mut out: Vec<Packet> = Vec::with_capacity(self.pending.len() + 8);
-        let mut last_progress = Instant::now();
-        let stalled = |last_progress: Instant, received: usize| {
-            (last_progress.elapsed() >= FINISH_STALL_TIMEOUT).then(|| Error::DrainTimeout {
-                waited: started.elapsed(),
-                received,
-            })
-        };
-
-        // Drain is refused with AMF_INPUT_FULL while the input queue is
-        // full; take output until it is accepted.
-        loop {
-            match self.session.component()?.drain() {
-                sys::AMF_OK => break,
-                sys::AMF_INPUT_FULL => {
-                    if self.pull_output()? {
-                        last_progress = Instant::now();
-                    } else if let Some(error) = stalled(last_progress, out.len()) {
-                        return Err(error);
-                    } else {
-                        thread::sleep(RETRY_INTERVAL);
-                    }
-                    out.extend(self.pending.drain(..));
-                }
-                other => return Err(Error::amf("AMFComponent::Drain", other)),
-            }
-        }
-        out.extend(self.pending.drain(..));
-        // AMF_EOF normally ends this, but with pre-analysis on an encoder
-        // that holds no frames never reports it, so an empty encoder is
-        // also the end.
-        while !self.end_of_stream && self.frames_inside() > 0 {
-            if self.pull_output()? {
-                out.extend(self.pending.drain(..));
-                last_progress = Instant::now();
-            } else if let Some(error) = stalled(last_progress, out.len()) {
-                return Err(error);
-            } else if !self.end_of_stream {
-                thread::sleep(RETRY_INTERVAL);
-            }
-        }
-        Ok(out)
+    /// Reports a failure as [`Error::DeviceLost`] if the device turns out
+    /// to have been removed.
+    fn diagnose(&self, error: Error) -> Error {
+        error.or_device_lost(|| device_removed_reason(&self.device))
     }
 
     /// Frames accepted whose packets have not come out of AMF yet.
@@ -566,6 +617,9 @@ impl Av1Encoder {
     /// Returns whether a packet was queued.
     fn pull_output(&mut self) -> Result<bool, Error> {
         let (result, data) = self.session.component()?.query_output();
+        // AMF lets go of a frame's input surface as it hands over the
+        // frame's packet (measured), so this is where most guards come back.
+        self.tracker.release_parked();
         match result {
             sys::AMF_OK | sys::AMF_REPEAT | sys::AMF_NEED_MORE_INPUT => {}
             sys::AMF_EOF => self.end_of_stream = true,
@@ -581,7 +635,7 @@ impl Av1Encoder {
 
     fn packet_from(&mut self, data: &AmfPtr<DataVtbl>) -> Result<Packet, Error> {
         let buffer = data.to_buffer()?;
-        let bytes = buffer.bytes();
+        let bytes = buffer.bytes()?;
 
         let frame_index = match buffer.property_value(props::FRAME_INDEX) {
             Some(PropertyValue::Int64(index)) => u64::try_from(index).ok(),
@@ -640,12 +694,61 @@ impl Av1Encoder {
     }
 }
 
+impl drain::Drain for Av1Encoder {
+    fn request_drain(&mut self) -> Result<RawResult, Error> {
+        Ok(self.session.component()?.drain())
+    }
+
+    fn pull_output(&mut self) -> Result<bool, Error> {
+        Av1Encoder::pull_output(self)
+    }
+
+    /// `AMF_EOF` normally says so, but with pre-analysis on an encoder that
+    /// holds no frames never reports it, so an empty encoder is drained too.
+    fn is_drained(&self) -> bool {
+        self.end_of_stream || self.frames_inside() == 0
+    }
+
+    fn pending(&mut self) -> &mut VecDeque<Packet> {
+        &mut self.pending
+    }
+}
+
+impl Drop for Av1Encoder {
+    /// Tears the encoder down in a fixed order, so that every keep-alive
+    /// guard is released on this thread before the encoder is gone.
+    fn drop(&mut self) {
+        // 1. Guards of surfaces AMF has already destroyed.
+        self.tracker.release_parked();
+        // 2. Terminate the component, then the context. AMF destroys the
+        //    surfaces it still holds inside these calls, which parks their
+        //    guards.
+        self.session.close();
+        // 3. Release those guards and stop collecting.
+        let surfaces = self.tracker.close();
+        if surfaces.outstanding() > 0 {
+            // Each such surface keeps its texture (a slot of the caller's
+            // pool) referenced. The guard is still released if AMF ever
+            // lets go, on a thread of its own (see `ffi::observer`).
+            tracing::warn!(
+                outstanding = surfaces.outstanding(),
+                wrapped = surfaces.wrapped,
+                frames_submitted = self.stats.frames_submitted,
+                packets_produced = self.stats.packets_produced,
+                "AMF still holds input surfaces after the encoder was terminated; \
+                 their textures stay referenced"
+            );
+        }
+    }
+}
+
 impl core::fmt::Debug for Av1Encoder {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Av1Encoder")
             .field("config", &self.config)
             .field("stats", &self.stats)
             .field("surfaces", &self.tracker.counts())
+            .field("guard_panics", &self.tracker.guard_panics())
             .field("finished", &self.finished)
             .finish_non_exhaustive()
     }

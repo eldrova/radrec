@@ -3,6 +3,7 @@
 use core::ffi::c_void;
 
 use windows::Win32::System::Com::CoTaskMemFree;
+use windows::core::PCWSTR;
 
 use super::ptr::AmfPtr;
 use super::sys::{self, InterfaceVtbl, Variant};
@@ -118,6 +119,7 @@ impl OwnedVariant {
     /// `raw` must be `Variant::empty()` or a variant AMF filled in for the
     /// caller, whose resources (string memory, interface reference) the
     /// caller owns and has not released.
+    // ohmyrust:allow UNDOCUMENTED_UNSAFE reason="declares an unsafe fn; the caller's obligations are the Safety section above and each call site justifies them"
     pub(crate) unsafe fn from_raw(raw: Variant) -> Self {
         Self(raw)
     }
@@ -127,7 +129,9 @@ impl OwnedVariant {
         let value = &self.0.value;
         // SAFETY: every arm reads the union member selected by the type tag
         // AMF set, which is the member AMF initialised. The string pointers
-        // are NUL-terminated allocations owned by `self` (see `from_raw`).
+        // are NUL-terminated allocations owned by `self` (see `from_raw`),
+        // which is what `CStr::from_ptr` and `PCWSTR::as_wide` need to find
+        // the end, and neither result outlives this call.
         unsafe {
             match self.0.kind {
                 sys::AMF_VARIANT_EMPTY => PropertyValue::Empty,
@@ -158,7 +162,8 @@ impl OwnedVariant {
                     PropertyValue::Text(text.to_string_lossy().into_owned())
                 }
                 sys::AMF_VARIANT_WSTRING if !value.wstring_value.is_null() => {
-                    PropertyValue::Text(wide_to_string(value.wstring_value))
+                    let text = PCWSTR(value.wstring_value.cast_const());
+                    PropertyValue::Text(String::from_utf16_lossy(text.as_wide()))
                 }
                 sys::AMF_VARIANT_INTERFACE => PropertyValue::Interface,
                 other => PropertyValue::Other(other),
@@ -203,22 +208,6 @@ impl Drop for OwnedVariant {
             _ => {}
         }
     }
-}
-
-/// Copies a NUL-terminated UTF-16 string.
-///
-/// # Safety
-///
-/// `text` must point to a readable, NUL-terminated UTF-16 string.
-pub(crate) unsafe fn wide_to_string(text: *const u16) -> String {
-    let mut length = 0usize;
-    // SAFETY: the caller guarantees a terminating NUL, so every unit up to
-    // and including it is readable.
-    while unsafe { *text.add(length) } != 0 {
-        length += 1;
-    }
-    // SAFETY: `length` units starting at `text` were just read above.
-    String::from_utf16_lossy(unsafe { core::slice::from_raw_parts(text, length) })
 }
 
 #[cfg(test)]
@@ -267,9 +256,16 @@ mod tests {
     }
 
     #[test]
-    fn wide_strings_are_copied() {
-        let wide: Vec<u16> = "Av1Usage\0".encode_utf16().collect();
-        // SAFETY: `wide` is NUL-terminated.
-        assert_eq!(unsafe { wide_to_string(wide.as_ptr()) }, "Av1Usage");
+    fn wide_string_variants_are_copied() {
+        let mut wide: Vec<u16> = "Av1Usage\0".encode_utf16().collect();
+        let mut raw = Variant::empty();
+        raw.kind = sys::AMF_VARIANT_WSTRING;
+        raw.value.wstring_value = wide.as_mut_ptr();
+        // `ManuallyDrop`: the string belongs to `wide`, not to AMF's
+        // allocator, so the variant must not free it.
+        // SAFETY: the tag matches the member written above, which points to
+        // a NUL-terminated string that outlives the variant.
+        let variant = core::mem::ManuallyDrop::new(unsafe { OwnedVariant::from_raw(raw) });
+        assert_eq!(variant.value(), PropertyValue::Text("Av1Usage".into()));
     }
 }

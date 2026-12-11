@@ -115,6 +115,33 @@ fn timestamps_for_60_fps() {
 }
 
 #[test]
+fn only_key_frame_aligned_header_insertion_is_accepted() {
+    let rejection = |header_insertion| {
+        let config = Av1EncoderConfig {
+            header_insertion,
+            ..Av1EncoderConfig::default()
+        };
+        match config.validate() {
+            Err(Error::InvalidConfig(message)) => Some(message),
+            _ => None,
+        }
+    };
+    assert_eq!(rejection(HeaderInsertion::KeyFrameAligned), None);
+    // Each rejected mode is named, with the mode to use instead.
+    let none = rejection(HeaderInsertion::None).expect("None must be rejected");
+    assert!(none.contains("header_insertion must be KeyFrameAligned"));
+    assert!(none.contains("None"));
+    let gop = rejection(HeaderInsertion::GopAligned).expect("GopAligned must be rejected");
+    assert!(gop.contains("header_insertion must be KeyFrameAligned"));
+    assert!(gop.contains("GopAligned"));
+    // The rejected modes still map to the header's values, should one ever
+    // be allowed again.
+    assert_eq!(HeaderInsertion::None.raw(), 0);
+    assert_eq!(HeaderInsertion::GopAligned.raw(), 1);
+    assert_eq!(HeaderInsertion::KeyFrameAligned.raw(), 2);
+}
+
+#[test]
 fn invalid_combinations_are_rejected() {
     let rejected =
         |config: Av1EncoderConfig| matches!(config.validate(), Err(Error::InvalidConfig(_)));
@@ -162,6 +189,11 @@ fn invalid_combinations_are_rejected() {
             max_consecutive: Some(1),
             adaptive_mini_gop: false
         },
+        ..Av1EncoderConfig::default()
+    }));
+
+    assert!(rejected(Av1EncoderConfig {
+        header_insertion: HeaderInsertion::None,
         ..Av1EncoderConfig::default()
     }));
 

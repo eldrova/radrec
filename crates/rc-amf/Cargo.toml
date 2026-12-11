@@ -17,8 +17,10 @@ windows = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
-# The examples (amf_probe, amf_encode) create their own device and measure
-# process and GPU memory; the library itself needs none of this.
+# The examples (amf_probe, amf_encode) create their own device, measure
+# process and GPU memory and print the library's warnings; the library
+# itself needs none of this.
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
 windows = { workspace = true, features = [
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Dxgi",

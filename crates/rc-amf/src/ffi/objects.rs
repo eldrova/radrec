@@ -17,14 +17,14 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11Multithread, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
-use windows::core::Interface as _;
+use windows::core::{HRESULT, Interface as _};
 
 use super::ptr::AmfPtr;
 use super::sys::{
     self, BufferVtbl, CapsVtbl, ComponentVtbl, ContextVtbl, DataVtable, DataVtbl, InterfaceVtable,
     IoCapsVtbl, PropertyStorageVtable, PropertyStorageVtbl, RawResult, SurfaceVtbl, Variant,
 };
-use super::variant::{OwnedVariant, PropertyValue, wide_to_string};
+use super::variant::{OwnedVariant, PropertyValue};
 use crate::error::{AmfResult, Error, check};
 use crate::props::Prop;
 
@@ -49,12 +49,24 @@ pub struct PropertyDescription {
     pub enum_values: Vec<(i32, String)>,
 }
 
-// SAFETY: the AMF API reference states that all AMF components are
-// thread-safe; a component has no thread affinity, so a reference to one may
-// move to another thread.
+// What `Send` means for the two pointers below: `AmfPtr` is not `Sync`, and
+// only a pointer to the base interface can be cloned (see `ptr.rs`), so a
+// context or component pointer is this crate's single handle to its object.
+// Sending it moves that handle; the crate still calls the object from one
+// thread at a time. The only thing `Send` adds is that this thread may be a
+// different one from the thread that created the object, so the invariant
+// each impl needs is that the object has no thread affinity.
+
+// SAFETY: an AMF component has no thread affinity. It is a reference-counted
+// C++ object, not an apartment-bound COM object, and the AMF API reference
+// describes components as thread-safe: a client may create one on one thread
+// and submit, query and terminate on others. That is AMF's contract; nothing
+// in this crate can check it.
 unsafe impl Send for AmfPtr<ComponentVtbl> {}
-// SAFETY: an `AMFContext` is shared by AMF's own worker threads and guards
-// its device with internal locks (`LockDX11`); it has no thread affinity.
+// SAFETY: an AMF context has no thread affinity either, for the same reason,
+// and AMF's own design depends on it: every component created on a context
+// calls into that context from the component's worker threads while the
+// client keeps using it. As above, this is AMF's contract, taken on trust.
 unsafe impl Send for AmfPtr<ContextVtbl> {}
 
 /// Whether `ID3D11Multithread` protection was already on.
@@ -80,6 +92,16 @@ pub(crate) fn protect_device(device: &ID3D11Device) -> Result<DeviceProtection, 
     } else {
         DeviceProtection::TurnedOn
     })
+}
+
+/// `ID3D11Device::GetDeviceRemovedReason`: why the device is gone, or `None`
+/// while it is healthy.
+pub(crate) fn device_removed_reason(device: &ID3D11Device) -> Option<HRESULT> {
+    // SAFETY: `device` is a live COM object; the call takes no arguments and
+    // returns the stored reason (`S_OK` for a healthy device).
+    unsafe { device.GetDeviceRemovedReason() }
+        .err()
+        .map(|error| error.code())
 }
 
 /// `ID3D11Texture2D::GetDesc`.
@@ -225,6 +247,12 @@ impl<V: DataVtable> AmfPtr<V> {
         // SAFETY: no pointer arguments.
         unsafe { (self.data().set_duration)(self.as_void(), duration) }
     }
+
+    /// `GetMemoryType` (`AMF_MEMORY_TYPE`): where the object's data lives.
+    pub(crate) fn memory_type(&self) -> i32 {
+        // SAFETY: no pointer arguments.
+        unsafe { (self.data().get_memory_type)(self.as_void()) }
+    }
 }
 
 impl AmfPtr<ContextVtbl> {
@@ -251,6 +279,7 @@ impl AmfPtr<ContextVtbl> {
     /// `AMFSurfaceObserver` that stays valid until AMF calls its
     /// `OnSurfaceDataRelease` (which AMF does once, when the returned surface
     /// is destroyed). On failure AMF never calls the observer.
+    // ohmyrust:allow UNDOCUMENTED_UNSAFE reason="declares an unsafe fn; the caller's obligations are the Safety section above and each call site justifies them"
     pub(crate) unsafe fn create_surface_from_dx11_native(
         &self,
         texture: &ID3D11Texture2D,
@@ -363,6 +392,7 @@ impl AmfPtr<ComponentVtbl> {
 /// null or NUL-terminated, the three variants initialised, and
 /// `enum_description` null or an array terminated by an entry with a null
 /// name.
+// ohmyrust:allow UNDOCUMENTED_UNSAFE reason="declares an unsafe fn; the caller's obligations are the Safety section above and each call site justifies them"
 unsafe fn describe(info: &sys::PropertyInfo) -> PropertyDescription {
     // The variants belong to the component, so they are decoded through
     // `ManuallyDrop` and never freed here.
@@ -376,8 +406,8 @@ unsafe fn describe(info: &sys::PropertyInfo) -> PropertyDescription {
             String::new()
         } else {
             // SAFETY: non-null and NUL-terminated per this function's
-            // contract.
-            unsafe { wide_to_string(wide.0) }
+            // contract, and the units are copied before `info` goes away.
+            String::from_utf16_lossy(unsafe { wide.as_wide() })
         }
     };
     let mut enum_values = Vec::new();
@@ -404,21 +434,40 @@ unsafe fn describe(info: &sys::PropertyInfo) -> PropertyDescription {
 }
 
 impl AmfPtr<BufferVtbl> {
-    /// The buffer's bytes. Encoder output buffers live in host memory.
-    pub(crate) fn bytes(&self) -> &[u8] {
+    /// The buffer's bytes.
+    ///
+    /// Fails unless the buffer is in host memory: for every other memory
+    /// type `GetNative` returns a device object (a COM pointer, a handle),
+    /// not the address of the data.
+    ///
+    /// This crate reads two kinds of buffer, and for both AMF has finished
+    /// writing before the crate can see them: an encoder output buffer,
+    /// which is complete when `QueryOutput` returns it, and the buffer
+    /// stored in the `Av1ExtraData` property.
+    pub(crate) fn bytes(&self) -> Result<&[u8], Error> {
+        if self.memory_type() != sys::AMF_MEMORY_HOST {
+            return Err(Error::UnexpectedOutput(
+                "AMF buffer is not in host memory, so its bytes cannot be read",
+            ));
+        }
         // SAFETY: no pointer arguments.
         let size = unsafe { (self.vtbl().get_size)(self.as_raw()) };
         // SAFETY: no pointer arguments.
         let native: *mut c_void = unsafe { (self.vtbl().get_native)(self.as_raw()) };
         if native.is_null() || size == 0 {
-            return &[];
+            return Ok(&[]);
         }
-        // SAFETY: for a host-memory buffer `GetNative` is the start of
-        // `GetSize` readable bytes owned by the buffer, which `self` keeps
-        // alive for the returned lifetime. Nothing else holds this buffer
-        // (the encoder handed over its only reference in `QueryOutput`), so
-        // the bytes are not written while borrowed.
-        unsafe { core::slice::from_raw_parts(native.cast::<u8>(), size) }
+        // SAFETY: the buffer is in host memory (checked above), where
+        // `GetNative` is the address of `GetSize` readable bytes that live as
+        // long as the buffer does; `self` holds a reference for the returned
+        // lifetime. The bytes must also not change while borrowed. An output
+        // buffer cannot: `QueryOutput` handed over the encoder's reference,
+        // so only this crate holds it. The `Av1ExtraData` buffer is shared
+        // with the component, and here the crate relies on AMF publishing a
+        // property buffer only once it is written and replacing it rather
+        // than rewriting it, which is also how FFmpeg's `amfenc` reads it.
+        // Its one caller copies the bytes out before making another AMF call.
+        Ok(unsafe { core::slice::from_raw_parts(native.cast::<u8>(), size) })
     }
 }
 
@@ -516,3 +565,6 @@ impl AmfPtr<IoCapsVtbl> {
         out
     }
 }
+
+#[cfg(test)]
+mod tests;
