@@ -115,19 +115,38 @@ impl GraphicsDevice {
 /// the primary one. It holds a display device name such as `\\.\DISPLAY2`.
 /// For tests on a machine whose primary monitor is in use; the recorder
 /// itself always captures the primary monitor.
+///
+/// The variable is only read when the crate is built with the `diagnostics`
+/// feature (or for its own unit tests). Without it the primary monitor is
+/// captured whatever the environment says.
 pub const MONITOR_OVERRIDE: &str = "RC_CAPTURE_MONITOR";
 
+/// The display [`MONITOR_OVERRIDE`] names, read once. Always `None` in a
+/// build without the test hook.
+fn monitor_override() -> Option<&'static str> {
+    #[cfg(any(test, feature = "diagnostics"))]
+    {
+        static OVERRIDE: OnceLock<Option<String>> = OnceLock::new();
+        OVERRIDE
+            .get_or_init(|| {
+                let name = std::env::var(MONITOR_OVERRIDE).ok()?;
+                let name = name.trim();
+                (!name.is_empty()).then(|| name.to_owned())
+            })
+            .as_deref()
+    }
+    #[cfg(not(any(test, feature = "diagnostics")))]
+    {
+        None
+    }
+}
+
 /// The monitor this crate captures: the one [`MONITOR_OVERRIDE`] names when
-/// it is set and that display is attached, otherwise the primary monitor.
-/// The only place the target monitor is decided.
+/// the test hook is built in, the variable is set and that display is
+/// attached; otherwise the primary monitor. The only place the target
+/// monitor is decided.
 pub(crate) fn target_monitor() -> HMONITOR {
-    static OVERRIDE: OnceLock<Option<String>> = OnceLock::new();
-    let wanted = OVERRIDE.get_or_init(|| {
-        let name = std::env::var(MONITOR_OVERRIDE).ok()?;
-        let name = name.trim();
-        (!name.is_empty()).then(|| name.to_owned())
-    });
-    if let Some(name) = wanted {
+    if let Some(name) = monitor_override() {
         if let Some(monitor) = find_monitor(name) {
             return monitor;
         }

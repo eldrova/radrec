@@ -4,6 +4,12 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
+[features]
+# Test hook: lets the `RC_CAPTURE_MONITOR` environment variable choose the captured monitor.
+# Off in the shipped application, which always records the primary monitor. The crate's own
+# unit tests have the hook without the feature.
+diagnostics = []
+
 [dependencies]
 rc-core = { workspace = true }
 thiserror = { workspace = true }
@@ -44,6 +50,8 @@ windows = { workspace = true, features = [
 [[example]]
 name = "capture_probe"
 path = "examples/capture_probe/main.rs"
+# The probe is pointed at the second monitor with `RC_CAPTURE_MONITOR`.
+required-features = ["diagnostics"]
 
 [lints]
 workspace = true

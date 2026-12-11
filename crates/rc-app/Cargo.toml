@@ -9,6 +9,11 @@ build = "build.rs"
 name = "RecordAndClip"
 path = "src/main.rs"
 
+[features]
+# Test hooks, never in the shipped build: the `--headless` mode, fault injection, the stub
+# engine (`RC_ENGINE=stub`, `RC_STUB_*`) and `RC_CAPTURE_MONITOR`.
+diagnostics = ["rc-capture/diagnostics"]
+
 [dependencies]
 rc-core = { workspace = true }
 rc-capture = { workspace = true }
