@@ -83,6 +83,7 @@ impl RecordingFilter {
         self.gate = Gate::Closed;
     }
 
+    #[cfg(test)]
     pub fn is_closed(&self) -> bool {
         self.gate == Gate::Closed
     }

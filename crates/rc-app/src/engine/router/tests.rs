@@ -287,9 +287,13 @@ fn a_recording_for_other_streams_is_refused() {
     other[26] = 0x21;
     // The encoder is replaced between reading the tracks and adding the recording.
     router.set_video_track(video_track(&other));
-    let writer =
-        RecordingWriter::create(&dir.0.join("a.mp4"), old.clone(), None, RecordingOptions::default())
-            .unwrap();
+    let writer = RecordingWriter::create(
+        &dir.0.join("a.mp4"),
+        old.clone(),
+        None,
+        RecordingOptions::default(),
+    )
+    .unwrap();
     let link = RecordingLink::new();
     let refused = router.add_recording(1, writer, &link, &old, None);
     let StaleTracks(writer) = refused.unwrap_err();
@@ -304,7 +308,14 @@ fn a_replaced_stream_ends_recordings_at_their_last_frame() {
     let started = recording(&router, &dir, 1, RecordingOptions::default());
     feed.key_requested(0);
     for n in 0..30 {
-        feed.packet(video(n, if n == 0 { SyncPoint::Yes } else { SyncPoint::No }));
+        feed.packet(video(
+            n,
+            if n == 0 {
+                SyncPoint::Yes
+            } else {
+                SyncPoint::No
+            },
+        ));
     }
     // A second recording that has not seen its key frame yet.
     let waiting = recording(&router, &dir, 2, RecordingOptions::default());
@@ -320,9 +331,15 @@ fn a_replaced_stream_ends_recordings_at_their_last_frame() {
     );
     assert_eq!(started.ended(), Some(Ended::StreamReplaced));
     assert_eq!(started.end_pts(), Some(30_000));
-    assert!(!started.drained(), "audio up to the last frame is still due");
+    assert!(
+        !started.drained(),
+        "audio up to the last frame is still due"
+    );
     assert_eq!(waiting.ended(), Some(Ended::StreamReplaced));
-    assert!(waiting.drained(), "nothing was recorded: nothing to wait for");
+    assert!(
+        waiting.drained(),
+        "nothing was recorded: nothing to wait for"
+    );
 
     // The new stream's frames are not taken; the audio of the last old frame is.
     feed.packet(video(31, SyncPoint::Yes));
@@ -330,11 +347,7 @@ fn a_replaced_stream_ends_recordings_at_their_last_frame() {
         sound.packet(audio(index));
     }
     assert!(started.drained());
-    let summary = router
-        .take_recording(1)
-        .unwrap()
-        .finish_at(30_000)
-        .unwrap();
+    let summary = router.take_recording(1).unwrap().finish_at(30_000).unwrap();
     assert_eq!(summary.video_frames, 30);
     assert_eq!(summary.audio_duration, summary.duration);
     assert!(matches!(
@@ -397,7 +410,11 @@ fn an_overflowing_feed_restarts_the_stream_instead_of_passing_on_a_hole() {
     assert_eq!(router.key_requests(), requests + 1);
     assert_eq!(router.replay_stats().video_packets, 0);
     assert_eq!(link.ended(), Some(Ended::PacketsLost));
-    assert_eq!(link.end_pts(), Some(2000), "ended with the last frame it has");
+    assert_eq!(
+        link.end_pts(),
+        Some(2000),
+        "ended with the last frame it has"
+    );
     feed.packet(video(capacity + 11, SyncPoint::Yes));
     assert_eq!(router.replay_stats().video_packets, 1);
     drop(router.take_recording(1));
@@ -410,7 +427,14 @@ fn a_hole_in_the_timeline_ends_recordings_and_empties_the_buffer() {
     let link = recording(&router, &dir, 1, RecordingOptions::default());
     feed.key_requested(0);
     for n in 0..60 {
-        feed.packet(video(n, if n == 0 { SyncPoint::Yes } else { SyncPoint::No }));
+        feed.packet(video(
+            n,
+            if n == 0 {
+                SyncPoint::Yes
+            } else {
+                SyncPoint::No
+            },
+        ));
     }
     for index in 0..40 {
         sound.packet(audio(index));
@@ -426,7 +450,11 @@ fn a_hole_in_the_timeline_ends_recordings_and_empties_the_buffer() {
     feed.packet(video(after, SyncPoint::No));
     assert_eq!(router.stats().gaps, 1);
     assert_eq!(link.ended(), Some(Ended::Gap));
-    assert_eq!(link.end_pts(), Some(360_000), "the last frame before the hole");
+    assert_eq!(
+        link.end_pts(),
+        Some(360_000),
+        "the last frame before the hole"
+    );
     assert_eq!(router.key_requests(), requests + 1);
     assert_eq!(router.replay_stats().video_packets, 0);
     // No clip can reach back across the hole.
@@ -435,7 +463,10 @@ fn a_hole_in_the_timeline_ends_recordings_and_empties_the_buffer() {
     let snapshot = router
         .snapshot(Duration::from_secs(600), cut_after(after + 2))
         .unwrap();
-    assert_eq!(snapshot.clip.video.first().map(|p| p.pts), Some((after + 1) * 1000));
+    assert_eq!(
+        snapshot.clip.video.first().map(|p| p.pts),
+        Some((after + 1) * 1000)
+    );
     assert_eq!(snapshot.clip.video.len(), 2);
 
     // The file ends before the hole and nothing from after it is in it.
@@ -456,7 +487,14 @@ fn the_video_thread_can_announce_a_hole_before_any_packet_shows_it() {
     let link = recording(&router, &dir, 1, RecordingOptions::default());
     feed.key_requested(0);
     for n in 0..30 {
-        feed.packet(video(n, if n == 0 { SyncPoint::Yes } else { SyncPoint::No }));
+        feed.packet(video(
+            n,
+            if n == 0 {
+                SyncPoint::Yes
+            } else {
+                SyncPoint::No
+            },
+        ));
     }
     router.gap();
     assert_eq!(link.ended(), Some(Ended::Gap));

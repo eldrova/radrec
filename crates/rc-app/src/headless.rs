@@ -1,4 +1,5 @@
-//! Diagnostics mode: the real engine without tray, hotkeys or settings file.
+//! Diagnostics mode: the real engine without tray, hotkeys or settings file. Only part of a
+//! build with the `diagnostics` feature.
 //!
 //! ```text
 //! RecordAndClip.exe --headless --out DIR [--replay SECONDS] [--quality low|medium|high]
@@ -14,7 +15,11 @@
 //! Commands: `wait SECONDS`, `clip`, `rec` (toggle), `stats`, `quit`,
 //! `set replay SECONDS | quality LEVEL | cursor on|off | always A,B | never A,B`,
 //! `fault device-lost | session | item-closed | encoder | video-panic | audio-panic | controller-panic
-//! | disk-low | disk-ok` (`disk-low` makes the engine believe the disk is nearly full).
+//! | disk-low | disk-ok` (`disk-low` makes the engine believe the disk is nearly full),
+//! `fault suspend SECONDS` (video thread, audio thread and controller stand still together, as
+//! around a sleep), `fault video-freeze SECONDS`, `fault audio-hang SECONDS` (the audio thread
+//! blocks), `fault audio-start-delay SECONDS` (the next audio pipeline start takes that long),
+//! `fault hold-router SECONDS` (a normal-priority thread keeps the router's lock).
 //!
 //! Every line carries `t=` (seconds since start) and `qpc=` (the clock of the recording's
 //! timeline, 100 ns ticks), so measurements can relate what was pressed to what was recorded.
@@ -39,7 +44,10 @@ use windows::Win32::System::Threading::{
 };
 
 use crate::config::Quality;
-use crate::engine::real::{DebugCommand, DebugOptions, EngineStats, RealEngine};
+use crate::engine::controller::EngineStats;
+use crate::engine::diag::{DebugCommand, DebugOptions};
+use crate::engine::phases::Phase;
+use crate::engine::real::RealEngine;
 use crate::engine::video::VideoFault;
 use crate::engine::{
     AudioCapture, Engine as _, EngineEvent, EngineSettings, EventSink, RecordingState,
@@ -190,6 +198,11 @@ fn parse_command(line: &str) -> anyhow::Result<Command> {
             "controller-panic" => DebugCommand::ControllerPanic,
             "disk-low" => DebugCommand::PretendFreeSpace(Some(0)),
             "disk-ok" => DebugCommand::PretendFreeSpace(None),
+            "suspend" => DebugCommand::Suspend(parse_seconds(word()?)?),
+            "video-freeze" => DebugCommand::Video(VideoFault::Freeze(parse_seconds(word()?)?)),
+            "audio-hang" => DebugCommand::AudioHang(parse_seconds(word()?)?),
+            "audio-start-delay" => DebugCommand::AudioStartDelay(parse_seconds(word()?)?),
+            "hold-router" => DebugCommand::HoldRouter(parse_seconds(word()?)?),
             other => bail!("unknown fault: {other}"),
         }),
         other => bail!("unknown command: {other}"),
@@ -205,6 +218,10 @@ fn apply_setting(settings: &mut EngineSettings, setting: Setting) {
         Setting::Never(names) => settings.never_game = names,
     }
 }
+
+/// For writes whose failure cannot be reported anywhere better: the event file itself, a
+/// standard output that is not there, text appended to a `String`.
+fn best_effort<T, E>(_result: Result<T, E>) {}
 
 /// Writes lines to `events.txt` and, when it is there, standard output.
 #[derive(Debug, Clone)]
@@ -234,11 +251,11 @@ impl Lines {
             .file
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _ = file.write_all(line.as_bytes());
+        best_effort(file.write_all(line.as_bytes()));
         // Standard output is absent when started without redirection; that is fine.
         let mut stdout = std::io::stdout().lock();
-        let _ = stdout.write_all(line.as_bytes());
-        let _ = stdout.flush();
+        best_effort(stdout.write_all(line.as_bytes()));
+        best_effort(stdout.flush());
     }
 }
 
@@ -256,9 +273,9 @@ fn process_counters() -> (u64, usize, usize, u32) {
     let mut handles = 0_u32;
     // SAFETY: the pseudo handle of this process is always valid; every out pointer refers to
     // a live local of the type the call fills, and `cb` is that type's size.
-    unsafe {
+    let read = unsafe {
         let process = GetCurrentProcess();
-        let _ = GetProcessTimes(
+        let times = GetProcessTimes(
             process,
             &raw mut created,
             &raw mut exited,
@@ -266,8 +283,13 @@ fn process_counters() -> (u64, usize, usize, u32) {
             &raw mut user,
         );
         let size = u32::try_from(size_of::<PROCESS_MEMORY_COUNTERS>()).unwrap_or(0);
-        let _ = K32GetProcessMemoryInfo(process, &raw mut memory, size);
-        let _ = GetProcessHandleCount(process, &raw mut handles);
+        let memory_read = K32GetProcessMemoryInfo(process, &raw mut memory, size);
+        let handles_read = GetProcessHandleCount(process, &raw mut handles);
+        times.is_ok() && memory_read.as_bool() && handles_read.is_ok()
+    };
+    if !read {
+        // The counters that could not be read stay zero.
+        tracing::debug!("a process counter could not be read");
     }
     (
         filetime_ms(kernel) + filetime_ms(user),
@@ -289,15 +311,15 @@ fn stats_line(stats: Option<&EngineStats>) -> String {
         return line;
     };
     let (v, c, e) = (&s.video, &s.video.capture, &s.video.encoder);
-    // Writing to a String cannot fail.
-    let _ = write!(
+    best_effort(write!(
         line,
         " uptime_s={:.1} replay={:?} audio={:?} submitted={} overloaded={} skipped_late={} \
-         rebuilds={} max_late_us={} holds={} pool={} slots={} converted={} repeated={} \
-         caught_up={} src_frames={} superseded={} pool_exhausted={} session_restarts={} \
-         device_losses={} enc_packets={} enc_keys={} input_full={} delayed={} \
-         input_full_wait_ms={} v_packets={} v_bytes={} a_packets={} keys={} replay_ms={} \
-         replay_bytes={} rejected={} audio_starts={} video_threads={}",
+         rebuilds={} video_gaps={} max_late_us={} holds={} pool={} slots={} converted={} \
+         repeated={} caught_up={} src_frames={} superseded={} pool_exhausted={} \
+         session_restarts={} device_losses={} enc_packets={} enc_keys={} input_full={} \
+         delayed={} input_full_wait_ms={} v_packets={} v_bytes={} a_packets={} keys={} \
+         deferred={} lost_packets={} stale_audio={} gaps={} replay_ms={} replay_bytes={} \
+         rejected={} replay_breaks={} audio_starts={} audio_abandoned={} video_threads={} jobs={}",
         s.uptime.as_secs_f64(),
         s.state.replay,
         s.state.audio,
@@ -305,6 +327,7 @@ fn stats_line(stats: Option<&EngineStats>) -> String {
         v.overloaded,
         v.skipped_late,
         v.rebuilds,
+        v.gaps,
         v.max_lateness_us,
         v.encoder_holds,
         v.pool_textures,
@@ -326,36 +349,59 @@ fn stats_line(stats: Option<&EngineStats>) -> String {
         s.router.video_bytes,
         s.router.audio_packets,
         s.router.key_frames,
+        s.router.deferred,
+        s.router.lost_packets,
+        s.router.stale_audio,
+        s.router.gaps,
         s.replay.duration_held.as_millis(),
-        s.replay.video_bytes + s.replay.audio_bytes,
+        s.replay.bytes_held(),
         s.replay.rejected_packets,
+        s.replay.discontinuities,
         s.audio_starts,
+        s.audio_abandoned,
         s.video_threads,
-    );
-    if let Some((status, audio)) = &s.audio {
-        let _ = write!(
+        s.jobs,
+    ));
+    // Where the video thread's time went: the longest each phase of its loop ever took, and
+    // how often each took longer than 30 ms.
+    for phase in Phase::ALL {
+        let index = phase as usize;
+        best_effort(write!(
+            line,
+            " {}_max_us={} {}_slow={}",
+            phase.name(),
+            v.phases.max_us.get(index).copied().unwrap_or(0),
+            phase.name(),
+            v.phases.slow.get(index).copied().unwrap_or(0),
+        ));
+    }
+    if let Some((status, audio, fault)) = &s.audio {
+        best_effort(write!(
             line,
             " a_frames={} a_switches={} a_generation={} silent_sys={} silent_game={} \
-             device_changes={}",
+             device_changes={} a_breaks={} a_enc_errors={} a_dropped_blocks={} a_fault={fault:?}",
             audio.frames_out,
             audio.source_switches,
             status.generation,
             audio.silent_mix_frames_system,
             audio.silent_mix_frames_game,
             audio.device_changes,
-        );
+            audio.timeline_breaks,
+            audio.encoder_errors,
+            audio.dropped_blocks,
+        ));
     }
     if let Some(recording) = &s.recording {
-        let _ = write!(
+        best_effort(write!(
             line,
             " rec_queued={} rec_written={} rec_ms={}",
             recording.queued_bytes,
             recording.written_bytes,
             recording.duration_written.as_millis(),
-        );
+        ));
     }
     if let Some(gpu) = &v.gpu {
-        let _ = write!(line, " gpu={gpu:?}");
+        best_effort(write!(line, " gpu={gpu:?}"));
     }
     line
 }
@@ -419,24 +465,23 @@ fn print_events(events: &Receiver<EngineEvent>, lines: &Lines, feedback: Feedbac
 
 /// Feeds command lines from the script, or from standard input until it ends.
 fn command_lines(script: Option<String>) -> Receiver<String> {
-    let (tx, rx) = mpsc::channel();
-    let feed = move || match script {
-        Some(script) => {
-            for line in script.split(';') {
-                if !line.trim().is_empty() && tx.send(line.trim().to_owned()).is_err() {
-                    return;
-                }
+    let (tx, rx) = mpsc::sync_channel(16);
+    let feed = move || {
+        let lines: Box<dyn Iterator<Item = String>> = match script {
+            Some(script) => Box::new(
+                script
+                    .split(';')
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+                    .into_iter(),
+            ),
+            None => Box::new(std::io::stdin().lock().lines().map_while(Result::ok)),
+        };
+        for line in lines.chain(std::iter::once("quit".to_owned())) {
+            // The session ended without reading the rest: nothing more to feed.
+            if !line.trim().is_empty() && tx.send(line.trim().to_owned()).is_err() {
+                return;
             }
-            let _ = tx.send("quit".to_owned());
-        }
-        None => {
-            for line in std::io::stdin().lock().lines() {
-                let Ok(line) = line else { break };
-                if !line.trim().is_empty() && tx.send(line.trim().to_owned()).is_err() {
-                    return;
-                }
-            }
-            let _ = tx.send("quit".to_owned());
         }
     };
     if let Err(error) = std::thread::Builder::new()
@@ -512,8 +557,10 @@ pub fn run(args: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
     let options = parse_options(args)?;
     std::fs::create_dir_all(&options.out)
         .with_context(|| format!("creating {}", options.out.display()))?;
-    let _ = logging::init(&options.out, "headless");
     let lines = Lines::create(&options.out)?;
+    if let Err(error) = logging::init(&options.out, "headless") {
+        lines.write("BAD", &format!("no log file: {error:#}"));
+    }
     lines.write("START", &format!("pid={}", std::process::id()));
 
     let settings = EngineSettings {
@@ -544,7 +591,7 @@ pub fn run(args: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
             .name("rc-headless-events".into())
             .spawn(move || print_events(&events, &lines, feedback))?
     };
-    let engine = RealEngine::spawn(settings.clone(), sink, debug)?;
+    let engine = RealEngine::spawn_with(settings.clone(), sink, debug)?;
     let mut session = Session {
         engine,
         settings,
@@ -573,8 +620,15 @@ pub fn run(args: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
 
     session.print_stats();
     Box::new(session.engine).shutdown();
-    // The engine has dropped its sinks, so the printer sees the channel close.
-    if printer.join().is_err() {
+    // The engine has dropped its sink, so the printer sees the channel close; unless the
+    // engine thread had to be left behind, and then the printer is too.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !printer.is_finished() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if !printer.is_finished() {
+        lines.write("BAD", "the engine did not stop cleanly");
+    } else if printer.join().is_err() {
         tracing::error!("the event printer panicked");
     }
     lines.write("END", "");
@@ -660,6 +714,20 @@ mod tests {
             parse_command("fault audio-panic")?,
             Command::Fault(DebugCommand::AudioPanic)
         );
+        assert_eq!(
+            parse_command("fault suspend 8")?,
+            Command::Fault(DebugCommand::Suspend(Duration::from_secs(8)))
+        );
+        assert_eq!(
+            parse_command("fault video-freeze 0.5")?,
+            Command::Fault(DebugCommand::Video(VideoFault::Freeze(
+                Duration::from_millis(500)
+            )))
+        );
+        assert_eq!(
+            parse_command("fault hold-router 2")?,
+            Command::Fault(DebugCommand::HoldRouter(Duration::from_secs(2)))
+        );
         for bad in [
             "",
             "wait",
@@ -668,6 +736,7 @@ mod tests {
             "set replay",
             "fault",
             "fault x",
+            "fault suspend",
             "dance",
         ] {
             assert!(parse_command(bad).is_err(), "{bad}");

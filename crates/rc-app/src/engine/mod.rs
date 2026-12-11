@@ -5,7 +5,8 @@
 //! (the shell passes a notifier that posts a window message), so the UI never polls.
 //!
 //! [`start`] is the single place where the shell creates the engine: the real pipeline
-//! ([`real::RealEngine`]), or [`stub::StubEngine`] when `RC_ENGINE=stub` is set.
+//! ([`real::RealEngine`]). A build with the `diagnostics` feature can ask for a stand-in that
+//! captures nothing instead (`RC_ENGINE=stub`), to test the shell without a GPU.
 //!
 //! # The real engine in one picture
 //!
@@ -18,23 +19,37 @@
 //!                                                                ▼
 //!                                        router: replay buffer + recording writers
 //!                                                                │
-//!                        clip / finish worker threads ◀──────────┘ (all disk I/O)
+//!                 clip writer and recording threads ◀────────────┘ (all disk I/O)
 //! ```
 //!
 //! * [`timeline`]: the shared epoch and the conversion between clock time and packet time.
 //! * [`quality`]: the one place that maps the user's quality level to encoder settings.
-//! * [`policy`]: pure decisions (file names, trimming, back-off, thresholds), unit-tested.
+//! * [`policy`], [`filter`]: pure decisions (file names, cuts, back-off, thresholds, which
+//!   packets a recording takes), unit-tested.
 //! * [`router`]: where encoded packets go; the only state shared with the real-time threads.
-//! * [`video`]: the capture and encode thread, including device-loss recovery.
-//! * [`jobs`]: clip saving and recording finishing, on worker threads.
-//! * [`real`]: the controller that owns everything and talks to the shell.
+//! * [`video`]: the capture and encode thread, including device-loss recovery; [`phases`]
+//!   times its loop.
+//! * [`audio`], [`stages`]: starting, watching and restarting the audio pipeline, the video
+//!   thread and the game detector.
+//! * [`clips`], [`recording`]: everything that touches the disk, on their own threads.
+//! * [`controller`]: owns the stages and turns the shell's commands into work for them.
+//! * [`real`]: the handle the shell holds, and the supervisor that keeps a controller running.
 
+pub mod audio;
+pub mod clips;
+pub mod controller;
+#[cfg(feature = "diagnostics")]
+pub mod diag;
+pub mod filter;
 pub mod gpu_priority;
-pub mod jobs;
+pub mod phases;
 pub mod policy;
 pub mod quality;
 pub mod real;
+pub mod recording;
 pub mod router;
+pub mod stages;
+#[cfg(feature = "diagnostics")]
 pub mod stub;
 pub mod sys;
 pub mod timeline;
@@ -42,7 +57,7 @@ pub mod video;
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::time::Duration;
 
 use crate::config::{Config, Quality};
@@ -175,10 +190,15 @@ pub enum EngineEvent {
     },
 }
 
+/// Most events that may wait for the UI thread. It drains them as soon as it is woken, so this
+/// is only reached when the UI thread hangs; the events that do not fit are then dropped (and
+/// logged) rather than kept without bound.
+const EVENT_QUEUE: usize = 256;
+
 /// Cloneable, thread-safe handle the engine uses to report events.
 #[derive(Clone)]
 pub struct EventSink {
-    tx: Sender<EngineEvent>,
+    tx: SyncSender<EngineEvent>,
     notify: Arc<dyn Fn() + Send + Sync>,
 }
 
@@ -192,7 +212,7 @@ impl EventSink {
     /// Creates a sink and the receiver the UI thread drains. `notify` is called after every event
     /// is queued; it must be cheap and callable from any thread.
     pub fn new(notify: impl Fn() + Send + Sync + 'static) -> (Self, Receiver<EngineEvent>) {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(EVENT_QUEUE);
         (
             Self {
                 tx,
@@ -202,26 +222,50 @@ impl EventSink {
         )
     }
 
-    /// Queues an event and wakes the UI thread. Returns `false` if the shell has gone away.
+    /// Queues an event and wakes the UI thread. Never blocks. Returns `false` if the shell has
+    /// gone away.
     pub fn send(&self, event: EngineEvent) -> bool {
-        let delivered = self.tx.send(event).is_ok();
-        if delivered {
-            (self.notify)();
+        match self.tx.try_send(event) {
+            Ok(()) => {}
+            Err(TrySendError::Full(event)) => {
+                tracing::error!(
+                    ?event,
+                    "the shell is not taking events; this one is dropped"
+                );
+            }
+            Err(TrySendError::Disconnected(_)) => return false,
         }
-        delivered
+        (self.notify)();
+        true
     }
 }
 
-/// Creates the engine: the real pipeline, or the stub when `RC_ENGINE=stub` is set (for testing
-/// the shell without a GPU, see [`stub::StubEngine`]).
+/// Creates the engine.
 pub fn start(settings: EngineSettings, events: EventSink) -> anyhow::Result<Box<dyn Engine>> {
+    #[cfg(feature = "diagnostics")]
     if std::env::var("RC_ENGINE").is_ok_and(|v| v.eq_ignore_ascii_case("stub")) {
         tracing::warn!("RC_ENGINE=stub: nothing is captured, events are fabricated");
         return Ok(Box::new(stub::StubEngine::spawn(settings, events)?));
     }
-    Ok(Box::new(real::RealEngine::spawn(
-        settings,
-        events,
-        real::DebugOptions::default(),
-    )?))
+    Ok(Box::new(real::RealEngine::spawn(settings, events)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_shell_that_does_not_drain_never_blocks_the_engine() {
+        let (sink, events) = EventSink::new(|| {});
+        let event = || EngineEvent::Error {
+            message: "x".into(),
+            severity: ErrorSeverity::Operation,
+        };
+        for _ in 0..EVENT_QUEUE + 10 {
+            assert!(sink.send(event()), "the shell is still there");
+        }
+        assert_eq!(events.try_iter().count(), EVENT_QUEUE);
+        drop(events);
+        assert!(!sink.send(event()));
+    }
 }

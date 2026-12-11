@@ -6,8 +6,9 @@
 //!
 //! `--quit` asks a running background process to exit.
 //!
-//! `--headless` runs the real engine without tray, hotkeys or settings file, driven by a script
-//! or standard input (see [`headless`]). It exists for measurements and fault injection.
+//! In a build with the `diagnostics` feature, `--headless` runs the real engine without tray,
+//! hotkeys or settings file, driven by a script or standard input (see `headless.rs`). It
+//! exists for measurements and fault injection and is not part of the build the user runs.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod autostart;
@@ -16,6 +17,7 @@ mod config;
 mod crash;
 mod engine;
 mod feedback;
+#[cfg(feature = "diagnostics")]
 mod headless;
 mod hotkey;
 mod icon_art;
@@ -32,6 +34,7 @@ enum Mode {
     Background,
     Settings,
     Quit,
+    #[cfg(feature = "diagnostics")]
     Headless,
 }
 
@@ -41,6 +44,7 @@ fn parse_mode(args: impl IntoIterator<Item = String>) -> Mode {
         match arg.as_str() {
             "--settings" => mode = Mode::Settings,
             "--quit" => mode = Mode::Quit,
+            #[cfg(feature = "diagnostics")]
             "--headless" => mode = Mode::Headless,
             _ => {}
         }
@@ -50,6 +54,7 @@ fn parse_mode(args: impl IntoIterator<Item = String>) -> Mode {
 
 fn main() -> anyhow::Result<()> {
     let mode = parse_mode(std::env::args().skip(1));
+    #[cfg(feature = "diagnostics")]
     if mode == Mode::Headless {
         // Logs next to its output, not in the user's log folder.
         return headless::run(std::env::args().skip(1));
@@ -58,6 +63,7 @@ fn main() -> anyhow::Result<()> {
         Mode::Background => startup::background(),
         Mode::Settings => startup::settings(),
         Mode::Quit => startup::quit(),
+        #[cfg(feature = "diagnostics")]
         Mode::Headless => Ok(()), // returned above
     };
     if let Err(e) = &result {
@@ -79,6 +85,10 @@ mod tests {
         assert_eq!(m(&[]), Mode::Background);
         assert_eq!(m(&["--settings"]), Mode::Settings);
         assert_eq!(m(&["--quit"]), Mode::Quit);
+        #[cfg(feature = "diagnostics")]
         assert_eq!(m(&["--headless", "--out", "x"]), Mode::Headless);
+        // The build the user runs has no headless mode: the switch means nothing there.
+        #[cfg(not(feature = "diagnostics"))]
+        assert_eq!(m(&["--headless", "--out", "x"]), Mode::Background);
     }
 }

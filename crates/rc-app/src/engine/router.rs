@@ -143,12 +143,9 @@ impl RecordingLink {
     /// Records the first reason only: what happens to a recording after it has ended is a
     /// consequence, not a cause.
     fn end(&self, why: Ended) {
-        let _first = self.ended.compare_exchange(
-            0,
-            why.code(),
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
+        let _first =
+            self.ended
+                .compare_exchange(0, why.code(), Ordering::AcqRel, Ordering::Acquire);
     }
 }
 
@@ -639,6 +636,14 @@ impl Router {
             .iter()
             .find(|r| r.id == id)
             .map(|r| r.writer.stats())
+    }
+
+    /// Holds the lock for `length`, as a thread would that the scheduler took off its
+    /// processor in the middle of a snapshot. For the diagnostics mode.
+    #[cfg(feature = "diagnostics")]
+    pub fn hold(&self, length: Duration) {
+        let _sink = self.lock();
+        std::thread::sleep(length);
     }
 
     pub fn stats(&self) -> RouterStats {

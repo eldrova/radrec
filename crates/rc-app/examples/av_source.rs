@@ -337,6 +337,7 @@ fn main() -> anyhow::Result<()> {
                     click_db: o.click_db,
                     noise: false,
                     noise_db: None,
+                    silent_for: 0.0,
                 };
                 let mut index = 0_u64;
                 let played = tone::play(config, &stop, |click| {
