@@ -29,13 +29,21 @@ pub fn choose(audio: AudioCapture) -> Signal {
     }
 }
 
-/// `RC_FEEDBACK=sound` or `=notice` forces one signal. Only for the measurements that prove
-/// the rule above is needed (a forced sound in desktop mode is audible in the next clip).
+/// `RC_FEEDBACK=sound` or `=notice` (only in a `diagnostics` build) forces one signal. Only for
+/// the measurements that prove the rule above is needed (a forced sound in desktop mode is
+/// audible in the next clip).
 fn forced() -> Option<Signal> {
-    match std::env::var("RC_FEEDBACK").ok()?.as_str() {
-        "sound" => Some(Signal::Sound),
-        "notice" => Some(Signal::Notice),
-        _ => None,
+    #[cfg(feature = "diagnostics")]
+    {
+        match std::env::var("RC_FEEDBACK").ok()?.as_str() {
+            "sound" => Some(Signal::Sound),
+            "notice" => Some(Signal::Notice),
+            _ => None,
+        }
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        None
     }
 }
 

@@ -58,6 +58,11 @@ windows = { workspace = true, features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[features]
+# Test and measurement switches read from the environment (RC_DATA_DIR, RC_FEEDBACK, ...).
+# Never enabled in the build the user runs.
+diagnostics = []
+
 [build-dependencies]
 embed-resource = "3"
 

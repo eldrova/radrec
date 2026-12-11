@@ -3,6 +3,8 @@
 //! message that carries a [`Command`].
 #![expect(unsafe_code, reason = "Win32 mutex and window message FFI")]
 
+use std::time::Duration;
+
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM,
     WPARAM,
@@ -20,6 +22,12 @@ pub const BACKGROUND_CLASS: PCWSTR = w!("RecordAndClip.Background");
 /// Title of the settings window (used to find and focus an open one).
 pub const SETTINGS_TITLE: &str = "Record and Clip — Ayarlar";
 
+/// How long one [`Command::SuspendHotkeys`] keeps the hotkeys off. The settings process repeats
+/// the command every [`SUSPEND_RENEW`] while it captures, so the hotkeys come back by themselves
+/// if it exits, dies or hangs without sending [`Command::ResumeHotkeys`].
+pub const SUSPEND_LEASE: Duration = Duration::from_secs(3);
+pub const SUSPEND_RENEW: Duration = Duration::from_secs(1);
+
 const BACKGROUND_MUTEX: &str = "Local\\RecordAndClip.Background";
 const SETTINGS_MUTEX: &str = "Local\\RecordAndClip.Settings";
 
@@ -30,8 +38,8 @@ pub enum Command {
     OpenSettings,
     /// Re-read the config file and apply it.
     ReloadConfig,
-    /// Unregister hotkeys while the settings window captures a new combination. `lParam` is the
-    /// sender's process id; hotkeys come back on `ResumeHotkeys` or when that process exits.
+    /// Unregister hotkeys for [`SUSPEND_LEASE`] while the settings window captures a new
+    /// combination. They come back on `ResumeHotkeys`, or when the lease runs out unrenewed.
     SuspendHotkeys,
     ResumeHotkeys,
     /// Exit cleanly.
@@ -80,8 +88,8 @@ pub enum Delivery {
     NoBackground,
 }
 
-/// Posts a command to the background process. `arg` becomes `lParam`.
-pub fn send(command: Command, arg: isize) -> anyhow::Result<Delivery> {
+/// Posts a command to the background process.
+pub fn send(command: Command) -> anyhow::Result<Delivery> {
     let Some(hwnd) = find_background() else {
         return Ok(Delivery::NoBackground);
     };
@@ -100,10 +108,15 @@ pub fn send(command: Command, arg: isize) -> anyhow::Result<Delivery> {
             Some(hwnd),
             command_message(),
             WPARAM(command.code()),
-            LPARAM(arg),
+            LPARAM(0),
         )
     }?;
-    tracing::info!(?command, "command sent to background process");
+    if command == Command::SuspendHotkeys {
+        // Repeated every second while a hotkey is being captured.
+        tracing::debug!(?command, "command sent to background process");
+    } else {
+        tracing::info!(?command, "command sent to background process");
+    }
     Ok(Delivery::Sent)
 }
 
@@ -112,15 +125,18 @@ struct FindByPid {
     found: Option<HWND>,
 }
 
+// SAFETY: only passed to EnumWindows by `focus_process_window`, which calls it synchronously with
+// a top-level window handle and the `lparam` given there.
 unsafe extern "system" fn find_by_pid(hwnd: HWND, lparam: LPARAM) -> BOOL {
     // SAFETY: `lparam` is the address of the `FindByPid` owned by `focus_process_window`, which
     // outlives the synchronous EnumWindows call that invokes this callback.
     let search = unsafe { &mut *(lparam.0 as *mut FindByPid) };
     let mut pid = 0u32;
-    // SAFETY: `hwnd` is supplied by EnumWindows.
+    // SAFETY: `hwnd` is supplied by EnumWindows; `pid` is a live local the call writes to.
     unsafe { GetWindowThreadProcessId(hwnd, Some(&raw mut pid)) };
-    // SAFETY: as above.
-    if pid == search.pid && unsafe { IsWindowVisible(hwnd) }.as_bool() {
+    // SAFETY: `hwnd` is supplied by EnumWindows; the call only reads the window's state.
+    let visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
+    if pid == search.pid && visible {
         search.found = Some(hwnd);
         return false.into();
     }
@@ -159,7 +175,7 @@ pub fn focus_settings_window() -> bool {
 }
 
 pub fn current_pid() -> u32 {
-    // SAFETY: plain call.
+    // SAFETY: GetCurrentProcessId takes no arguments and cannot fail.
     unsafe { GetCurrentProcessId() }
 }
 
@@ -180,8 +196,8 @@ pub enum Instance {
     Settings,
 }
 
-/// Takes the single-instance mutex for `which`. `None` means another instance holds it (or holds
-/// it at a higher integrity level, which shows up as access denied).
+/// Takes the single-instance mutex for `which`. `None` means another instance holds it (one
+/// started by hand as administrator shows up as access denied).
 pub fn acquire(which: Instance) -> anyhow::Result<Option<InstanceGuard>> {
     let name = match which {
         Instance::Background => BACKGROUND_MUTEX,
