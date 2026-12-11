@@ -12,7 +12,12 @@
 //! accepted, so a combination owned by another program is not stolen.
 //!
 //! Limitation: Windows delivers neither `WM_HOTKEY` nor `WM_INPUT` to this process while a window
-//! of a more privileged (elevated) process has focus. See `elevation.rs`.
+//! of a more privileged (elevated) process has focus. This application never runs elevated, so
+//! the hotkeys do not work over a game that was started as administrator.
+//!
+//! While the settings window captures a new combination it asks for the hotkeys to be suspended.
+//! A suspension is a [`Lease`]: it ends by itself unless it is renewed, so a settings process
+//! that exits, dies or hangs cannot leave the hotkeys off.
 #![expect(unsafe_code, reason = "hotkey and raw input FFI")]
 
 use std::time::{Duration, Instant};
@@ -36,6 +41,8 @@ pub const RAW_GRACE: Duration = Duration::from_millis(40);
 const DEDUP_WINDOW: Duration = Duration::from_millis(300);
 
 const TIMER_BASE: usize = 0x5200;
+/// The timer that ends a suspension that was not renewed.
+const LEASE_TIMER: usize = TIMER_BASE + 0x10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
@@ -148,6 +155,42 @@ impl Deduper {
     }
 }
 
+/// A suspension that runs out unless it is renewed. Times are passed in for testability.
+#[derive(Debug, Default)]
+pub struct Lease {
+    until: Option<Instant>,
+}
+
+impl Lease {
+    pub fn renew(&mut self, now: Instant, length: Duration) {
+        self.until = Some(now + length);
+    }
+
+    pub fn release(&mut self) {
+        self.until = None;
+    }
+
+    /// How much longer the lease runs; `None` once it has run out or was released.
+    pub fn remaining(&self, now: Instant) -> Option<Duration> {
+        self.until?
+            .checked_duration_since(now)
+            .filter(|left| !left.is_zero())
+    }
+}
+
+/// One key event from the raw-input path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RawKey {
+    pub vk: u16,
+    pub transition: KeyTransition,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyTransition {
+    Down,
+    Up,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Binding {
     action: Action,
@@ -164,6 +207,7 @@ pub struct Hotkeys {
     bindings: Vec<Binding>,
     raw_registered: bool,
     suspended: bool,
+    lease: Lease,
     dedup: Deduper,
 }
 
@@ -174,6 +218,7 @@ impl Hotkeys {
             bindings: Vec::new(),
             raw_registered: false,
             suspended: false,
+            lease: Lease::default(),
             dedup: Deduper::default(),
         }
     }
@@ -203,15 +248,41 @@ impl Hotkeys {
         }
     }
 
-    pub fn suspend(&mut self) {
+    /// Turns the hotkeys off for `length`, or extends a suspension that is already running.
+    pub fn suspend(&mut self, length: Duration) {
+        self.lease.renew(Instant::now(), length);
+        self.arm_lease_timer(length);
         if !self.suspended {
             self.suspended = true;
             self.unregister_all();
-            tracing::info!("hotkeys suspended");
+            tracing::info!(?length, "hotkeys suspended");
         }
     }
 
+    fn arm_lease_timer(&self, after: Duration) {
+        let ms = u32::try_from(after.as_millis()).unwrap_or(u32::MAX).max(1);
+        // SAFETY: a timer on our own live window, delivered as WM_TIMER to this (its owning)
+        // thread; setting an id that already exists restarts that timer.
+        unsafe { SetTimer(Some(self.hwnd), LEASE_TIMER, ms, None) };
+    }
+
+    /// The lease timer fired. Returns the registration problems if the suspension ran out and
+    /// the hotkeys were turned back on, `None` if it was renewed in the meantime.
+    pub fn on_lease_timer(&mut self) -> Option<Vec<String>> {
+        if let Some(left) = self.lease.remaining(Instant::now()) {
+            self.arm_lease_timer(left);
+            return None;
+        }
+        if self.suspended {
+            tracing::warn!("hotkey suspension was not renewed; turning the hotkeys back on");
+        }
+        Some(self.resume())
+    }
+
     pub fn resume(&mut self) -> Vec<String> {
+        self.lease.release();
+        // SAFETY: killing a timer of our own window; one that does not exist is harmless.
+        let _ = unsafe { KillTimer(Some(self.hwnd), LEASE_TIMER) };
         if !self.suspended {
             return Vec::new();
         }
@@ -332,33 +403,26 @@ impl Hotkeys {
         }
     }
 
-    /// `WM_INPUT`. May start a grace timer; never acts directly.
-    pub fn on_wm_input(&mut self, lparam: LPARAM) {
+    /// A key event read from `WM_INPUT`. May start a grace timer; never acts directly.
+    pub fn on_raw_key(&mut self, key: RawKey) {
         if self.suspended || !self.raw_registered {
             return;
         }
-        let Some((vk, key_up)) = read_raw_key(lparam) else {
-            return;
-        };
-        let mut start = Vec::new();
-        for b in self
-            .bindings
-            .iter_mut()
-            .filter(|b| b.registered && b.hotkey.key.vk() == vk)
-        {
-            if key_up {
+        for b in &mut self.bindings {
+            if !b.registered || b.hotkey.key.vk() != key.vk {
+                continue;
+            }
+            if key.transition == KeyTransition::Up {
                 b.held = false;
                 continue;
             }
             if std::mem::replace(&mut b.held, true) {
                 continue; // auto-repeat
             }
-            if current_modifiers() == b.hotkey.modifiers {
-                start.push(b.action);
-            }
-        }
-        for action in start {
-            if self.dedup.on_raw_press(action, Instant::now()) == RawDecision::StartTimer {
+            let action = b.action;
+            if current_modifiers() == b.hotkey.modifiers
+                && self.dedup.on_raw_press(action, Instant::now()) == RawDecision::StartTimer
+            {
                 let grace = u32::try_from(RAW_GRACE.as_millis()).unwrap_or(40);
                 // SAFETY: timer on our own window, delivered as WM_TIMER to this thread.
                 unsafe { SetTimer(Some(self.hwnd), action.timer_id(), grace, None) };
@@ -379,8 +443,13 @@ impl Hotkeys {
         }
     }
 
+    /// Whether a `WM_TIMER` id belongs to this module.
     pub fn is_timer(timer_id: usize) -> bool {
-        Action::ALL.iter().any(|a| a.timer_id() == timer_id)
+        Self::is_lease_timer(timer_id) || Action::ALL.iter().any(|a| a.timer_id() == timer_id)
+    }
+
+    pub fn is_lease_timer(timer_id: usize) -> bool {
+        timer_id == LEASE_TIMER
     }
 
     /// Hotkey text for menus, e.g. `Alt+F10`.
@@ -394,6 +463,8 @@ impl Hotkeys {
 
 impl Drop for Hotkeys {
     fn drop(&mut self) {
+        // SAFETY: killing a timer of our own window; one that does not exist is harmless.
+        let _ = unsafe { KillTimer(Some(self.hwnd), LEASE_TIMER) };
         self.unregister_all();
     }
 }
@@ -402,8 +473,9 @@ fn raw_device_size() -> u32 {
     u32::try_from(std::mem::size_of::<RAWINPUTDEVICE>()).unwrap_or(0)
 }
 
-/// Reads a keyboard `WM_INPUT` packet: (virtual key, is key-up).
-fn read_raw_key(lparam: LPARAM) -> Option<(u16, bool)> {
+/// Reads a keyboard `WM_INPUT` packet. The packet behind `lparam` exists only while that message
+/// is being handled, so this is called at once, before the event is queued.
+pub fn read_raw_key(lparam: LPARAM) -> Option<RawKey> {
     let mut raw = RAWINPUT::default();
     let mut size = u32::try_from(std::mem::size_of::<RAWINPUT>()).ok()?;
     let header = u32::try_from(std::mem::size_of::<RAWINPUTHEADER>()).ok()?;
@@ -426,11 +498,20 @@ fn read_raw_key(lparam: LPARAM) -> Option<(u16, bool)> {
     if kb.VKey == 0xFF {
         return None; // fake key used for escape sequences
     }
-    Some((kb.VKey, u32::from(kb.Flags) & RI_KEY_BREAK != 0))
+    let transition = if u32::from(kb.Flags) & RI_KEY_BREAK != 0 {
+        KeyTransition::Up
+    } else {
+        KeyTransition::Down
+    };
+    Some(RawKey {
+        vk: kb.VKey,
+        transition,
+    })
 }
 
 fn key_down(vk: u16) -> bool {
-    // SAFETY: plain call; the high bit of the result is the "currently down" state.
+    // SAFETY: GetAsyncKeyState takes only a key code; any value is accepted. The high bit of
+    // the result is the "currently down" state.
     let state = unsafe { GetAsyncKeyState(i32::from(vk)) };
     state < 0
 }
@@ -501,6 +582,41 @@ mod tests {
             RawDecision::StartTimer
         );
         assert!(d.on_timer(Action::ToggleRecording, t2 + RAW_GRACE));
+    }
+
+    #[test]
+    fn a_suspension_runs_out_unless_it_is_renewed() {
+        let length = Duration::from_secs(3);
+        let t = Instant::now();
+        let mut lease = Lease::default();
+        assert_eq!(lease.remaining(t), None);
+
+        lease.renew(t, length);
+        assert_eq!(
+            lease.remaining(t + Duration::from_secs(1)),
+            Some(length - Duration::from_secs(1))
+        );
+        // Renewed after one second: it now runs three seconds from then.
+        lease.renew(t + Duration::from_secs(1), length);
+        assert!(lease.remaining(t + Duration::from_millis(3500)).is_some());
+        // The requester stopped renewing (it exited, died or hangs).
+        assert_eq!(lease.remaining(t + Duration::from_secs(4)), None);
+        assert_eq!(lease.remaining(t + Duration::from_secs(60)), None);
+
+        lease.renew(t, length);
+        lease.release();
+        assert_eq!(lease.remaining(t), None);
+    }
+
+    #[test]
+    fn lease_timer_is_one_of_ours_and_distinct() {
+        assert!(Hotkeys::is_timer(LEASE_TIMER));
+        assert!(Hotkeys::is_lease_timer(LEASE_TIMER));
+        for action in Action::ALL {
+            assert!(Hotkeys::is_timer(action.timer_id()));
+            assert!(!Hotkeys::is_lease_timer(action.timer_id()));
+        }
+        assert!(!Hotkeys::is_timer(1));
     }
 
     #[test]

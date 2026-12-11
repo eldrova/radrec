@@ -2,53 +2,75 @@
 //! the config file and tells the background process to reload it. Only this process loads the GUI
 //! toolkit (eframe/egui with the glow renderer).
 
-mod keys;
+mod capture;
 mod win;
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use eframe::egui::{self, Color32, RichText};
 
-use crate::autostart::{self, ElevatedOutcome, TaskChange};
+use crate::autostart;
 use crate::config::{
     self, Config, Quality, REPLAY_MAX_SECONDS, REPLAY_MIN_SECONDS, REPLAY_PRESETS,
 };
 use crate::hotkey::{self, Verdict};
 use crate::icon_art::{self, IconKind};
-use crate::ipc::{self, Command, Delivery, Instance};
+use crate::ipc::{self, Command, Delivery};
 use crate::paths;
+use capture::Press;
 
 const WARN: Color32 = Color32::from_rgb(0xF5, 0xB0, 0x41);
 const BAD: Color32 = Color32::from_rgb(0xF2, 0x6B, 0x5B);
 const GOOD: Color32 = Color32::from_rgb(0x6C, 0xD1, 0x8C);
 
+/// How often a capturing hotkey field looks for the key that was pressed.
+const CAPTURE_POLL: Duration = Duration::from_millis(30);
+
+/// `RC_SETTINGS_AT=X,Y` (only in a `diagnostics` build) puts the window's top-left corner there
+/// and shows it without taking the focus. Only for tests, which must keep their windows off the
+/// monitor the user is working on.
+fn test_position() -> Option<[f32; 2]> {
+    #[cfg(feature = "diagnostics")]
+    {
+        let text = std::env::var("RC_SETTINGS_AT").ok()?;
+        let (x, y) = text.split_once(',')?;
+        Some([x.trim().parse().ok()?, y.trim().parse().ok()?])
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        None
+    }
+}
+
+/// Runs the settings window until it is closed. The caller holds the single-instance mutex.
 pub fn run() -> anyhow::Result<()> {
-    let Some(_instance) = ipc::acquire(Instance::Settings)? else {
-        tracing::info!("settings already open; focusing it");
-        ipc::focus_settings_window();
-        return Ok(());
-    };
     let config_path = paths::config_file()?;
     let default_output = paths::default_output_folder()?;
-    let outcome = config::load(&config_path, &Config::with_defaults(default_output.clone()));
+    let outcome = config::load(&config_path, &Config::with_defaults(default_output));
 
     let icon = egui::IconData {
         rgba: icon_art::render_rgba(IconKind::Running, 64),
         width: 64,
         height: 64,
     };
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title(ipc::SETTINGS_TITLE)
+        .with_inner_size([470.0, 700.0])
+        .with_min_inner_size([470.0, 420.0])
+        .with_maximize_button(false)
+        .with_icon(icon);
+    let at = test_position();
+    if let Some(at) = at {
+        viewport = viewport.with_position(at).with_active(false);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title(ipc::SETTINGS_TITLE)
-            .with_inner_size([470.0, 700.0])
-            .with_min_inner_size([470.0, 420.0])
-            .with_maximize_button(false)
-            .with_icon(icon),
+        viewport,
         renderer: eframe::Renderer::Glow,
-        centered: true,
+        centered: at.is_none(),
         ..Default::default()
     };
-    let app = SettingsApp::new(config_path, default_output, outcome);
+    let app = SettingsApp::new(config_path, outcome);
     eframe::run_native(
         "RecordAndClip.Settings",
         options,
@@ -148,6 +170,11 @@ struct SettingsApp {
     saved: Config,
     draft: Config,
     load_issues: Vec<String>,
+    /// The file on disk is not what `saved` says: it loaded with problems. Saving writes a
+    /// clean file even if the user changed nothing.
+    needs_rewrite: bool,
+    /// Why the recordings folder cannot be used, shown next to the field.
+    folder_error: Option<String>,
     capturing: Option<HotkeyField>,
     /// Result of probing a newly captured combination: field and message.
     probe_notes: Vec<(HotkeyField, String)>,
@@ -157,16 +184,20 @@ struct SettingsApp {
     status: Option<(String, Tone)>,
     confirm_close: bool,
     allow_close: bool,
+    /// The window's key messages can be read (see [`capture`]).
+    capture_ready: bool,
 }
 
 impl SettingsApp {
-    fn new(config_path: PathBuf, _default_output: PathBuf, outcome: config::LoadOutcome) -> Self {
+    fn new(config_path: PathBuf, outcome: config::LoadOutcome) -> Self {
         let custom_replay = !REPLAY_PRESETS.contains(&outcome.config.replay_seconds);
         Self {
             config_path,
             saved: outcome.config.clone(),
             draft: outcome.config,
+            needs_rewrite: !outcome.issues.is_empty(),
             load_issues: outcome.issues,
+            folder_error: None,
             capturing: None,
             probe_notes: Vec::new(),
             custom_replay,
@@ -175,132 +206,127 @@ impl SettingsApp {
             status: None,
             confirm_close: false,
             allow_close: false,
+            capture_ready: false,
         }
     }
 
-    fn dirty(&self) -> bool {
+    /// The user changed something that is not saved yet.
+    fn changed(&self) -> bool {
         self.draft != self.saved
     }
 
+    /// Saving would change the file: there are unsaved changes, or the file loaded with
+    /// problems and should be replaced by a clean one.
+    fn can_save(&self) -> bool {
+        self.changed() || self.needs_rewrite
+    }
+
     fn start_capture(&mut self, field: HotkeyField) {
-        if self.capturing.is_none() {
-            // The background process's own registrations would swallow the keys we want to see.
-            match ipc::send(
-                Command::SuspendHotkeys,
-                isize::try_from(ipc::current_pid()).unwrap_or(0),
-            ) {
-                Ok(_) => {}
-                Err(e) => tracing::warn!(error = %e, "could not suspend background hotkeys"),
-            }
+        if !capture::begin() {
+            self.status = Some(("Kısayol şu anda okunamıyor.".to_owned(), Tone::Bad));
+            return;
         }
         self.capturing = Some(field);
     }
 
     fn end_capture(&mut self) {
-        if self.capturing.take().is_some()
-            && let Err(e) = ipc::send(Command::ResumeHotkeys, 0)
-        {
-            tracing::warn!(error = %e, "could not resume background hotkeys");
-        }
+        self.capturing = None;
+        capture::end();
     }
 
-    /// Reads key presses while a hotkey field is capturing.
+    fn set_note(&mut self, field: HotkeyField, note: String) {
+        self.probe_notes.retain(|(f, _)| *f != field);
+        self.probe_notes.push((field, note));
+    }
+
+    /// Takes the key press read by [`capture`] while a hotkey field is capturing.
     fn handle_capture(&mut self, ctx: &egui::Context) {
         let Some(field) = self.capturing else { return };
-        let presses: Vec<(egui::Key, egui::Modifiers)> = ctx.input(|i| {
-            i.events
-                .iter()
-                .filter_map(|e| match e {
-                    egui::Event::Key {
-                        key,
-                        pressed: true,
-                        repeat: false,
-                        modifiers,
-                        ..
-                    } => Some((*key, *modifiers)),
-                    _ => None,
-                })
-                .collect()
-        });
-        for (key, modifiers) in presses {
-            if key == egui::Key::Escape && modifiers.is_none() {
+        if !capture::is_active() {
+            // The window lost the keyboard focus and the capture ended itself.
+            self.capturing = None;
+            return;
+        }
+        // The key messages never reach the toolkit, so nothing else wakes this window up.
+        ctx.request_repaint_after(CAPTURE_POLL);
+        let Some(press) = capture::take_press() else {
+            return;
+        };
+        let hk = match press {
+            Press::Cancel => {
                 self.end_capture();
                 return;
             }
-            let Some(hk) = keys::hotkey_from_event(key, modifiers) else {
-                continue;
-            };
-            self.probe_notes.retain(|(f, _)| *f != field);
-            if let Verdict::Rejected(msg) = hotkey::check(hk) {
-                self.probe_notes.push((field, msg));
-                continue; // stay in capture mode, let the user try again
+            Press::Unsupported => {
+                // Stay in capture mode, let the user try again.
+                self.set_note(field, "Bu tuş kısayol olarak kullanılamaz.".to_owned());
+                return;
             }
-            if win::probe_hotkey(hk) == win::Availability::TakenByAnotherProgram {
-                self.probe_notes.push((
-                    field,
-                    format!("{hk} başka bir program tarafından kullanılıyor."),
-                ));
-                continue;
-            }
-            match field {
-                HotkeyField::SaveClip => self.draft.hotkey_save_clip = hk,
-                HotkeyField::ToggleRecording => self.draft.hotkey_toggle_recording = hk,
-            }
-            self.end_capture();
+            Press::Hotkey(hk) => hk,
+        };
+        if let Verdict::Rejected(msg) = hotkey::check(hk) {
+            self.set_note(field, msg);
             return;
         }
+        if win::probe_hotkey(hk) == win::Availability::TakenByAnotherProgram {
+            self.set_note(
+                field,
+                format!("{hk} başka bir program tarafından kullanılıyor."),
+            );
+            return;
+        }
+        tracing::info!(?field, hotkey = %hk, vk = hk.key.vk(), "hotkey captured");
+        self.probe_notes.retain(|(f, _)| *f != field);
+        match field {
+            HotkeyField::SaveClip => self.draft.hotkey_save_clip = hk,
+            HotkeyField::ToggleRecording => self.draft.hotkey_toggle_recording = hk,
+        }
+        self.end_capture();
     }
 
     fn save(&mut self) {
-        let problems = self.draft.validate();
-        if let Some(p) = problems.first() {
-            self.status = Some((p.clone(), Tone::Bad));
+        if let Some(problem) = self.draft.validate().into_iter().next() {
+            self.status = Some((problem, Tone::Bad));
             return;
         }
-        let mut notes = Vec::new();
-        let want_task = self.draft.start_with_windows && self.draft.start_elevated;
-        if want_task != autostart::elevated_task_exists() {
-            let change = if want_task {
-                TaskChange::Create
-            } else {
-                TaskChange::Delete
-            };
-            let exe = std::env::current_exe().unwrap_or_default();
-            match autostart::change_elevated_task(change, &exe) {
-                Ok(ElevatedOutcome::Done) => {}
-                Ok(ElevatedOutcome::Declined) => {
-                    if want_task {
-                        self.draft.start_elevated = false;
-                    }
-                    notes.push(
-                        "Yönetici izni verilmedi; yönetici olarak başlatma kapalı kaldı."
-                            .to_owned(),
-                    );
-                }
-                Err(e) => {
-                    tracing::error!(error = %e, ?change, "elevated task change failed");
-                    if want_task {
-                        self.draft.start_elevated = false;
-                    }
-                    notes.push("Zamanlanmış görev değiştirilemedi.".to_owned());
-                }
-            }
+        // Found out now, next to the field, instead of later when a clip cannot be written.
+        if let Err(e) = self.draft.probe_output() {
+            tracing::warn!(folder = %self.draft.output_folder.display(), error = %e, "output folder is not usable");
+            self.folder_error = Some(format!("Bu klasöre yazılamıyor: {e}"));
+            self.status = Some((
+                "Kaydedilmedi: kayıt klasörü kullanılamıyor.".to_owned(),
+                Tone::Bad,
+            ));
+            return;
         }
+        self.folder_error = None;
         if let Err(e) = config::save(&self.config_path, &self.draft) {
             tracing::error!(error = %e, "saving config failed");
             self.status = Some((format!("Kaydedilemedi: {e}"), Tone::Bad));
             return;
         }
-        self.saved = self.draft.clone();
-        let delivery = ipc::send(Command::ReloadConfig, 0);
-        self.status = Some(match (notes.first(), delivery) {
-            (Some(n), _) => (n.clone(), Tone::Warn),
-            (None, Ok(Delivery::Sent)) => ("Kaydedildi ve uygulandı.".to_owned(), Tone::Good),
-            (None, Ok(Delivery::NoBackground)) => (
+        self.saved.clone_from(&self.draft);
+        self.needs_rewrite = false;
+        self.load_issues.clear();
+        // Also done by the background process when it reloads; done here as well so that it
+        // holds when that process is not running.
+        let autostart = std::env::current_exe()
+            .map_err(anyhow::Error::from)
+            .and_then(|exe| autostart::sync(&self.saved, &exe));
+        if let Err(e) = &autostart {
+            tracing::error!(error = %e, "cannot update autostart");
+        }
+        self.status = Some(match (autostart, ipc::send(Command::ReloadConfig)) {
+            (Err(_), _) => (
+                "Kaydedildi, ancak Windows ile başlatma ayarı uygulanamadı.".to_owned(),
+                Tone::Warn,
+            ),
+            (Ok(()), Ok(Delivery::Sent)) => ("Kaydedildi ve uygulandı.".to_owned(), Tone::Good),
+            (Ok(()), Ok(Delivery::NoBackground)) => (
                 "Kaydedildi. Arka plan uygulaması çalışmıyor; açıldığında uygulanacak.".to_owned(),
                 Tone::Warn,
             ),
-            (None, Err(e)) => (
+            (Ok(()), Err(e)) => (
                 format!("Kaydedildi, ancak uygulamaya iletilemedi: {e}"),
                 Tone::Warn,
             ),
@@ -362,33 +388,20 @@ impl SettingsApp {
                 self.start_capture(field);
             }
         }
-        if capturing {
-            response.request_focus();
-            ui.memory_mut(|m| {
-                m.set_focus_lock_filter(
-                    response.id,
-                    egui::EventFilter {
-                        tab: true,
-                        horizontal_arrows: true,
-                        vertical_arrows: true,
-                        escape: true,
-                    },
-                );
-            });
-        }
         ui.end_row();
-        let mut notes: Vec<(String, Tone)> = self
+        let warning = match hotkey::check(current) {
+            Verdict::Warning(w) => Some(w),
+            Verdict::Ok | Verdict::Rejected(_) => None,
+        };
+        let notes = self
             .probe_notes
             .iter()
             .filter(|(f, _)| *f == field)
-            .map(|(_, m)| (m.clone(), Tone::Bad))
-            .collect();
-        if let Verdict::Warning(w) = hotkey::check(current) {
-            notes.push((w, Tone::Warn));
-        }
+            .map(|(_, m)| (m.as_str(), Tone::Bad))
+            .chain(warning.as_deref().map(|w| (w, Tone::Warn)));
         for (note, tone) in notes {
             ui.label("");
-            ui.label(RichText::new(note).size(12.0).color(tone.color()));
+            ui.add(egui::Label::new(RichText::new(note).size(12.0).color(tone.color())).wrap());
             ui.end_row();
         }
     }
@@ -417,15 +430,22 @@ impl SettingsApp {
             let edit = ui.add(egui::TextEdit::singleline(&mut text).desired_width(290.0));
             if edit.changed() {
                 self.draft.output_folder = PathBuf::from(text);
+                self.folder_error = None;
             }
             if ui.button("Gözat…").clicked() {
                 match win::pick_folder(&self.draft.output_folder) {
-                    Ok(Some(p)) => self.draft.output_folder = p,
+                    Ok(Some(p)) => {
+                        self.draft.output_folder = p;
+                        self.folder_error = None;
+                    }
                     Ok(None) => {}
                     Err(e) => self.status = Some((format!("Klasör seçilemedi: {e}"), Tone::Bad)),
                 }
             }
         });
+        if let Some(error) = &self.folder_error {
+            ui.label(RichText::new(error).size(12.0).color(BAD));
+        }
         ui.label(
             RichText::new(format!(
                 "Klipler: {}\\   Kayıtlar: {}\\",
@@ -463,17 +483,6 @@ impl SettingsApp {
             &mut self.draft.start_with_windows,
             "Windows açılınca başlat",
         );
-        ui.add_enabled_ui(self.draft.start_with_windows, |ui| {
-            ui.checkbox(&mut self.draft.start_elevated, "Yönetici olarak başlat");
-            ui.label(
-                RichText::new(
-                    "Yönetici olarak çalışan oyunlar öndeyken kısayollar ancak bu açıkken çalışır. \
-                     Kaydederken bir kez yönetici izni istenir.",
-                )
-                .size(12.0)
-                .weak(),
-            );
-        });
     }
 
     fn game_list(&mut self, ui: &mut egui::Ui, which: GameList) {
@@ -567,30 +576,43 @@ impl SettingsApp {
     fn bottom_bar(&mut self, ui: &mut egui::Ui) {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            let dirty = self.dirty();
+            let changed = self.changed();
+            let can_save = self.can_save();
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let save =
-                    ui.add_enabled(dirty, egui::Button::new(RichText::new("Kaydet").strong()));
+                let save = ui.add_enabled(
+                    can_save,
+                    egui::Button::new(RichText::new("Kaydet").strong()),
+                );
                 if save.clicked() {
                     self.end_capture();
                     self.save();
                 }
-                if ui.add_enabled(dirty, egui::Button::new("Vazgeç")).clicked() {
+                if ui
+                    .add_enabled(changed, egui::Button::new("Vazgeç"))
+                    .clicked()
+                {
                     self.end_capture();
-                    self.draft = self.saved.clone();
+                    self.draft.clone_from(&self.saved);
                     self.custom_replay = !REPLAY_PRESETS.contains(&self.draft.replay_seconds);
+                    self.folder_error = None;
                     self.status = None;
                 }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     if let Some((text, tone)) = self
                         .status
                         .as_ref()
-                        .filter(|(_, t)| !dirty || *t != Tone::Good)
+                        .filter(|(_, t)| !can_save || *t != Tone::Good)
                     {
                         ui.label(RichText::new(text).size(12.0).color(tone.color()));
-                    } else if dirty {
+                    } else if changed {
                         ui.label(
                             RichText::new("Kaydedilmemiş değişiklikler var.")
+                                .size(12.0)
+                                .weak(),
+                        );
+                    } else if can_save {
+                        ui.label(
+                            RichText::new("Kaydet: ayar dosyasını düzeltilmiş haliyle yazar.")
                                 .size(12.0)
                                 .weak(),
                         );
@@ -603,7 +625,7 @@ impl SettingsApp {
 
     fn close_guard(&mut self, ctx: &egui::Context) {
         if ctx.input(|i| i.viewport().close_requested()) {
-            if self.dirty() && !self.allow_close {
+            if self.changed() && !self.allow_close {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.confirm_close = true;
             } else {
@@ -633,7 +655,7 @@ impl SettingsApp {
             Some(0) => {
                 self.save();
                 self.confirm_close = false;
-                if !self.dirty() {
+                if !self.changed() {
                     self.allow_close = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
@@ -652,6 +674,10 @@ impl SettingsApp {
 impl eframe::App for SettingsApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if !self.capture_ready {
+            // The window exists by the first frame; until then there is nothing to subclass.
+            self.capture_ready = win::own_window().is_some_and(capture::install);
+        }
         self.handle_capture(&ctx);
         self.close_guard(&ctx);
 
@@ -706,6 +732,54 @@ mod tests {
         );
         assert!(entries[1].label.ends_with('…'));
         assert_eq!(entries[2].label, "bare.exe");
+    }
+
+    fn app(outcome: config::LoadOutcome) -> SettingsApp {
+        SettingsApp::new(PathBuf::from(r"C:\nowhere\config.toml"), outcome)
+    }
+
+    fn defaults() -> Config {
+        Config::with_defaults(PathBuf::from(r"C:\Videos\RC"))
+    }
+
+    #[test]
+    fn a_clean_file_can_be_saved_only_after_a_change() {
+        let mut a = app(config::LoadOutcome {
+            config: defaults(),
+            issues: Vec::new(),
+            backup: None,
+        });
+        assert!(!a.changed() && !a.can_save());
+        a.draft.replay_seconds = 30;
+        assert!(a.changed() && a.can_save());
+        a.draft.replay_seconds = a.saved.replay_seconds;
+        assert!(!a.changed() && !a.can_save());
+    }
+
+    #[test]
+    fn a_file_that_loaded_with_problems_can_be_saved_at_once() {
+        let (config, issues) = config::parse_lenient("quality = \"ultra\"\n", &defaults());
+        assert_eq!(issues.len(), 1);
+        let a = app(config::LoadOutcome {
+            config,
+            issues,
+            backup: None,
+        });
+        // Nothing to revert and no reason to ask before closing, but Save is offered.
+        assert!(!a.changed());
+        assert!(a.can_save());
+    }
+
+    #[test]
+    fn a_retired_setting_alone_does_not_ask_for_a_save() {
+        let (config, issues) = config::parse_lenient("start_elevated = true\n", &defaults());
+        let a = app(config::LoadOutcome {
+            config,
+            issues,
+            backup: None,
+        });
+        assert!(a.load_issues.is_empty());
+        assert!(!a.can_save());
     }
 
     #[test]

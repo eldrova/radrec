@@ -1,0 +1,335 @@
+//! The background process's state and what it does for each [`Event`].
+#![expect(unsafe_code, reason = "PostMessageW and AllowSetForegroundWindow FFI")]
+
+use std::path::PathBuf;
+use std::process::Child;
+use std::sync::mpsc::Receiver;
+
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AllowSetForegroundWindow, PostMessageW, WM_CONTEXTMENU, WM_USER,
+};
+
+use crate::autostart;
+use crate::config::{self, Config};
+use crate::engine::{EngineEvent, EngineSettings, ErrorSeverity, RecordingState, ReplayState};
+use crate::feedback;
+use crate::ipc::{self, Command};
+use crate::paths;
+use crate::sound::Cue;
+
+use super::hotkeys::{Action, Hotkeys};
+use super::menu::{self, MenuModel};
+use super::status::{Status, duration_text};
+use super::tray::Tray;
+use super::{Event, WM_APP_FOLDER_FAILED, folder, quit, with_engine};
+
+const NIN_SELECT: u32 = WM_USER;
+const NIN_KEYSELECT: u32 = WM_USER + 1;
+/// `AllowSetForegroundWindow` argument meaning "any process".
+const ASFW_ANY: u32 = u32::MAX;
+
+pub struct App {
+    pub hwnd: HWND,
+    pub exe: PathBuf,
+    pub config_path: PathBuf,
+    pub default_output: PathBuf,
+    pub config: Config,
+    pub tray: Tray,
+    pub hotkeys: Hotkeys,
+    pub events: Receiver<EngineEvent>,
+    pub status: Status,
+    pub settings_child: Option<Child>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApplyWhen {
+    /// The engine was just created with this config.
+    Startup,
+    Reload,
+}
+
+/// Work that must run after the borrow of the application state is released, because it runs a
+/// message loop of its own.
+#[derive(Debug)]
+pub enum Deferred {
+    Menu { x: i32, y: i32, model: MenuModel },
+}
+
+impl App {
+    pub fn handle(&mut self, event: Event) -> Option<Deferred> {
+        match event {
+            Event::Hotkey(id) => {
+                if let Some(action) = self.hotkeys.on_wm_hotkey(id) {
+                    Self::perform(action);
+                }
+            }
+            Event::RawKey(key) => self.hotkeys.on_raw_key(key),
+            Event::Timer(id) if Hotkeys::is_lease_timer(id) => {
+                if let Some(problems) = self.hotkeys.on_lease_timer() {
+                    self.status.hotkey_problems = problems;
+                    self.refresh_tray();
+                }
+            }
+            Event::Timer(id) => {
+                if let Some(action) = self.hotkeys.on_wm_timer(id) {
+                    Self::perform(action);
+                }
+            }
+            Event::Engine => self.drain_engine_events(),
+            Event::Tray { wparam, lparam } => return self.on_tray(wparam, lparam),
+            Event::Menu(id) => self.on_menu_command(id),
+            Event::Command(code) => self.on_command(code),
+            Event::TaskbarCreated => {
+                let ok = self.tray.recreate();
+                tracing::info!(ok, "tray icon re-added after TaskbarCreated");
+            }
+            Event::DisplayChanged => {
+                // The notice computes its position each time it is shown; only the icon needs
+                // a look, in case the shell dropped it while the displays were rearranged.
+                tracing::info!("display changed; refreshing the tray icon");
+                self.tray.refresh();
+            }
+            Event::FolderNotOpened => {
+                self.tray
+                    .notify(paths::PRODUCT_NAME, "Kayıt klasörü açılamadı.");
+            }
+        }
+        None
+    }
+
+    fn perform(action: Action) {
+        with_engine(|engine| match action {
+            Action::SaveClip => engine.save_clip(),
+            Action::ToggleRecording => engine.toggle_recording(),
+        });
+    }
+
+    fn drain_engine_events(&mut self) {
+        while let Ok(event) = self.events.try_recv() {
+            tracing::info!(?event, "engine event");
+            match event {
+                EngineEvent::StateChanged(state) => {
+                    let was = self.status.engine.recording;
+                    if was != state.recording && self.config.feedback_sounds {
+                        let cue = match state.recording {
+                            RecordingState::Recording => Cue::RecordingStarted,
+                            RecordingState::Idle => Cue::RecordingStopped,
+                        };
+                        feedback::give(cue, state.audio);
+                    }
+                    if !super::engine_present() {
+                        // Shutting down: the engine's last report ("stopped") is not a
+                        // problem to show in the tray during its final moment.
+                        continue;
+                    }
+                    if state.replay == ReplayState::Running
+                        && matches!(self.status.last_error, Some((_, ErrorSeverity::Engine)))
+                    {
+                        self.status.last_error = None;
+                    }
+                    self.status.engine = state;
+                }
+                EngineEvent::ClipSaved { .. } => {
+                    if self.config.feedback_sounds {
+                        feedback::give(Cue::ClipSaved, self.status.engine.audio);
+                    }
+                    self.clear_operation_error();
+                }
+                EngineEvent::RecordingFinished { .. } => self.clear_operation_error(),
+                EngineEvent::Error { message, severity } => {
+                    self.tray.notify(paths::PRODUCT_NAME, &message);
+                    self.status.last_error = Some((message, severity));
+                }
+            }
+        }
+        self.refresh_tray();
+    }
+
+    fn clear_operation_error(&mut self) {
+        if matches!(self.status.last_error, Some((_, ErrorSeverity::Operation))) {
+            self.status.last_error = None;
+        }
+    }
+
+    fn refresh_tray(&mut self) {
+        let state = self.status.tray_state();
+        let tip = self.status.tooltip();
+        self.tray.update(state, &tip);
+    }
+
+    fn on_tray(&mut self, wparam: usize, lparam: isize) -> Option<Deferred> {
+        // NOTIFYICON_VERSION_4: LOWORD(lParam) is the event, wParam holds the anchor point.
+        let event = u32::try_from(lparam & 0xFFFF).unwrap_or(0);
+        match event {
+            NIN_SELECT | NIN_KEYSELECT => {
+                self.open_settings();
+                None
+            }
+            WM_CONTEXTMENU => Some(Deferred::Menu {
+                x: i32::from(loword_signed(wparam)),
+                y: i32::from(hiword_signed(wparam)),
+                model: self.menu_model(),
+            }),
+            _ => None,
+        }
+    }
+
+    fn menu_model(&self) -> MenuModel {
+        let mut status_lines = vec![self.status.state_line(), self.status.source_line()];
+        status_lines.extend(self.status.problem_line().map(str::to_owned));
+        let hk = |a| {
+            self.hotkeys
+                .text(a)
+                .map(|t| format!("\t{t}"))
+                .unwrap_or_default()
+        };
+        let recording = self.status.engine.recording == RecordingState::Recording;
+        MenuModel {
+            status_lines,
+            save_clip: format!(
+                "Klibi kaydet (son {}){}",
+                duration_text(self.config.replay_seconds),
+                hk(Action::SaveClip)
+            ),
+            toggle_recording: format!(
+                "{}{}",
+                if recording {
+                    "Kaydı durdur"
+                } else {
+                    "Kaydı başlat"
+                },
+                hk(Action::ToggleRecording)
+            ),
+        }
+    }
+
+    fn on_menu_command(&mut self, id: usize) {
+        match id {
+            menu::SAVE_CLIP => Self::perform(Action::SaveClip),
+            menu::TOGGLE_RECORDING => Self::perform(Action::ToggleRecording),
+            menu::OPEN_FOLDER => self.open_output_folder(),
+            menu::SETTINGS => self.open_settings(),
+            menu::QUIT => {
+                tracing::info!("quit from tray menu");
+                quit();
+            }
+            _ => {}
+        }
+    }
+
+    fn on_command(&mut self, code: usize) {
+        let Some(command) = Command::from_code(code) else {
+            tracing::warn!(code, "unknown command");
+            return;
+        };
+        if command == Command::SuspendHotkeys {
+            // Repeated every second while the settings window captures a hotkey.
+            tracing::debug!(?command, "command received");
+        } else {
+            tracing::info!(?command, "command received");
+        }
+        match command {
+            Command::OpenSettings => self.open_settings(),
+            Command::ReloadConfig => self.reload_config(),
+            Command::SuspendHotkeys => self.hotkeys.suspend(ipc::SUSPEND_LEASE),
+            Command::ResumeHotkeys => {
+                self.status.hotkey_problems = self.hotkeys.resume();
+                self.refresh_tray();
+            }
+            Command::Quit => quit(),
+        }
+    }
+
+    pub fn apply_config(&mut self, when: ApplyWhen) {
+        // No folder is touched here: this is the message-loop thread. The settings window
+        // checks the folder before it saves, and the engine creates it when it writes.
+        if let Err(e) = autostart::sync(&self.config, &self.exe) {
+            tracing::error!(error = %e, "cannot update autostart");
+        }
+        self.status.replay_seconds = self.config.replay_seconds;
+        self.status.hotkey_problems = self.hotkeys.apply(
+            self.config.hotkey_save_clip,
+            self.config.hotkey_toggle_recording,
+        );
+        if let Some(p) = self.status.hotkey_problems.first() {
+            self.tray.notify("Kısayol sorunu", p);
+        }
+        if when == ApplyWhen::Reload {
+            let settings = EngineSettings::from(&self.config);
+            with_engine(|engine| engine.apply_settings(&settings));
+        }
+        self.refresh_tray();
+    }
+
+    fn reload_config(&mut self) {
+        let defaults = Config::with_defaults(self.default_output.clone());
+        let outcome = config::load(&self.config_path, &defaults);
+        if outcome.config == self.config {
+            tracing::info!("config reloaded, unchanged");
+            return;
+        }
+        self.config = outcome.config;
+        tracing::info!(config = ?self.config, "config reloaded");
+        self.apply_config(ApplyWhen::Reload);
+    }
+
+    fn open_output_folder(&self) {
+        // The window handle as a plain number, for the worker thread.
+        let target = self.hwnd.0 as isize;
+        folder::open(self.config.output_folder.clone(), move || {
+            let hwnd = HWND(target as *mut core::ffi::c_void);
+            // SAFETY: PostMessageW may be called from any thread with any handle value; if the
+            // window is gone the call fails and nothing else happens.
+            let _ = unsafe { PostMessageW(Some(hwnd), WM_APP_FOLDER_FAILED, WPARAM(0), LPARAM(0)) };
+        });
+    }
+
+    fn open_settings(&mut self) {
+        if let Some(child) = self.settings_child.as_mut()
+            && matches!(child.try_wait(), Ok(None))
+        {
+            if !ipc::focus_process_window(child.id()) {
+                tracing::warn!("settings process running but its window was not found");
+            }
+            return;
+        }
+        // SAFETY: AllowSetForegroundWindow takes only a process id (here "any"); it passes our
+        // foreground right, if we have it, to the process started below.
+        let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
+        match std::process::Command::new(&self.exe)
+            .arg("--settings")
+            .spawn()
+        {
+            Ok(child) => {
+                tracing::info!(pid = child.id(), "settings process started");
+                self.settings_child = Some(child);
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "cannot start settings process");
+                self.tray
+                    .notify(paths::PRODUCT_NAME, "Ayarlar penceresi açılamadı.");
+            }
+        }
+    }
+}
+
+fn loword_signed(v: usize) -> i16 {
+    let [lo, hi, ..] = v.to_le_bytes();
+    i16::from_le_bytes([lo, hi])
+}
+
+fn hiword_signed(v: usize) -> i16 {
+    loword_signed(v >> 16)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signed_words() {
+        assert_eq!(loword_signed(0x0010_FFFE), -2);
+        assert_eq!(hiword_signed(0x0010_FFFE), 16);
+    }
+}

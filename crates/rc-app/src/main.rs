@@ -25,8 +25,7 @@ mod notice;
 mod paths;
 mod settings;
 mod sound;
-
-use anyhow::Context as _;
+mod startup;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -55,25 +54,17 @@ fn main() -> anyhow::Result<()> {
         // Logs next to its output, not in the user's log folder.
         return headless::run(std::env::args().skip(1));
     }
-    let log_name = match mode {
-        Mode::Background | Mode::Headless => "background",
-        Mode::Settings => "settings",
-        Mode::Quit => "control",
-    };
-    // Logging is best effort: the application must still run without a writable log folder.
-    let _ = paths::log_dir().and_then(|dir| logging::init(&dir, log_name));
-
     let result = match mode {
-        Mode::Background => {
-            let exe = std::env::current_exe().context("locating own executable")?;
-            background::run(exe)
-        }
-        Mode::Settings => settings::run(),
-        Mode::Quit => background::request_quit(),
+        Mode::Background => startup::background(),
+        Mode::Settings => startup::settings(),
+        Mode::Quit => startup::quit(),
         Mode::Headless => Ok(()), // returned above
     };
     if let Err(e) = &result {
         tracing::error!(error = format!("{e:#}"), ?mode, "fatal error");
+        if matches!(mode, Mode::Background | Mode::Settings) {
+            startup::show_fatal_error(e);
+        }
     }
     result
 }

@@ -1,4 +1,5 @@
-//! Win32 helpers for the settings process: folder picker and hotkey availability probe.
+//! Win32 helpers for the settings process: its own window handle, the folder picker and the
+//! hotkey availability probe.
 #![expect(unsafe_code, reason = "COM file dialog and RegisterHotKey FFI")]
 
 use std::path::{Path, PathBuf};
@@ -14,16 +15,24 @@ use windows::Win32::UI::Shell::{
     FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, IShellItem,
     SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
 };
-use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
+use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId};
 use windows::core::{HSTRING, PCWSTR};
 
 use crate::hotkey::Hotkey;
-use crate::ipc::SETTINGS_TITLE;
+use crate::ipc::{self, SETTINGS_TITLE};
 
-/// Our own settings window, used as the owner of the modal folder dialog.
-fn own_window() -> Option<HWND> {
-    // SAFETY: plain call with a valid NUL-terminated title.
-    unsafe { FindWindowW(PCWSTR::null(), &HSTRING::from(SETTINGS_TITLE)) }.ok()
+/// Our own settings window: the owner of the modal folder dialog and the window whose key
+/// messages the hotkey capture reads. `None` until the toolkit has created it.
+pub fn own_window() -> Option<HWND> {
+    // SAFETY: the title is a NUL-terminated HSTRING that outlives the call; a null class name
+    // matches any class.
+    let hwnd = unsafe { FindWindowW(PCWSTR::null(), &HSTRING::from(SETTINGS_TITLE)) }.ok()?;
+    let mut pid = 0u32;
+    // SAFETY: `hwnd` was just returned by FindWindowW and `pid` is a live local the call writes
+    // to; a window that vanished meanwhile leaves `pid` at 0.
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&raw mut pid)) };
+    // A window with our title that belongs to another process is not ours to touch.
+    (pid == ipc::current_pid()).then_some(hwnd)
 }
 
 /// Shows the system folder picker. `Ok(None)` if the user cancelled.
