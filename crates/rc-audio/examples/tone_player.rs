@@ -7,6 +7,7 @@
 //!             [--child-freq F]     # also launch a child tone_player at F Hz
 //!             [--noise]            # white noise (peak --db) instead of a sine
 //!             [--noise-db D]       # add white noise at peak D dBFS
+//!             [--silent-for S]     # digital silence for the first S seconds
 //! ```
 //!
 //! Prints `PID <pid>`, `CHILD_PID <pid>` and, for every click after it has
@@ -30,6 +31,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         click_db: -12.0,
         noise: false,
         noise_db: None,
+        silent_for: 0.0,
     };
     let mut child_freq: Option<f64> = None;
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -49,6 +51,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             "--child-freq" => child_freq = Some(val()?.parse()?),
             "--noise" => cfg.noise = true,
             "--noise-db" => cfg.noise_db = Some(val()?.parse()?),
+            "--silent-for" => cfg.silent_for = val()?.parse()?,
             other => return Err(format!("unknown argument {other}").into()),
         }
     }

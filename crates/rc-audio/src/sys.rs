@@ -1,13 +1,16 @@
 //! Small Windows helpers: QPC time, COM/MF lifetime guards, MMCSS, events
 //! and process handles.
 
+use std::marker::PhantomData;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_LITE, MFShutdown, MFStartup};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Threading::{
     AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CreateEventW, OpenProcess,
-    PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    PROCESS_SYNCHRONIZE, SetEvent, WaitForSingleObject,
 };
 use windows::core::{Owned, w};
 
@@ -45,24 +48,29 @@ pub fn ticks_to_frames(ticks_since_epoch: i64, sample_rate: u32) -> f64 {
 }
 
 /// Keeps COM initialised (MTA) on this thread.
+///
+/// `CoUninitialize` must run on the thread that called `CoInitializeEx`, so
+/// the guard cannot be sent to another thread: the raw-pointer marker makes
+/// it `!Send` and `!Sync`.
 #[derive(Debug)]
-pub struct ComGuard(());
+pub struct ComGuard(PhantomData<*const ()>);
 
 impl ComGuard {
     pub fn new() -> Result<Self, Error> {
         // SAFETY: called on the thread that owns the guard; balanced by
-        // CoUninitialize in Drop on the same thread (the guard is !Send
-        // because it lives on that thread's stack and is never moved out).
+        // CoUninitialize in Drop, which runs on the same thread because
+        // the guard is `!Send` (see the type's marker field).
         unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
             .ok()
             .ctx("CoInitializeEx")?;
-        Ok(Self(()))
+        Ok(Self(PhantomData))
     }
 }
 
 impl Drop for ComGuard {
     fn drop(&mut self) {
-        // SAFETY: balances the successful CoInitializeEx in `new`.
+        // SAFETY: balances the successful CoInitializeEx in `new`, on the
+        // same thread (the guard is `!Send`).
         unsafe { CoUninitialize() };
     }
 }
@@ -87,6 +95,8 @@ impl Drop for MfGuard {
 }
 
 /// Registers the current thread with MMCSS as "Pro Audio" until dropped.
+/// `!Send` (it holds a raw handle): the registration belongs to the thread
+/// that made it and must be reverted there.
 #[derive(Debug)]
 pub struct MmcssGuard(HANDLE);
 
@@ -124,23 +134,92 @@ pub fn create_event() -> Result<Owned<HANDLE>, Error> {
     Ok(unsafe { Owned::new(h) })
 }
 
-/// A handle that becomes signalled when a process exits.
+/// An auto-reset event with a flag, for waking the audio thread from
+/// another thread (a COM notification callback).
 #[derive(Debug)]
-pub struct ProcessWatch(Owned<HANDLE>);
+pub struct WakeSignal {
+    flag: AtomicBool,
+    event: Owned<HANDLE>,
+}
+
+// SAFETY: the only non-`Send`/`Sync` field is the event handle. A kernel
+// event handle may be used from any thread at once (SetEvent and the wait
+// functions are thread-safe), and it is closed only when the last owner
+// drops the signal.
+unsafe impl Send for WakeSignal {}
+// SAFETY: as above; the flag is atomic.
+unsafe impl Sync for WakeSignal {}
+
+impl WakeSignal {
+    pub fn new() -> Result<Self, Error> {
+        Ok(Self {
+            flag: AtomicBool::new(false),
+            event: create_event()?,
+        })
+    }
+
+    /// Raises the flag and signals the event.
+    pub fn raise(&self) {
+        self.flag.store(true, Ordering::Release);
+        // SAFETY: the handle is a valid event for the lifetime of `self`.
+        if let Err(e) = unsafe { SetEvent(*self.event) } {
+            tracing::warn!("SetEvent failed: {e}");
+        }
+    }
+
+    /// Returns whether the flag was raised since the last call, and clears
+    /// it.
+    pub fn take(&self) -> bool {
+        self.flag.swap(false, Ordering::AcqRel)
+    }
+
+    /// The event to wait on.
+    #[must_use]
+    pub fn event(&self) -> HANDLE {
+        *self.event
+    }
+}
+
+/// A handle to one process, signalled when it exits.
+///
+/// While the handle is open the system does not give the process id to
+/// another process, so a watch opened when a capture is requested pins the
+/// identity of the process the id meant at that moment.
+#[derive(Debug)]
+pub struct ProcessWatch {
+    handle: Owned<HANDLE>,
+    pid: u32,
+}
+
+// SAFETY: a process handle is a kernel handle; waiting on it and closing it
+// are valid from any thread. The watch is created on the thread that
+// requests a capture and moved, never shared, to the audio thread.
+unsafe impl Send for ProcessWatch {}
 
 impl ProcessWatch {
+    /// Opens the process. Fails if no process has this id (it never
+    /// existed or has exited and been cleaned up) or it may not be opened.
     pub fn open(pid: u32) -> Result<Self, Error> {
         // SAFETY: SYNCHRONIZE access only; the handle is owned and closed by
         // `Owned`.
         let h = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }.ctx("OpenProcess")?;
-        // SAFETY: `h` is a fresh, valid handle we own exclusively.
-        Ok(Self(unsafe { Owned::new(h) }))
+        Ok(Self {
+            // SAFETY: `h` is a fresh, valid handle we own exclusively.
+            handle: unsafe { Owned::new(h) },
+            pid,
+        })
+    }
+
+    /// The id the watch was opened with.
+    #[must_use]
+    pub fn pid(&self) -> u32 {
+        self.pid
     }
 
     #[must_use]
     pub fn has_exited(&self) -> bool {
         // SAFETY: the handle is valid for the lifetime of `self`.
-        unsafe { WaitForSingleObject(*self.0, 0) == WAIT_OBJECT_0 }
+        unsafe { WaitForSingleObject(*self.handle, 0) == WAIT_OBJECT_0 }
     }
 }
 

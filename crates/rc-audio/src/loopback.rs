@@ -2,11 +2,11 @@
 //! for a process tree, and classic loopback of the default render endpoint.
 
 use std::mem::ManuallyDrop;
-use std::sync::Mutex;
 use std::sync::mpsc::{SyncSender, sync_channel};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Foundation::{HANDLE, PROPERTYKEY};
 use windows::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY, AUDCLNT_BUFFERFLAGS_SILENT,
     AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR, AUDCLNT_SHAREMODE_SHARED,
@@ -14,9 +14,10 @@ use windows::Win32::Media::Audio::{
     AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
     AUDIOCLIENT_ACTIVATION_PARAMS, AUDIOCLIENT_ACTIVATION_PARAMS_0,
     AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK, AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS,
-    ActivateAudioInterfaceAsync, IActivateAudioInterfaceAsyncOperation,
-    IActivateAudioInterfaceCompletionHandler, IActivateAudioInterfaceCompletionHandler_Impl,
-    IAudioCaptureClient, IAudioClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
+    ActivateAudioInterfaceAsync, DEVICE_STATE, EDataFlow, ERole,
+    IActivateAudioInterfaceAsyncOperation, IActivateAudioInterfaceCompletionHandler,
+    IActivateAudioInterfaceCompletionHandler_Impl, IAudioCaptureClient, IAudioClient, IMMDevice,
+    IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl, MMDeviceEnumerator,
     PROCESS_LOOPBACK_MODE, PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
     PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE, VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
     WAVEFORMATEX, eConsole, eRender,
@@ -26,10 +27,10 @@ use windows::Win32::System::Com::StructuredStorage::{
 };
 use windows::Win32::System::Com::{BLOB, CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::System::Variant::VT_BLOB;
-use windows::core::{HRESULT, IUnknown, Interface, Owned, Ref, implement};
+use windows::core::{HRESULT, IUnknown, Interface, Owned, PCWSTR, Ref, implement};
 
 use crate::error::{Context, Error};
-use crate::sys::{create_event, qpc_now_ticks};
+use crate::sys::{WakeSignal, create_event, qpc_now_ticks};
 
 /// Which processes a loopback client hears.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -197,6 +198,120 @@ fn default_render_device() -> Result<(IMMDevice, String), Error> {
     }
 }
 
+#[implement(IMMNotificationClient)]
+struct EndpointListener {
+    signal: Arc<WakeSignal>,
+}
+
+impl IMMNotificationClient_Impl for EndpointListener_Impl {
+    fn OnDeviceStateChanged(
+        &self,
+        _id: &PCWSTR,
+        _state: DEVICE_STATE,
+    ) -> windows::core::Result<()> {
+        // A device was plugged in, enabled or removed: the default may have
+        // appeared or gone.
+        self.signal.raise();
+        Ok(())
+    }
+
+    fn OnDeviceAdded(&self, _id: &PCWSTR) -> windows::core::Result<()> {
+        self.signal.raise();
+        Ok(())
+    }
+
+    fn OnDeviceRemoved(&self, _id: &PCWSTR) -> windows::core::Result<()> {
+        self.signal.raise();
+        Ok(())
+    }
+
+    fn OnDefaultDeviceChanged(
+        &self,
+        flow: EDataFlow,
+        role: ERole,
+        _id: &PCWSTR,
+    ) -> windows::core::Result<()> {
+        if flow == eRender && role == eConsole {
+            self.signal.raise();
+        }
+        Ok(())
+    }
+
+    fn OnPropertyValueChanged(
+        &self,
+        _id: &PCWSTR,
+        _key: &PROPERTYKEY,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+}
+
+/// Tells the capture thread at once when the default render endpoint may
+/// have changed, instead of it finding out by polling.
+///
+/// The system calls the listener on one of its own threads; the listener
+/// only raises a [`WakeSignal`], which the capture thread waits on. COM must
+/// be initialised on the thread that creates and drops the watch.
+#[derive(Debug)]
+pub struct DefaultDeviceWatch {
+    enumerator: IMMDeviceEnumerator,
+    listener: IMMNotificationClient,
+    signal: Arc<WakeSignal>,
+}
+
+impl DefaultDeviceWatch {
+    pub fn new() -> Result<Self, Error> {
+        let signal = Arc::new(WakeSignal::new()?);
+        let listener: IMMNotificationClient = EndpointListener {
+            signal: Arc::clone(&signal),
+        }
+        .into();
+        // SAFETY: plain COM calls; COM is initialised on this thread
+        // (documented requirement). The enumerator holds its own reference
+        // to the listener until it is unregistered in Drop.
+        let enumerator = unsafe {
+            let enumerator: IMMDeviceEnumerator =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                    .ctx("MMDeviceEnumerator")?;
+            enumerator
+                .RegisterEndpointNotificationCallback(&listener)
+                .ctx("RegisterEndpointNotificationCallback")?;
+            enumerator
+        };
+        Ok(Self {
+            enumerator,
+            listener,
+            signal,
+        })
+    }
+
+    /// Signalled when the default render endpoint may have changed.
+    #[must_use]
+    pub fn event(&self) -> HANDLE {
+        self.signal.event()
+    }
+
+    /// Whether a change was reported since the last call.
+    #[must_use]
+    pub fn take_changed(&self) -> bool {
+        self.signal.take()
+    }
+}
+
+impl Drop for DefaultDeviceWatch {
+    fn drop(&mut self) {
+        // SAFETY: unregisters the listener registered in `new`; after this
+        // returns the system makes no further calls into it.
+        let result = unsafe {
+            self.enumerator
+                .UnregisterEndpointNotificationCallback(&self.listener)
+        };
+        if let Err(e) = result {
+            tracing::warn!("UnregisterEndpointNotificationCallback failed: {e}");
+        }
+    }
+}
+
 /// A running loopback capture client. COM must be initialised on the
 /// thread that creates and uses it.
 #[derive(Debug)]
@@ -208,9 +323,36 @@ pub struct LoopbackCapture {
     device_id: Option<String>,
 }
 
+/// A loopback capture client that is set up but not yet running.
+///
+/// The moment a process-loopback capture is started decides where its
+/// 10 ms packet clock ticks relative to the audio engine's, and with that
+/// where its audio sits relative to its timestamps (see the pipeline's
+/// slot module). Setting up takes a few milliseconds of varying length;
+/// [`PreparedCapture::start`] does not, so the caller can choose the
+/// moment.
+#[derive(Debug)]
+pub struct PreparedCapture(LoopbackCapture);
+
+impl PreparedCapture {
+    /// Starts the capture.
+    pub fn start(self) -> Result<LoopbackCapture, Error> {
+        // SAFETY: plain COM call on an initialised client.
+        unsafe { self.0.client.Start() }.ctx("IAudioClient::Start")?;
+        tracing::debug!(target = ?self.0.target, "loopback capture started");
+        Ok(self.0)
+    }
+}
+
 impl LoopbackCapture {
     /// Activates, initialises and starts a capture of `target`.
     pub fn start(target: CaptureTarget) -> Result<Self, Error> {
+        Self::prepare(target)?.start()
+    }
+
+    /// Activates and initialises a capture of `target` without starting
+    /// it.
+    pub fn prepare(target: CaptureTarget) -> Result<PreparedCapture, Error> {
         let (client, device_id) = match &target {
             CaptureTarget::Process { pid, mode } => (activate(*pid, *mode)?, None),
             CaptureTarget::DefaultRenderEndpoint => {
@@ -255,16 +397,13 @@ impl LoopbackCapture {
             // SAFETY: the client was initialised above; GetService returns an
             // owned interface pointer.
             unsafe { client.GetService() }.ctx("GetService(IAudioCaptureClient)")?;
-        // SAFETY: plain COM call on an initialised client.
-        unsafe { client.Start() }.ctx("IAudioClient::Start")?;
-        tracing::debug!(?target, "loopback capture started");
-        Ok(Self {
+        Ok(PreparedCapture(Self {
             client,
             capture,
             event,
             target,
             device_id,
-        })
+        }))
     }
 
     /// The event the engine signals when data is ready.
