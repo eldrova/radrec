@@ -172,9 +172,13 @@ impl SampleData {
 /// tile list OBUs are removed, every other OBU is kept in order, and an OBU
 /// without a size field (only possible as the last OBU of a buffer) gets one.
 ///
+/// A temporal unit that holds nothing to store (only a temporal delimiter,
+/// or no bytes at all) is `Ok(None)`: it carries no frame, so leaving it out
+/// loses nothing and breaks no reference.
+///
 /// # Errors
-/// [`Error::Av1`] if the OBU structure is broken or nothing is left.
-pub(crate) fn convert_sample(data: &[u8]) -> Result<SampleData, Error> {
+/// [`Error::Av1`] if the OBU structure is broken.
+pub(crate) fn convert_temporal_unit(data: &[u8]) -> Result<Option<SampleData>, Error> {
     let mut kept: Option<Range<usize>> = None;
     let mut contiguous = true;
     let mut needs_rewrite = false;
@@ -196,9 +200,11 @@ pub(crate) fn convert_sample(data: &[u8]) -> Result<SampleData, Error> {
             }
         };
     }
-    let range = kept.ok_or(Error::Av1("temporal unit contains no frame data"))?;
+    let Some(range) = kept else {
+        return Ok(None);
+    };
     if contiguous && !needs_rewrite {
-        return Ok(SampleData::Range(range));
+        return Ok(Some(SampleData::Range(range)));
     }
     let mut out = Vec::with_capacity(data.len() + 8);
     for obu in obus(data) {
@@ -208,7 +214,40 @@ pub(crate) fn convert_sample(data: &[u8]) -> Result<SampleData, Error> {
         }
         write_obu_with_size(&mut out, &obu);
     }
-    Ok(SampleData::Owned(out))
+    Ok(Some(SampleData::Owned(out)))
+}
+
+/// Whether `data` has the shape of a sample this crate wrote: a whole number
+/// of OBUs, each with a size field and a type that belongs in a sample, and
+/// at least one of them carrying a frame. Used to tell a fragment that
+/// reached the disk from one whose bytes were lost in a power cut (those
+/// read back as zeros, and a zero byte is not a valid start of such an OBU).
+pub(crate) fn is_stored_sample(data: &[u8]) -> bool {
+    const OBU_FRAME_HEADER: u8 = 3;
+    const OBU_TILE_GROUP: u8 = 4;
+    const OBU_METADATA: u8 = 5;
+    const OBU_FRAME: u8 = 6;
+    const OBU_REDUNDANT_FRAME_HEADER: u8 = 7;
+    const OBU_PADDING: u8 = 15;
+    let mut has_frame = false;
+    for obu in obus(data) {
+        let Ok(obu) = obu else {
+            return false;
+        };
+        if !obu.has_size_field {
+            return false;
+        }
+        match obu.obu_type {
+            OBU_FRAME | OBU_FRAME_HEADER => has_frame = true,
+            OBU_SEQUENCE_HEADER
+            | OBU_TILE_GROUP
+            | OBU_METADATA
+            | OBU_REDUNDANT_FRAME_HEADER
+            | OBU_PADDING => {}
+            _ => return false,
+        }
+    }
+    has_frame
 }
 
 /// The fields of an AV1 sequence header that the container needs.
@@ -467,6 +506,11 @@ mod tests {
 
     // Sequence header from libaom (Main profile, 8-bit 4:2:0, level 4.0),
     // preceded by a temporal delimiter.
+    /// A temporal unit that must hold a frame.
+    fn convert_sample(data: &[u8]) -> Result<SampleData, Error> {
+        convert_temporal_unit(data)?.ok_or(Error::Av1("temporal unit contains no frame data"))
+    }
+
     fn obu(obu_type: u8, payload: &[u8]) -> Vec<u8> {
         let mut v = vec![(obu_type << 3) | 0x02];
         write_leb128(&mut v, payload.len() as u64);
@@ -535,6 +579,37 @@ mod tests {
         assert!(convert_sample(&[0x80]).is_err()); // forbidden bit
         assert!(convert_sample(&obu(OBU_TEMPORAL_DELIMITER, &[])).is_err()); // empty
         assert!(convert_sample(&[]).is_err());
+    }
+
+    #[test]
+    fn empty_temporal_unit_is_not_an_error_for_the_recorder() {
+        let td = obu(OBU_TEMPORAL_DELIMITER, &[]);
+        assert_eq!(convert_temporal_unit(&td).unwrap(), None);
+        assert_eq!(convert_temporal_unit(&[]).unwrap(), None);
+        assert!(convert_temporal_unit(&[0x32, 0x05, 1, 2]).is_err());
+        let frame = obu(6, &[1, 2, 3]);
+        assert!(convert_temporal_unit(&frame).unwrap().is_some());
+    }
+
+    #[test]
+    fn stored_sample_shape() {
+        let key = [obu(OBU_SEQUENCE_HEADER, &[7, 7]), obu(6, &[1, 2, 0, 0])].concat();
+        assert!(is_stored_sample(&key));
+        assert!(is_stored_sample(&obu(6, &[9; 300])));
+        assert!(is_stored_sample(&[obu(3, &[1]), obu(4, &[2, 3])].concat()));
+        // Zeros where the data should be (lost in a power cut).
+        assert!(!is_stored_sample(&[0u8; 64]));
+        assert!(!is_stored_sample(&[]));
+        // A frame followed by zeros.
+        let mut torn = obu(6, &[1, 2, 3]);
+        torn.extend_from_slice(&[0u8; 16]);
+        assert!(!is_stored_sample(&torn));
+        // Truncated payload, a temporal delimiter, no frame at all.
+        assert!(!is_stored_sample(&[0x32, 0x05, 1, 2]));
+        assert!(!is_stored_sample(
+            &[obu(OBU_TEMPORAL_DELIMITER, &[]), obu(6, &[1])].concat()
+        ));
+        assert!(!is_stored_sample(&obu(OBU_SEQUENCE_HEADER, &[7, 7])));
     }
 
     #[test]

@@ -17,7 +17,7 @@ use crate::mp4read;
 
 const FRAMES: i64 = 4_200; // 70 s, about 4.4 GB
 
-fn padded_gop(stream: &Stream) -> Vec<Arc<[u8]>> {
+pub fn padded_gop(stream: &Stream) -> Vec<Arc<[u8]>> {
     stream.video_packets[..90]
         .iter()
         .map(|p| {
@@ -111,9 +111,10 @@ fn check_large(path: &std::path::Path, video: &[Packet], audio: &[Packet]) {
     let last = a_samples.len() - 1;
     for i in [0, 1, last / 2, last] {
         let (offset, size) = a_samples[i];
-        // Video starts at 0, so audio is kept from packet 0 (the priming).
+        // Video starts at 0 and the encoder primes with one frame, so the
+        // first packet stored is packet 1: the one with the first sound.
         let got = mp4read::read_at(path, offset, size);
-        assert!(got == audio[i].data.to_vec(), "audio sample {i}");
+        assert!(got == audio[i + 1].data.to_vec(), "audio sample {i}");
     }
     let pr = probe(path);
     let vs = pr.stream("video");
@@ -137,7 +138,7 @@ fn large_recording_over_4gb() {
     require_ffmpeg!();
     let stream = alignment_stream();
     let (video, audio) = packets(&stream);
-    let path = out_dir("large").join("recording_4g.mp4");
+    let path = crate::players::fresh("large", "recording_4g.mp4");
     let writer = RecordingWriter::create(
         &path,
         stream.video.clone(),
@@ -160,6 +161,36 @@ fn large_recording_over_4gb() {
     }
     let summary = writer.finish().unwrap();
     println!("{summary:?}");
+    check_large(&path, &video, &audio);
+
+    // Take the finish back (placeholder restored, index cut off): the file
+    // is what a crash would have left. Recovery must rebuild the same index,
+    // with 64-bit offsets.
+    let top = mp4read::read(&path).top;
+    assert_eq!(top[2].kind, "moov");
+    {
+        use std::io::{Seek, SeekFrom, Write};
+        let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.seek(SeekFrom::Start(top[1].offset)).unwrap();
+        file.write_all(&[0, 0, 0, 16, b'f', b'r', b'e', b'e', 0, 0, 0, 0, 0, 0, 0, 0])
+            .unwrap();
+        file.set_len(top[2].offset).unwrap();
+    }
+    assert_eq!(
+        rc_mux::inspect_recording(&path).unwrap(),
+        rc_mux::RecordingFile::Unfinished
+    );
+    let started = std::time::Instant::now();
+    let recovered = rc_mux::recover(&path).unwrap();
+    println!("recovered in {:?}: {recovered:?}", started.elapsed());
+    let rc_mux::Recovery::Recovered(recovered) = recovered else {
+        unreachable!();
+    };
+    assert_eq!(recovered.video_frames, summary.video_frames);
+    assert_eq!(recovered.audio_frames, summary.audio_frames);
+    assert_eq!(recovered.bytes, summary.bytes);
+    assert_eq!(recovered.duration, summary.duration);
+    assert_eq!(recovered.discarded_bytes, 0);
     check_large(&path, &video, &audio);
     std::fs::remove_file(&path).unwrap();
 }

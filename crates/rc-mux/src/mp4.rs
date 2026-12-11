@@ -58,6 +58,76 @@ impl TrackIndex {
     pub(crate) fn sample_count(&self) -> usize {
         self.sizes.len()
     }
+
+    /// Start time of every sample, counted from the first one, and the total
+    /// at the end: `sample_count() + 1` values.
+    pub(crate) fn sample_times(&self) -> impl Iterator<Item = u64> + '_ {
+        let mut time = 0u64;
+        std::iter::once(0).chain(
+            self.durations
+                .iter()
+                .flat_map(|(count, delta)| std::iter::repeat_n(*delta, usize_of(*count)))
+                .map(move |delta| {
+                    time += u64::from(delta);
+                    time
+                }),
+        )
+    }
+
+    /// Forgets every sample after the first `samples`. The sample data stays
+    /// where it is in the file; it is simply no longer referenced.
+    pub(crate) fn truncate(&mut self, samples: usize) {
+        if samples >= self.sizes.len() {
+            return;
+        }
+        self.sizes.truncate(samples);
+        self.sync.retain(|s| usize_of(*s) <= samples);
+
+        let mut left = samples;
+        let mut total = 0u64;
+        let mut runs = 0usize;
+        for (count, delta) in &mut self.durations {
+            if left == 0 {
+                break;
+            }
+            let take = usize_of(*count).min(left);
+            *count = u32::try_from(take).unwrap_or(u32::MAX);
+            total += u64::from(*count) * u64::from(*delta);
+            left -= take;
+            runs += 1;
+        }
+        self.durations.truncate(runs);
+        self.total_duration = total;
+
+        let mut left = samples;
+        let mut chunks = 0usize;
+        for (_, count) in &mut self.chunks {
+            if left == 0 {
+                break;
+            }
+            let take = usize_of(*count).min(left);
+            *count = u32::try_from(take).unwrap_or(u32::MAX);
+            left -= take;
+            chunks += 1;
+        }
+        self.chunks.truncate(chunks);
+    }
+}
+
+fn usize_of(v: u32) -> usize {
+    usize::try_from(v).unwrap_or(usize::MAX)
+}
+
+/// `ftyp` compatible brands of a clip (`ftyp`, `moov`, `mdat`).
+pub(crate) const CLIP_BRANDS: [&[u8; 4]; 4] = [b"isom", b"iso2", b"av01", b"mp41"];
+/// `ftyp` compatible brands of a recording (fragments while recording).
+pub(crate) const RECORDING_BRANDS: [&[u8; 4]; 5] = [b"isom", b"iso6", b"iso2", b"av01", b"mp41"];
+
+/// The exact `ftyp` box this crate writes for `brands`.
+pub(crate) fn ftyp_bytes(brands: &[&[u8; 4]]) -> Result<Vec<u8>, Error> {
+    let mut b = BoxBuf::new();
+    write_ftyp(&mut b, brands)?;
+    Ok(b.as_slice().to_vec())
 }
 
 /// One edit list entry. `media_time == -1` is an empty edit.
@@ -532,4 +602,71 @@ pub(crate) fn write_moof_and_mdat_header(
         b.patch_u32(pos, offset)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn index() -> TrackIndex {
+        let mut t = TrackIndex::default();
+        // Three chunks of 4, 3 and 5 samples; sample 6 lasts twice as long.
+        let mut n = 0u32;
+        for (offset, count) in [(100u64, 4u32), (1_000, 3), (5_000, 5)] {
+            t.push_chunk(offset, count);
+            for _ in 0..count {
+                n += 1;
+                let sync = if n % 5 == 1 {
+                    SyncPoint::Yes
+                } else {
+                    SyncPoint::No
+                };
+                t.push_sample(10 + n, if n == 6 { 2_000 } else { 1_000 }, sync)
+                    .unwrap();
+            }
+        }
+        t
+    }
+
+    #[test]
+    fn sample_times_follow_the_durations() {
+        let t = index();
+        let times: Vec<u64> = t.sample_times().collect();
+        assert_eq!(times.len(), 13);
+        assert_eq!(&times[..8], [0, 1000, 2000, 3000, 4000, 5000, 7000, 8000]);
+        assert_eq!(times[12], t.total_duration);
+        assert_eq!(t.total_duration, 13_000);
+    }
+
+    #[test]
+    fn truncate_keeps_a_consistent_prefix() {
+        for keep in 0..=13 {
+            let full = index();
+            let mut t = full.clone();
+            t.truncate(keep);
+            let kept = keep.min(12);
+            assert_eq!(t.sample_count(), kept);
+            assert_eq!(t.sizes[..], full.sizes[..kept]);
+            let per_chunk: usize = t.chunks.iter().map(|c| c.1 as usize).sum();
+            assert_eq!(per_chunk, kept);
+            assert!(t.chunks.iter().all(|c| c.1 > 0));
+            let from_runs: usize = t.durations.iter().map(|d| d.0 as usize).sum();
+            assert_eq!(from_runs, kept);
+            assert_eq!(
+                t.total_duration,
+                full.sample_times().nth(kept).unwrap(),
+                "keep {keep}"
+            );
+            assert_eq!(t.sample_times().count(), kept + 1);
+            let sync: Vec<u32> = [1u32, 6, 11]
+                .into_iter()
+                .filter(|s| *s as usize <= kept)
+                .collect();
+            assert_eq!(t.sync, sync);
+        }
+        let mut t = index();
+        t.truncate(5);
+        assert_eq!(t.chunks, vec![(100, 4), (1_000, 1)]);
+        assert_eq!(t.durations, vec![(5, 1_000)]);
+    }
 }

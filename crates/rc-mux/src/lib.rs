@@ -7,6 +7,10 @@
 //!   fragmented MP4 while recording (crash-safe: every fragment is complete
 //!   on disk once written) and becomes a regular MP4 with a full index when
 //!   finished cleanly. See [`recording`](RecordingWriter) for the layout.
+//! * [`recover`]: turns a recording that was never finished (crash, power
+//!   cut, full disk) into a regular MP4, and [`inspect_recording`] tells such
+//!   a file from a finished one. [`sweep_partial_clips`] deals with clips a
+//!   killed process left half written.
 //!
 //! # Tracks
 //!
@@ -20,12 +24,32 @@
 //!
 //! # Timing
 //!
-//! The first video frame is presented at time zero. The audio track's edit
-//! list starts at the decoded audio sample that sounds with that frame
-//! (timeline position of the frame plus `encoder_delay`), so encoder priming
-//! and the lead-in of the first packets are skipped sample-accurately; one
-//! extra AAC packet before that point is stored as decoder pre-roll. The
-//! audio edit ends with the video.
+//! The first video frame is presented at time zero. A frame the encoder
+//! dropped leaves no sample; the frame before it lasts until the next one.
+//!
+//! The audio track starts with the packet that contains the sound of the
+//! first video frame (timeline position of the frame plus `encoder_delay`),
+//! and its edit list starts the presentation at exactly that sample, so
+//! readers that honour edit lists are sample-accurate. Readers that ignore
+//! them (Media Foundation, and so the built-in Windows players) play the
+//! audio late by the part of that first packet that lies before the frame:
+//! under one audio frame (21.3 ms at 48 kHz), 10.7 ms on average.
+//!
+//! Where audio is missing (it starts after the video, or the audio stage
+//! was restarted in the middle) the hole is filled with silent AAC frames,
+//! so no reader can collapse it and shift the sound that follows. The audio
+//! edit ends with the video.
+//!
+//! # Ending at a chosen instant
+//!
+//! Audio reaches the writers about 150 ms after the video of the same
+//! instant. The writers do not wait for it: a clip or recording contains the
+//! audio it was given, and the audio track is simply shorter than the video
+//! if it was cut off early. To end both tracks at the same instant the
+//! caller waits until audio up to that instant has been pushed, then takes
+//! the snapshot (`rc-replay`: `snapshot_until`) or calls
+//! [`RecordingWriter::finish_at`], which leave out the video that arrived
+//! in the meantime.
 
 mod aac;
 mod av1;
@@ -33,15 +57,22 @@ mod boxes;
 mod clip;
 mod mp4;
 mod recording;
+mod recovery;
 mod timing;
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 use rc_core::{Track, VideoCodec, VideoTrackConfig};
 
-pub use clip::{ClipAudio, ClipSummary, write_clip, write_clip_file};
+pub use clip::{ClipAudio, ClipSummary, clip_part_path, write_clip, write_clip_file};
 pub use recording::{
-    RecordingOptions, RecordingState, RecordingStats, RecordingSummary, RecordingWriter,
+    FinishOptions, MAX_GAP, RecordingEnd, RecordingOptions, RecordingState, RecordingStats,
+    RecordingSummary, RecordingWriter,
+};
+pub use recovery::{
+    PartialClips, RecordingFile, RecoveredRecording, Recovery, inspect_recording, recover,
+    sweep_partial_clips,
 };
 
 /// Errors from the MP4 writers.
@@ -71,6 +102,40 @@ pub enum Error {
     WriterPanicked,
     #[error("internal error: {0}")]
     Internal(&'static str),
+    /// The video timeline restarted or jumped (see [`MAX_GAP`]): what follows
+    /// cannot go into the same file. The recording accepts nothing more;
+    /// finish it and start a new one.
+    #[error("the video timeline restarted or jumped; this recording cannot continue")]
+    Discontinuity,
+    /// The clip was written completely and synced, but another program kept
+    /// the temporary file open and it could not be given its final name.
+    /// Nothing is lost: the whole clip is at `part`. Rename it later (or let
+    /// [`sweep_partial_clips`] do it at the next start).
+    #[error("the clip is complete at {} but could not be renamed to {}: {source}", part.display(), path.display())]
+    ClipNotRenamed {
+        /// Where the complete clip is now.
+        part: PathBuf,
+        /// The name it was meant to get.
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    /// The recording's final index could not be written. The file is intact
+    /// up to its last complete fragment and plays in most players as it is;
+    /// [`recover`] finishes it once the cause (usually a full disk) is gone.
+    #[error("the recording at {} could not be finalised: {source}", path.display())]
+    Unfinalized {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    /// [`RecordingWriter::finish_with`] gave up waiting for the disk. The
+    /// writer thread keeps going and finishes the file if the disk comes
+    /// back; if it does not, [`recover`] finishes it later.
+    #[error("the recording was not finished within the time allowed (the disk is not responding)")]
+    FinishTimeout,
+    /// [`recover`] was given a file this crate's recording writer did not
+    /// write, or one too damaged to tell. The file was not changed.
+    #[error("not a recording written by this application: {0}")]
+    NotARecording(&'static str),
 }
 
 /// Validates the video config and parses its sequence header.
