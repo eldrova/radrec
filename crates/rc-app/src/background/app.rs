@@ -4,6 +4,7 @@
 use std::path::PathBuf;
 use std::process::Child;
 use std::sync::mpsc::Receiver;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -20,7 +21,7 @@ use crate::sound::Cue;
 
 use super::hotkeys::{Action, Hotkeys};
 use super::menu::{self, MenuModel};
-use super::status::{Status, duration_text};
+use super::status::{CLIP_WITHOUT_PICTURE, RECORDING_WITHOUT_PICTURE, Status, duration_text};
 use super::tray::Tray;
 use super::{Event, WM_APP_FOLDER_FAILED, folder, quit, with_engine};
 
@@ -28,6 +29,9 @@ const NIN_SELECT: u32 = WM_USER;
 const NIN_KEYSELECT: u32 = WM_USER + 1;
 /// `AllowSetForegroundWindow` argument meaning "any process".
 const ASFW_ANY: u32 = u32::MAX;
+/// Most time between a clip's key press and the event that it was saved, for telling whether
+/// the game's picture was missing from it.
+const CLIP_EVENT_DELAY: Duration = Duration::from_secs(3);
 
 pub struct App {
     pub hwnd: HWND,
@@ -108,6 +112,13 @@ impl App {
             tracing::info!(?event, "engine event");
             match event {
                 EngineEvent::StateChanged(state) => {
+                    if let Some(notice) =
+                        self.status
+                            .picture
+                            .update(&self.status.engine, &state, Instant::now())
+                    {
+                        self.tray.notify(paths::PRODUCT_NAME, notice);
+                    }
                     let was = self.status.engine.recording;
                     if was != state.recording && self.config.feedback_sounds {
                         let cue = match state.recording {
@@ -128,13 +139,33 @@ impl App {
                     }
                     self.status.engine = state;
                 }
-                EngineEvent::ClipSaved { .. } => {
+                EngineEvent::ClipSaved { duration, .. } => {
+                    // The clip ended at the key press, a moment before this event.
+                    let missing = self
+                        .status
+                        .picture
+                        .missing_in_last(duration + CLIP_EVENT_DELAY, Instant::now());
                     if self.config.feedback_sounds {
-                        feedback::give(Cue::ClipSaved, self.status.engine.audio);
+                        let cue = if missing {
+                            Cue::ClipSavedWithoutPicture
+                        } else {
+                            Cue::ClipSaved
+                        };
+                        feedback::give(cue, self.status.engine.audio);
+                    }
+                    if missing {
+                        self.tray.notify(paths::PRODUCT_NAME, CLIP_WITHOUT_PICTURE);
                     }
                     self.clear_operation_error();
                 }
-                EngineEvent::RecordingFinished { .. } => self.clear_operation_error(),
+                EngineEvent::RecordingFinished { .. } => {
+                    if self.status.picture.missing_in_recording() {
+                        self.tray
+                            .notify(paths::PRODUCT_NAME, RECORDING_WITHOUT_PICTURE);
+                    }
+                    self.status.picture.recording_finished();
+                    self.clear_operation_error();
+                }
                 EngineEvent::Error { message, severity } => {
                     self.tray.notify(paths::PRODUCT_NAME, &message);
                     self.status.last_error = Some((message, severity));
@@ -174,7 +205,9 @@ impl App {
     }
 
     fn menu_model(&self) -> MenuModel {
-        let mut status_lines = vec![self.status.state_line(), self.status.source_line()];
+        let mut status_lines = vec![self.status.state_line()];
+        status_lines.extend(self.status.picture_line().map(str::to_owned));
+        status_lines.push(self.status.source_line());
         status_lines.extend(self.status.problem_line().map(str::to_owned));
         let hk = |a| {
             self.hotkeys

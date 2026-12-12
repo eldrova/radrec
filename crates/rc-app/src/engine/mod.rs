@@ -48,6 +48,7 @@ pub mod quality;
 pub mod real;
 pub mod recording;
 pub mod router;
+pub mod sight;
 pub mod stages;
 #[cfg(feature = "diagnostics")]
 pub mod stub;
@@ -145,12 +146,24 @@ pub enum AudioCapture {
     Unavailable,
 }
 
+/// Whether the recorded picture shows the detected game (see [`sight`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Picture {
+    /// The game's picture is recorded, or no game is in front.
+    #[default]
+    Seen,
+    /// The game is in front and rendering, but the screen capture does not receive its
+    /// picture: recordings show a frozen image (the sound is fine).
+    GameHidden,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineState {
     pub replay: ReplayState,
     pub recording: RecordingState,
     pub source: AudioSource,
     pub audio: AudioCapture,
+    pub picture: Picture,
 }
 
 impl EngineState {
@@ -160,6 +173,7 @@ impl EngineState {
             recording: RecordingState::Idle,
             source: AudioSource::Desktop,
             audio: AudioCapture::System,
+            picture: Picture::Seen,
         }
     }
 }

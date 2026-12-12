@@ -347,6 +347,7 @@ pub fn run(exe: PathBuf) -> anyhow::Result<()> {
             replay_seconds: 0,
             last_error: None,
             hotkey_problems: Vec::new(),
+            picture: status::PictureHistory::default(),
         },
         settings_child: None,
     };

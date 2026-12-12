@@ -243,6 +243,7 @@ impl Worker {
             if let Err(error) = self.inject(capture) {
                 return LoopEnd::Broken(error);
             }
+            capture.watch_updates(self.shared.watch());
             let wanted = self.shared.wanted();
             if wanted != *settings
                 && let Err(error) =

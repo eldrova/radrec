@@ -50,6 +50,7 @@ fn forced() -> Option<Signal> {
 fn notice_text(cue: Cue) -> &'static str {
     match cue {
         Cue::ClipSaved => "Klip kaydedildi",
+        Cue::ClipSavedWithoutPicture => "Klip kaydedildi, oyun görüntüsü yok",
         Cue::RecordingStarted => "Kayıt başladı",
         Cue::RecordingStopped => "Kayıt durdu",
     }
@@ -85,7 +86,12 @@ mod tests {
 
     #[test]
     fn every_cue_has_a_notice_text() {
-        for cue in [Cue::ClipSaved, Cue::RecordingStarted, Cue::RecordingStopped] {
+        for cue in [
+            Cue::ClipSaved,
+            Cue::ClipSavedWithoutPicture,
+            Cue::RecordingStarted,
+            Cue::RecordingStopped,
+        ] {
             assert!(!notice_text(cue).is_empty());
         }
     }

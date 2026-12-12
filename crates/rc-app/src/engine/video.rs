@@ -47,7 +47,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use rc_amf::EncoderStats;
-use rc_capture::{CursorCapture, qpc_ticks};
+use rc_capture::{CursorCapture, UpdateWatch, qpc_ticks};
 
 use self::worker::Worker;
 use super::gpu_priority;
@@ -159,6 +159,8 @@ struct Shared {
     stop: AtomicBool,
     /// The settings the controller wants, packed ([`VideoSettings::pack`]).
     wanted: AtomicU32,
+    /// Whether the capture counts whole-picture updates ([`VideoHandle::watch_updates`]).
+    watch: AtomicBool,
     /// QPC time of the thread's last sign of life.
     alive_at: AtomicI64,
     up: AtomicBool,
@@ -184,6 +186,14 @@ impl Shared {
 
     fn wanted(&self) -> VideoSettings {
         VideoSettings::unpack(self.wanted.load(Ordering::Acquire))
+    }
+
+    fn watch(&self) -> UpdateWatch {
+        if self.watch.load(Ordering::Relaxed) {
+            UpdateWatch::On
+        } else {
+            UpdateWatch::Off
+        }
     }
 }
 
@@ -214,6 +224,7 @@ impl VideoHandle {
         let shared = Arc::new(Shared {
             stop: AtomicBool::new(false),
             wanted: AtomicU32::new(settings.pack()),
+            watch: AtomicBool::new(false),
             alive_at: AtomicI64::new(qpc_ticks()),
             up: AtomicBool::new(false),
             failures: AtomicU32::new(0),
@@ -265,6 +276,14 @@ impl VideoHandle {
     /// running). Takes effect on the next frame, or when the stage is next up.
     pub fn set(&self, settings: VideoSettings) {
         self.shared.wanted.store(settings.pack(), Ordering::Release);
+    }
+
+    /// Starts or stops counting whole-picture updates in the capture statistics
+    /// ([`rc_capture::Stats::whole_updates`]). Takes effect on the next frame.
+    pub fn watch_updates(&self, watch: UpdateWatch) {
+        self.shared
+            .watch
+            .store(watch == UpdateWatch::On, Ordering::Relaxed);
     }
 
     #[cfg(feature = "diagnostics")]

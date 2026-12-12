@@ -11,7 +11,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::mpsc::SyncSender;
 use std::time::{Duration, Instant};
 
-use rc_capture::qpc_ticks;
+use rc_capture::{UpdateWatch, qpc_ticks};
 use rc_detect::{Detector, DetectorConfig};
 
 use super::policy::{self, Backoff};
@@ -44,6 +44,8 @@ pub struct VideoStage {
     router: Arc<Router>,
     results: SyncSender<Msg>,
     settings: VideoSettings,
+    /// What [`VideoStage::watch_updates`] last asked for; a new thread is told too.
+    watch: UpdateWatch,
     /// The first slot no video thread of this engine has encoded; see [`VideoHandle::spawn`].
     next_slot: Arc<AtomicU64>,
     /// Video threads started so far.
@@ -89,6 +91,7 @@ impl VideoStage {
             router,
             results,
             settings,
+            watch: UpdateWatch::Off,
             next_slot,
             threads: 1,
             up_since: None,
@@ -101,6 +104,14 @@ impl VideoStage {
     pub fn set(&mut self, settings: VideoSettings) {
         self.settings = settings;
         self.handle.set(settings);
+    }
+
+    /// See [`VideoHandle::watch_updates`]; cheap, may be called on every tick.
+    pub fn watch_updates(&mut self, watch: UpdateWatch) {
+        if watch != self.watch {
+            self.watch = watch;
+            self.handle.watch_updates(watch);
+        }
     }
 
     #[cfg(feature = "diagnostics")]
@@ -143,6 +154,7 @@ impl VideoStage {
                     &self.results,
                 ) {
                     Ok(handle) => {
+                        handle.watch_updates(self.watch);
                         self.handle = handle;
                         self.threads += 1;
                         self.respawn_at = None;

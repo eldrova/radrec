@@ -343,7 +343,7 @@ fn stats_line(stats: Option<&EngineStats>) -> String {
         line,
         " uptime_s={:.1} replay={:?} audio={:?} submitted={} overloaded={} skipped_late={} \
          rebuilds={} video_gaps={} max_late_us={} holds={} pool={} slots={} converted={} \
-         repeated={} caught_up={} src_frames={} superseded={} pool_exhausted={} \
+         repeated={} caught_up={} src_frames={} whole_updates={} superseded={} pool_exhausted={} \
          session_restarts={} device_losses={} enc_packets={} enc_keys={} input_full={} \
          delayed={} input_full_wait_ms={} v_packets={} v_bytes={} a_packets={} keys={} \
          deferred={} lost_packets={} stale_audio={} gaps={} replay_ms={} replay_bytes={} \
@@ -364,6 +364,7 @@ fn stats_line(stats: Option<&EngineStats>) -> String {
         c.repeated,
         c.caught_up,
         c.source_frames,
+        c.whole_updates,
         c.source_superseded,
         c.pool_exhausted,
         c.session_restarts,
@@ -449,8 +450,8 @@ fn print_events(events: &Receiver<EngineEvent>, lines: &Lines, feedback: Feedbac
                 lines.write(
                     "EVENT",
                     &format!(
-                        "state replay={:?} recording={:?} source={:?} audio={:?}",
-                        state.replay, state.recording, state.source, state.audio
+                        "state replay={:?} recording={:?} source={:?} audio={:?} picture={:?}",
+                        state.replay, state.recording, state.source, state.audio, state.picture
                     ),
                 );
                 if state.recording != recording {

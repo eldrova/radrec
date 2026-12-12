@@ -1,11 +1,30 @@
 //! What the user should see: derived into the tray icon, tooltip and menu.
 
+use std::time::{Duration, Instant};
+
 use crate::engine::{
-    AudioCapture, AudioSource, EngineState, ErrorSeverity, RecordingState, ReplayState,
+    AudioCapture, AudioSource, EngineState, ErrorSeverity, Picture, RecordingState, ReplayState,
 };
 use crate::paths;
 
 use super::tray::TrayState;
+
+/// Tooltip and menu line while the game's picture does not reach the recording. Short: the
+/// tooltip is cut at 127 characters.
+pub const PICTURE_HIDDEN_LINE: &str = "Oyun görüntüsü kaydedilmiyor: oyunu pencere modunda açın";
+/// Notification when that starts (once per game).
+pub const PICTURE_HIDDEN_NOTICE: &str = "Oyunun görüntüsü kaydedilemiyor: oyun bu tam ekran \
+     modunda açıkken kayıtlarda yalnızca donmuş bir görüntü olur, ses normal kaydedilir. \
+     Düzeltmek için oyunun görüntü ayarlarından pencere modunu seçin (pencereli tam \
+     ekranı değil).";
+/// Notification for a clip saved while the picture was missing.
+pub const CLIP_WITHOUT_PICTURE: &str = "Klip kaydedildi, ancak oyunun görüntüsü kaydedilemedi: \
+     klipte donmuş bir görüntü var, ses doğru. Oyunu pencere modunda açın (pencereli tam \
+     ekranda değil).";
+/// Notification for a recording that was missing the picture for some of its length.
+pub const RECORDING_WITHOUT_PICTURE: &str = "Kayıt kaydedildi, ancak bir bölümünde oyunun \
+     görüntüsü kaydedilemedi (donmuş görüntü, ses doğru). Oyunu pencere modunda açın \
+     (pencereli tam ekranda değil).";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Status {
@@ -13,6 +32,81 @@ pub struct Status {
     pub replay_seconds: u32,
     pub last_error: Option<(String, ErrorSeverity)>,
     pub hotkey_problems: Vec<String>,
+    pub picture: PictureHistory,
+}
+
+/// When the game's picture was last missing, to tell clips and recordings that lack it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PictureHistory {
+    /// The game the notification was last shown for, so that leaving and re-entering the
+    /// game does not repeat it.
+    warned_for: Option<String>,
+    /// While the picture is missing: since when. Otherwise: when it was last missing.
+    missing: Option<(Instant, Option<Instant>)>,
+    /// When the running recording started.
+    recording_since: Option<Instant>,
+}
+
+impl PictureHistory {
+    /// Takes the engine's new state; returns the notification to show, if any.
+    pub fn update(
+        &mut self,
+        old: &EngineState,
+        new: &EngineState,
+        now: Instant,
+    ) -> Option<&'static str> {
+        // Kept after the recording stops: its file is reported finished later.
+        if new.recording == RecordingState::Recording && old.recording != RecordingState::Recording
+        {
+            self.recording_since = Some(now);
+        }
+        if new.source == AudioSource::Desktop {
+            self.warned_for = None;
+        }
+        match (old.picture, new.picture) {
+            (Picture::Seen, Picture::GameHidden) => {
+                self.missing = Some((now, None));
+                let game = match &new.source {
+                    AudioSource::Game { name } => Some(name.clone()),
+                    AudioSource::Desktop => None,
+                };
+                if game.is_some() && self.warned_for == game {
+                    return None;
+                }
+                self.warned_for = game;
+                Some(PICTURE_HIDDEN_NOTICE)
+            }
+            (Picture::GameHidden, Picture::Seen) => {
+                if let Some((_, end)) = &mut self.missing {
+                    *end = Some(now);
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether the picture was missing at any time since `since`.
+    pub fn missing_since(&self, since: Instant) -> bool {
+        self.missing
+            .is_some_and(|(_, end)| end.is_none_or(|end| end >= since))
+    }
+
+    /// Whether the picture was missing during the last `length` before `now` (a clip).
+    pub fn missing_in_last(&self, length: Duration, now: Instant) -> bool {
+        self.missing_since(now.checked_sub(length).unwrap_or(now))
+    }
+
+    /// Whether the picture was missing during the recording that just ended.
+    pub fn missing_in_recording(&self) -> bool {
+        self.recording_since
+            .is_some_and(|since| self.missing_since(since))
+    }
+
+    /// The recording's file is finished; forget when it started.
+    pub fn recording_finished(&mut self) {
+        self.recording_since = None;
+    }
 }
 
 impl Status {
@@ -20,6 +114,7 @@ impl Status {
         if self.last_error.is_some()
             || !self.hotkey_problems.is_empty()
             || self.engine.replay == ReplayState::Stopped
+            || self.engine.picture == Picture::GameHidden
         {
             TrayState::Error
         } else if self.engine.recording == RecordingState::Recording {
@@ -52,6 +147,10 @@ impl Status {
         }
     }
 
+    pub fn picture_line(&self) -> Option<&'static str> {
+        (self.engine.picture == Picture::GameHidden).then_some(PICTURE_HIDDEN_LINE)
+    }
+
     pub fn problem_line(&self) -> Option<&str> {
         self.last_error
             .as_ref()
@@ -61,12 +160,13 @@ impl Status {
 
     /// Tooltip text; the shell truncates it to 127 characters, so the important lines come first.
     pub fn tooltip(&self) -> String {
-        let mut tip = format!(
-            "{}\n{}\n{}",
-            paths::PRODUCT_NAME,
-            self.state_line(),
-            self.source_line()
-        );
+        let mut tip = format!("{}\n{}", paths::PRODUCT_NAME, self.state_line());
+        if let Some(picture) = self.picture_line() {
+            tip.push('\n');
+            tip.push_str(picture);
+        }
+        tip.push('\n');
+        tip.push_str(&self.source_line());
         if let Some(p) = self.problem_line() {
             tip.push('\n');
             tip.push_str(p);
@@ -97,6 +197,7 @@ mod tests {
             replay_seconds: 60,
             last_error: None,
             hotkey_problems: Vec::new(),
+            picture: PictureHistory::default(),
         }
     }
 
@@ -148,6 +249,72 @@ mod tests {
         assert_eq!(s.problem_line(), Some("Alt+F10 kısayolu kullanılamıyor."));
         s.last_error = Some(("Disk dolu.".into(), ErrorSeverity::Operation));
         assert_eq!(s.problem_line(), Some("Disk dolu."));
+    }
+
+    #[test]
+    fn a_missing_picture_is_shown_first_and_fits_the_tooltip() {
+        let mut s = status();
+        s.engine.source = AudioSource::Game {
+            name: "Cyberpunk2077.exe".into(),
+        };
+        s.engine.picture = Picture::GameHidden;
+        assert_eq!(s.tray_state(), TrayState::Error);
+        assert_eq!(
+            s.tooltip(),
+            format!(
+                "Record and Clip\nAnlık kayıt açık (son 1 dk)\n{PICTURE_HIDDEN_LINE}\nOyun: \
+                 Cyberpunk2077.exe"
+            )
+        );
+        assert!(s.tooltip().chars().count() < 128);
+        assert!(PICTURE_HIDDEN_NOTICE.chars().count() < 256);
+        assert!(CLIP_WITHOUT_PICTURE.chars().count() < 256);
+        assert!(RECORDING_WITHOUT_PICTURE.chars().count() < 256);
+    }
+
+    #[test]
+    fn the_missing_picture_is_announced_once_per_game_and_remembered() {
+        let t0 = Instant::now();
+        let s = |n: u64| t0 + Duration::from_secs(n);
+        let game = |picture| EngineState {
+            source: AudioSource::Game {
+                name: "a.exe".into(),
+            },
+            picture,
+            ..EngineState::initial()
+        };
+        let mut h = PictureHistory::default();
+        let seen = game(Picture::Seen);
+        let hidden = game(Picture::GameHidden);
+        assert!(!h.missing_in_last(Duration::from_secs(60), s(0)));
+        assert_eq!(h.update(&seen, &hidden, s(10)), Some(PICTURE_HIDDEN_NOTICE));
+        assert!(h.missing_in_last(Duration::from_secs(1), s(11)));
+        assert_eq!(h.update(&hidden, &seen, s(20)), None);
+        // A clip of the last 30 s at 40 s contains the missing part; one of 15 s does not.
+        assert!(h.missing_in_last(Duration::from_secs(30), s(40)));
+        assert!(!h.missing_in_last(Duration::from_secs(15), s(40)));
+        // Back into the same game: no second notification.
+        assert_eq!(h.update(&seen, &hidden, s(50)), None);
+        h.update(&hidden, &seen, s(55));
+        // Another game, after the desktop: announced again.
+        let desktop = EngineState::initial();
+        h.update(&seen, &desktop, s(60));
+        assert_eq!(
+            h.update(&desktop, &hidden, s(70)),
+            Some(PICTURE_HIDDEN_NOTICE)
+        );
+        // A recording that spans a missing part.
+        let mut recording = hidden.clone();
+        recording.recording = RecordingState::Recording;
+        h.update(&hidden, &recording, s(71));
+        let mut back = recording.clone();
+        back.picture = Picture::Seen;
+        h.update(&recording, &back, s(80));
+        assert!(h.missing_in_recording());
+        h.update(&back, &seen, s(90));
+        assert!(h.missing_in_recording());
+        h.recording_finished();
+        assert!(!h.missing_in_recording());
     }
 
     #[test]

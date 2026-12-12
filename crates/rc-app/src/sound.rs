@@ -14,9 +14,19 @@ use windows::core::PCWSTR;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cue {
     ClipSaved,
+    /// A clip was saved, but the game's picture was missing from it (see
+    /// [`crate::engine::Picture`]): falling notes instead of the rising "saved" pair.
+    ClipSavedWithoutPicture,
     RecordingStarted,
     RecordingStopped,
 }
+
+const ALL: [Cue; 4] = [
+    Cue::ClipSaved,
+    Cue::ClipSavedWithoutPicture,
+    Cue::RecordingStarted,
+    Cue::RecordingStopped,
+];
 
 const SAMPLE_RATE: u32 = 48_000;
 
@@ -24,6 +34,7 @@ const SAMPLE_RATE: u32 = 48_000;
 fn notes(cue: Cue) -> &'static [(f32, u32)] {
     match cue {
         Cue::ClipSaved => &[(1046.5, 60), (1568.0, 90)],
+        Cue::ClipSavedWithoutPicture => &[(659.3, 60), (523.3, 60), (392.0, 110)],
         Cue::RecordingStarted => &[(784.0, 70), (1174.7, 110)],
         Cue::RecordingStopped => &[(1174.7, 70), (784.0, 110)],
     }
@@ -68,22 +79,18 @@ pub fn synthesize(cue: Cue) -> Vec<u8> {
     wav
 }
 
-static SOUNDS: OnceLock<[Vec<u8>; 3]> = OnceLock::new();
+static SOUNDS: OnceLock<[Vec<u8>; 4]> = OnceLock::new();
 
 /// Plays a cue without blocking. The WAV buffers live in a static, as `SND_MEMORY | SND_ASYNC`
 /// requires the memory to stay valid while the sound plays.
 pub fn play(cue: Cue) {
-    let sounds = SOUNDS.get_or_init(|| {
-        [
-            synthesize(Cue::ClipSaved),
-            synthesize(Cue::RecordingStarted),
-            synthesize(Cue::RecordingStopped),
-        ]
-    });
+    // In the order of `ALL`, which the match below follows.
+    let sounds = SOUNDS.get_or_init(|| ALL.map(synthesize));
     let wav = match cue {
         Cue::ClipSaved => &sounds[0],
-        Cue::RecordingStarted => &sounds[1],
-        Cue::RecordingStopped => &sounds[2],
+        Cue::ClipSavedWithoutPicture => &sounds[1],
+        Cue::RecordingStarted => &sounds[2],
+        Cue::RecordingStopped => &sounds[3],
     };
     // SAFETY: with SND_MEMORY the "name" argument is a pointer to a complete in-memory WAV image.
     // `wav` is in a process-lifetime static, so it outlives the asynchronous playback.
@@ -105,7 +112,7 @@ mod tests {
 
     #[test]
     fn wav_header_is_consistent() {
-        for cue in [Cue::ClipSaved, Cue::RecordingStarted, Cue::RecordingStopped] {
+        for cue in ALL {
             let wav = synthesize(cue);
             assert_eq!(&wav[0..4], b"RIFF");
             let riff_len = u32::from_le_bytes(wav[4..8].try_into().unwrap());

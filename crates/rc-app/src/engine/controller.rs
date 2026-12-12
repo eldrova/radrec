@@ -44,13 +44,15 @@ use super::policy::{self, Cut, LocalTime};
 use super::real::{Host, JOBS_WAIT, Msg, next_id, reap_then};
 use super::recording::{self, Continued, Stop, StopCause};
 use super::router::{Ended, Router, RouterStats};
+use super::sight::Sight;
 use super::stages::{DetectorStage, VideoStage, VideoView};
 use super::timeline::{Timeline, ticks_to_duration};
 #[cfg(feature = "diagnostics")]
 use super::video::VideoFault;
 use super::video::{VideoSettings, VideoStats};
 use super::{
-    AudioSource, EngineEvent, EngineSettings, EngineState, RecordingState, ReplayState, sys,
+    AudioSource, EngineEvent, EngineSettings, EngineState, Picture, RecordingState, ReplayState,
+    sys,
 };
 
 /// How often the controller checks on the stages when nothing else wakes it.
@@ -134,6 +136,9 @@ pub struct Controller<'a> {
     audio: AudioStage,
     detector: DetectorStage,
     detected: rc_detect::State,
+    /// Whether the detected game's picture reaches the capture.
+    sight: Sight,
+    picture: Picture,
     /// The state the shell was last sent (once `sent`).
     state: EngineState,
     sent: bool,
@@ -192,6 +197,8 @@ impl<'a> Controller<'a> {
             audio,
             detector,
             detected: rc_detect::State::Desktop,
+            sight: Sight::default(),
+            picture: Picture::Seen,
             state: EngineState::initial(),
             sent: false,
             recording: None,
@@ -315,6 +322,7 @@ impl<'a> Controller<'a> {
         if let Some(capture) = self.audio.capture() {
             state.audio = capture;
         }
+        state.picture = self.picture;
         if !self.sent || state != self.state {
             self.sent = true;
             self.state = state.clone();
@@ -562,6 +570,16 @@ impl<'a> Controller<'a> {
             }
             self.detected = detected;
         }
+
+        let game = match &self.detected {
+            rc_detect::State::Desktop => None,
+            rc_detect::State::Game(game) => Some((game.pid, game.name.as_str())),
+        };
+        let video = &self.video;
+        self.picture = self
+            .sight
+            .tick(game, || view.up.then(|| video.stats().capture), now);
+        self.video.watch_updates(self.sight.watch());
 
         let wanted = self.wanted_source();
         self.audio.tick(wanted, self.now());
