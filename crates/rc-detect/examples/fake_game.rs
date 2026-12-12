@@ -5,7 +5,7 @@
 //! ```text
 //! fake_game [--windowed] [--load N] [--fps N] [--seconds N] [--title T]
 //!           [--audio] [--minimize-after N] [--display N] [--at X,Y]
-//!           [--size W,H] [--no-activate]
+//!           [--size W,H] [--no-activate] [--animate]
 //! fake_game --role launcher [--launcher-exits] [same options]
 //!     spawns `--role game` (window, no sound) and `--role audio` (sound,
 //!     no window) as siblings, like a launcher whose game plays sound from
@@ -15,6 +15,10 @@
 //!
 //! `--load` is the pixel-shader loop count per pixel (default 64; 0 just
 //! clears). `--fps` caps the frame rate (default: presents with vsync).
+//! `--animate` draws a moving scene instead (a flight over textured ground
+//! under clouds, with moving objects and a static bar like a game's
+//! interface): something for an encoder to work on, which the still picture
+//! of `--load` is not. `--load` is ignored then.
 //! `--at` and `--size` place the window in desktop pixels, so tests can keep
 //! it off the monitor the user is working on (`--at 2560,0 --size 2048,1152`
 //! is "fullscreen" on a second monitor there); `--no-activate` shows the
@@ -36,8 +40,9 @@ use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_SHADER_MACRO, ID3DBlob,
 };
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_CREATE_DEVICE_FLAG, D3D11_SDK_VERSION, D3D11_VIEWPORT, D3D11CreateDeviceAndSwapChain,
-    ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader, ID3D11RenderTargetView, ID3D11Texture2D,
+    D3D11_BIND_CONSTANT_BUFFER, D3D11_BUFFER_DESC, D3D11_CREATE_DEVICE_FLAG, D3D11_SDK_VERSION,
+    D3D11_USAGE_DEFAULT, D3D11_VIEWPORT, D3D11CreateDeviceAndSwapChain, ID3D11Buffer, ID3D11Device,
+    ID3D11DeviceContext, ID3D11PixelShader, ID3D11RenderTargetView, ID3D11Texture2D,
     ID3D11VertexShader,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
@@ -79,6 +84,7 @@ struct Opts {
     at: Option<(i32, i32)>,
     size: Option<(i32, i32)>,
     no_activate: bool,
+    animate: bool,
     passthrough: Vec<String>,
 }
 
@@ -102,6 +108,7 @@ fn parse() -> Opts {
         at: None,
         size: None,
         no_activate: false,
+        animate: false,
         passthrough: Vec::new(),
     };
     let mut it = std::env::args().skip(1);
@@ -148,6 +155,10 @@ fn parse() -> Opts {
             "--no-activate" => {
                 o.no_activate = true;
                 o.passthrough.push("--no-activate".into());
+            }
+            "--animate" => {
+                o.animate = true;
+                o.passthrough.push("--animate".into());
             }
             "--at" => {
                 let v = next();
@@ -329,6 +340,71 @@ float4 ps(float4 pos : SV_Position) : SV_Target {
     [loop] for (int i = 0; i < ITER; i++) { v = sin(v * 1.0001 + pos.y * 0.0001) + cos(v); }
     return float4(frac(v), 0.2, 0.4, 1);
 }
+
+// The moving scene of --animate.
+cbuffer Scene : register(b0) { float time; float width; float height; float pad; };
+float hash(float2 p) {
+    p = frac(p * float2(123.34, 456.21));
+    p += dot(p, p + 45.32);
+    return frac(p.x * p.y);
+}
+float noise(float2 p) {
+    float2 i = floor(p);
+    float2 f = frac(p);
+    f = f * f * (3.0 - 2.0 * f);
+    return lerp(lerp(hash(i), hash(i + float2(1, 0)), f.x),
+                lerp(hash(i + float2(0, 1)), hash(i + float2(1, 1)), f.x), f.y);
+}
+float fbm(float2 p) {
+    float v = 0.0;
+    float a = 0.5;
+    for (int i = 0; i < 6; i++) { v += a * noise(p); p = p * 2.03 + 17.0; a *= 0.5; }
+    return v;
+}
+float inside(float2 p, float2 lo, float2 hi) {
+    return step(lo.x, p.x) * step(p.x, hi.x) * step(lo.y, p.y) * step(p.y, hi.y);
+}
+float4 ps_anim(float4 pos : SV_Position) : SV_Target {
+    float2 uv = (pos.xy - 0.5 * float2(width, height)) / height;
+    // The camera flies forward over a plane, turning and nodding.
+    float yaw = 0.6 * sin(time * 0.31);
+    float3 dir = normalize(float3(uv.x, -uv.y - 0.15 + 0.12 * sin(time * 0.53), 1.0));
+    dir = float3(cos(yaw) * dir.x + sin(yaw) * dir.z, dir.y, cos(yaw) * dir.z - sin(yaw) * dir.x);
+    float3 eye = float3(3.0 * sin(time * 0.2), 1.0 + 0.2 * sin(time * 1.3), time * 4.0);
+    float3 haze = float3(0.62, 0.72, 0.85);
+    float3 colour;
+    if (dir.y < -0.01) {
+        float t = -eye.y / dir.y;
+        float2 g = eye.xz + t * dir.xz;
+        float2 tile = abs(frac(g * 0.5) - 0.5);
+        float seam = smoothstep(0.47, 0.5, max(tile.x, tile.y));
+        colour = lerp(float3(0.16, 0.30, 0.12), float3(0.55, 0.45, 0.30), fbm(g * 1.5));
+        colour *= 1.0 + (noise(g * 24.0) - 0.5) * exp(-t * 0.12);
+        colour = lerp(colour, float3(0.9, 0.9, 0.8), seam * 0.6);
+        colour = lerp(colour, haze, 1.0 - exp(-t * 0.035));
+    } else {
+        float2 sky = dir.xz / (dir.y + 0.15) + float2(time * 0.05, 0.0);
+        colour = lerp(float3(0.25, 0.45, 0.80), haze, saturate(1.0 - dir.y * 3.0));
+        colour = lerp(colour, float3(1, 1, 1), 0.8 * smoothstep(0.45, 0.8, fbm(sky * 1.2)));
+    }
+    // Objects that move in front of the scene.
+    for (int k = 0; k < 5; k++) {
+        float n = float(k);
+        float2 centre = float2(0.7 * sin(time * (0.7 + 0.23 * n) + n * 2.1),
+                               0.35 * cos(time * (0.9 + 0.17 * n) + n));
+        float3 paint = 0.5 + 0.5 * cos(float3(0.0, 2.1, 4.2) + n * 1.7);
+        paint *= 0.6 + 0.4 * noise((uv - centre) * 80.0);
+        colour = lerp(colour, paint, smoothstep(0.06, 0.055, length(uv - centre)));
+    }
+    // A bar in a frame that stays where it is, like a game's interface.
+    float2 lo = float2(40.0, height - 70.0);
+    float2 hi = float2(340.0, height - 50.0);
+    colour = lerp(colour, float3(1, 1, 1), inside(pos.xy, lo - 2.0, hi + 2.0));
+    colour = lerp(colour, float3(0.1, 0.1, 0.1), inside(pos.xy, lo, hi));
+    float filled = lo.x + 300.0 * (0.5 + 0.5 * sin(time * 0.4));
+    colour = lerp(colour, float3(0.9, 0.2, 0.15), inside(pos.xy, lo, float2(filled, hi.y)));
+    return float4(colour, 1.0);
+}
 ";
 
 fn compile(entry: PCSTR, target: PCSTR, iterations: u32) -> windows::core::Result<ID3DBlob> {
@@ -484,12 +560,23 @@ fn run_window(o: &Opts) -> windows::core::Result<()> {
         context.ok_or_else(fail)?,
     );
     let vs_blob = compile(s!("vs"), s!("vs_5_0"), o.load)?;
-    let ps_blob = compile(s!("ps"), s!("ps_5_0"), o.load)?;
+    let ps_entry = if o.animate { s!("ps_anim") } else { s!("ps") };
+    let ps_blob = compile(ps_entry, s!("ps_5_0"), o.load)?;
     let mut vs: Option<ID3D11VertexShader> = None;
     let mut ps: Option<ID3D11PixelShader> = None;
     let mut rtv: Option<ID3D11RenderTargetView> = None;
-    // SAFETY: bytecode slices come from live blobs; out pointers are locals.
+    // The animated scene's constants: time, width, height, padding.
+    let mut scene: Option<ID3D11Buffer> = None;
+    let scene_desc = D3D11_BUFFER_DESC {
+        ByteWidth: 16,
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_CONSTANT_BUFFER.0.cast_unsigned(),
+        ..Default::default()
+    };
+    // SAFETY: bytecode slices come from live blobs; the descriptor and the out pointers
+    // are locals.
     let (width, height) = unsafe {
+        device.CreateBuffer(&raw const scene_desc, None, Some(&raw mut scene))?;
         device.CreateVertexShader(blob_bytes(&vs_blob), None, Some(&raw mut vs))?;
         device.CreatePixelShader(blob_bytes(&ps_blob), None, Some(&raw mut ps))?;
         let back: ID3D11Texture2D = swap.GetBuffer(0)?;
@@ -540,12 +627,19 @@ fn run_window(o: &Opts) -> windows::core::Result<()> {
             let _ = unsafe { ShowWindow(hwnd, SW_MINIMIZE) };
         }
         let frame_start = Instant::now();
-        // SAFETY: all objects are live and owned by this thread.
+        // SAFETY: all objects are live and owned by this thread; `constants` is the 16 bytes
+        // the scene buffer was created with.
         unsafe {
             context.OMSetRenderTargets(Some(&[rtv.clone()]), None);
             context.RSSetViewports(Some(&[viewport]));
             context.ClearRenderTargetView(rtv.as_ref().ok_or_else(fail)?, &[0.1, 0.1, 0.1, 1.0]);
-            if o.load > 0 {
+            if o.animate {
+                let constants = [elapsed.as_secs_f32(), viewport.Width, viewport.Height, 0.0];
+                let scene = scene.as_ref().ok_or_else(fail)?;
+                context.UpdateSubresource(scene, 0, None, constants.as_ptr().cast(), 0, 0);
+                context.PSSetConstantBuffers(0, Some(&[Some(scene.clone())]));
+            }
+            if o.load > 0 || o.animate {
                 context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
                 context.VSSetShader(vs.as_ref(), None);
                 context.PSSetShader(ps.as_ref(), None);
