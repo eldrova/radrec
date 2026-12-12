@@ -48,7 +48,9 @@ $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"
 - Check one crate: `cargo clippy -p <crate> --all-targets -- -D warnings`
 - Test one crate: `cargo test -p <crate>`
 - Format: `cargo fmt -p <crate>`
-- Static audit: `ohmyrust audit --cwd . --json` (never run `ohmyrust install`, `ohmyrust mcp` or `ohmyrust fix --apply`)
+- Static audit: `ohmyrust audit --cwd . --json` (never run `ohmyrust install`, `ohmyrust mcp` or `ohmyrust fix --apply`). It also scans `out\` and `target\`; only findings under `crates/` count.
+- Test hooks exist only with `--features rc-app/diagnostics` (from the workspace root) or `-p rc-app --features diagnostics`: the `--headless` mode, the stub engine (`RC_ENGINE=stub`), fault injection, and the environment overrides `RC_DATA_DIR`, `RC_CAPTURE_MONITOR`, `RC_NOTICE_AT`, `RC_SETTINGS_AT`, `RC_FEEDBACK`. The default build has none of them; only `RC_LOG` works there. Check and test `rc-app` in both configurations.
+- Long tests that the normal run skips: `cargo test -p rc-mux --release -- --ignored large thirty` (two 4.4 GB files, a thirty-hour timeline; about two minutes).
 - FFmpeg/ffprobe (verification only, never a dependency of the app): `C:\Users\Home\AppData\Local\Microsoft\WinGet\Packages\Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe\ffmpeg-9.1-full_build\bin\`
 - Test output (recordings, dumps) goes in `out\` at the repo root, which is git-ignored.
 
