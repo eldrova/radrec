@@ -25,11 +25,15 @@ windows = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
-# Only the `fake_game` test window needs these.
+# Only the `fake_game`, `present_game` and `present_api` test windows need these.
 windows = { workspace = true, features = [
+    "Win32_Graphics_OpenGL",
     "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D9",
     "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Direct3D12",
     "Win32_Graphics_Direct3D_Fxc",
+    "Win32_Security",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_System_LibraryLoader",
