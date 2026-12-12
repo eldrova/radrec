@@ -53,5 +53,10 @@ path = "examples/capture_probe/main.rs"
 # The probe is pointed at the second monitor with `RC_CAPTURE_MONITOR`.
 required-features = ["diagnostics"]
 
+[[example]]
+name = "nv12_dump"
+# Pointed at the second monitor with `RC_CAPTURE_MONITOR` when the quality tooling is tested.
+required-features = ["diagnostics"]
+
 [lints]
 workspace = true
