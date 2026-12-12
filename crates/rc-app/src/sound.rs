@@ -21,6 +21,8 @@ pub enum Cue {
     ClipSavedWithoutPicture,
     RecordingStarted,
     RecordingStopped,
+    /// A screenshot was saved: one short, bright tick.
+    ScreenshotSaved,
 }
 
 const SAMPLE_RATE: u32 = 48_000;
@@ -32,6 +34,7 @@ fn notes(cue: Cue) -> &'static [(f32, u32)] {
         Cue::ClipSavedWithoutPicture => &[(659.3, 60), (523.3, 60), (392.0, 110)],
         Cue::RecordingStarted => &[(784.0, 70), (1174.7, 110)],
         Cue::RecordingStopped => &[(1174.7, 70), (784.0, 110)],
+        Cue::ScreenshotSaved => &[(1975.5, 45)],
     }
 }
 
@@ -143,11 +146,12 @@ pub fn play(cue: Cue, volume: u8) {
 mod tests {
     use super::*;
 
-    const ALL: [Cue; 4] = [
+    const ALL: [Cue; 5] = [
         Cue::ClipSaved,
         Cue::ClipSavedWithoutPicture,
         Cue::RecordingStarted,
         Cue::RecordingStopped,
+        Cue::ScreenshotSaved,
     ];
 
     fn wav(cue: Cue, volume: u8) -> Vec<u8> {

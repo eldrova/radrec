@@ -1,6 +1,10 @@
 //! First start (`--welcome`): a short window, shown once, in three steps. It says that the replay
-//! buffer is already on and that a recording is something else, asks whether RadREC starts with
-//! Windows (yes is recommended), and asks where clips and recordings go.
+//! buffer is already on, that a recording is something else and that screenshots can be saved,
+//! with their hotkeys, which can be changed right there; asks whether RadREC starts with Windows
+//! (yes is recommended); and asks where clips and recordings go, and where screenshots go.
+//!
+//! A hotkey that may clash with something (Steam, AMD Adrenalin, a plain F key) is shown with a
+//! yellow warning and does not hold the user up; only two actions on one hotkey do.
 //!
 //! The background process opens it instead of staying silent in the tray when there is no
 //! settings file yet. However the window closes, it writes one, so it never comes back: Finish
@@ -11,6 +15,7 @@ use std::path::PathBuf;
 
 use eframe::egui::{self, CornerRadius, Margin, RichText, Stroke, Vec2};
 
+use super::keys::{self, HotkeyField, KeyEditor};
 use super::theme::{self, Press, Tone};
 use super::{WINDOW_ICON, native_options, win};
 use crate::autostart;
@@ -57,13 +62,13 @@ enum FolderCheck {
 /// single-instance mutex, so the settings window cannot open beside it.
 pub fn run() -> anyhow::Result<()> {
     let config_path = paths::config_file()?;
-    let defaults = Config::with_defaults(paths::default_output_folder()?);
+    let defaults = Config::with_defaults(paths::default_folders()?);
     // Normally there is no file yet; one written meanwhile is shown as it is.
     let config = config::load(&config_path, &defaults).config;
 
     let viewport = egui::ViewportBuilder::default()
         .with_title(ipc::WELCOME_TITLE)
-        .with_inner_size([560.0, 560.0])
+        .with_inner_size([560.0, 720.0])
         .with_resizable(false)
         .with_maximize_button(false);
     let options = native_options(viewport, "RC_SETTINGS_AT");
@@ -88,6 +93,9 @@ struct WelcomeApp {
     step: Step,
     /// Why the chosen folder cannot be used, shown next to it.
     folder_error: Option<String>,
+    /// Why the chosen screenshots folder cannot be used, shown next to it.
+    screenshots_error: Option<String>,
+    keys: KeyEditor,
     /// A problem to show in the bottom bar.
     status: Option<String>,
     /// The settings file is written; the window may close.
@@ -99,9 +107,11 @@ impl WelcomeApp {
     fn new(config_path: PathBuf, draft: Config) -> Self {
         Self {
             config_path,
+            keys: KeyEditor::new(&draft),
             draft,
             step: Step::Clips,
             folder_error: None,
+            screenshots_error: None,
             status: None,
             saved: false,
             logo: None,
@@ -117,6 +127,12 @@ impl WelcomeApp {
                 return false;
             }
             self.folder_error = None;
+            if let Err(e) = self.draft.probe_screenshots() {
+                tracing::warn!(folder = %self.draft.screenshots_folder.display(), error = %e, "screenshots folder is not usable");
+                self.screenshots_error = Some(format!("Cannot write to this folder: {e}"));
+                return false;
+            }
+            self.screenshots_error = None;
         }
         match config::save(&self.config_path, &self.draft) {
             Ok(()) => {
@@ -140,6 +156,8 @@ impl WelcomeApp {
         tracing::info!(
             start_with_windows = self.draft.start_with_windows,
             folder = %self.draft.output_folder.display(),
+            screenshots = %self.draft.screenshots_folder.display(),
+            hotkeys = ?self.draft.hotkeys().map(|hk| hk.to_string()),
             "first settings saved"
         );
         if let Err(e) = std::env::current_exe()
@@ -163,8 +181,19 @@ impl WelcomeApp {
     /// Closed before Finish (the close button, or the application quitting): what the steps
     /// show is saved, so that this window is not shown again.
     fn on_close_request(&mut self, ctx: &egui::Context) {
-        if ctx.input(|i| i.viewport().close_requested()) && !self.saved {
+        if !ctx.input(|i| i.viewport().close_requested()) {
+            return;
+        }
+        self.keys.end();
+        if !self.saved {
             tracing::info!(step = ?self.step, "welcome closed before the end; saving what it shows");
+            if keys::conflict(&self.draft).is_some() {
+                // Two actions on one hotkey cannot be saved; keep the ones it opened with.
+                let opened = self.keys.opened();
+                self.draft.hotkey_save_clip = opened.hotkey_save_clip;
+                self.draft.hotkey_toggle_recording = opened.hotkey_toggle_recording;
+                self.draft.hotkey_screenshot = opened.hotkey_screenshot;
+            }
             self.save(FolderCheck::Skip);
         }
     }
@@ -200,7 +229,48 @@ impl WelcomeApp {
         progress(ui, self.step);
     }
 
-    fn clips_step(&self, ui: &mut egui::Ui) {
+    /// A hotkey card whose key cap can be clicked to change it, with what the user is told
+    /// about the combination under it.
+    fn hotkey_card(&mut self, ui: &mut egui::Ui, field: HotkeyField, name: &str, text: &str) {
+        let state = if self.keys.capturing() == Some(field) {
+            KeyState::Capturing
+        } else {
+            KeyState::Shown
+        };
+        let keys_text = if state == KeyState::Capturing {
+            "Press the keys…  Esc cancels".to_owned()
+        } else {
+            field.get(&self.draft).to_string()
+        };
+        let (refusal, advice) = self.keys.notes(&self.draft, field);
+        let refusal = refusal.map(str::to_owned);
+        let mut clicked = false;
+        card_frame(Stroke::new(1.0, theme::BORDER)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(name)
+                        .font(theme::semibold(theme::TEXT_TITLE))
+                        .color(theme::TEXT),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    clicked = key_button(ui, &keys_text, state);
+                });
+            });
+            ui.add(egui::Label::new(theme::muted(text)).wrap());
+            if let Some(refusal) = &refusal {
+                theme::status(ui, refusal, Tone::Bad);
+            }
+            if let Some(advice) = &advice {
+                theme::status(ui, advice, Tone::Warn);
+            }
+        });
+        if clicked && let Some(problem) = self.keys.toggle(field) {
+            self.status = Some(problem);
+        }
+    }
+
+    fn clips_step(&mut self, ui: &mut egui::Ui) {
         title(ui, "The replay buffer is already on");
         paragraph(
             ui,
@@ -210,28 +280,34 @@ impl WelcomeApp {
                 length_text(self.draft.replay_seconds)
             ),
         );
-        key_card(
-            ui,
-            "Save a clip",
-            &self.draft.hotkey_save_clip.to_string(),
-            &format!(
-                "Saves the last {} as a clip. Press it right after something worth keeping \
-                 happens. There is nothing to start first.",
-                length_text(self.draft.replay_seconds)
-            ),
+        let clip_text = format!(
+            "Saves the last {} as a clip. Press it right after something worth keeping \
+             happens. There is nothing to start first.",
+            length_text(self.draft.replay_seconds)
         );
-        key_card(
+        self.hotkey_card(ui, HotkeyField::SaveClip, "Save a clip", &clip_text);
+        self.hotkey_card(
             ui,
+            HotkeyField::ToggleRecording,
             "Start or stop a recording",
-            &self.draft.hotkey_toggle_recording.to_string(),
             "A recording is something else: it keeps everything from the moment you start it \
              until you stop it. You do not need it for clips, and the replay buffer keeps \
              running while you record.",
         );
+        self.hotkey_card(
+            ui,
+            HotkeyField::Screenshot,
+            "Save a screenshot",
+            "Saves the picture on screen at full resolution as a lossless PNG, straight from \
+             the picture RadREC already captures.",
+        );
+        if let Some(conflict) = keys::conflict(&self.draft) {
+            theme::status(ui, &conflict, Tone::Bad);
+        }
         ui.add(
             egui::Label::new(theme::muted(
-                "RadREC lives in the tray, next to the clock. Click its icon to open the \
-                 settings, where the hotkeys and the clip length can be changed.",
+                "Click a hotkey to change it. RadREC lives in the tray, next to the clock; click \
+                 its icon to open the settings, where all of this can be changed later.",
             ))
             .wrap(),
         );
@@ -268,12 +344,12 @@ impl WelcomeApp {
     }
 
     fn folder_step(&mut self, ui: &mut egui::Ui) {
-        title(ui, "Where should RadREC save your clips and recordings?");
+        title(ui, "Where should RadREC save your files?");
         paragraph(
             ui,
-            "Choose a folder on a drive with free space. RadREC creates its folders inside it.",
+            "Choose folders on a drive with free space. RadREC creates its folders inside them.",
         );
-        theme::card(ui, "Save to", None, |ui| {
+        theme::card(ui, "Clips and recordings", None, |ui| {
             ui.horizontal(|ui| {
                 let browse_width = 92.0;
                 let mut text = self.draft.output_folder.display().to_string();
@@ -310,16 +386,61 @@ impl WelcomeApp {
                 .wrap(),
             );
         });
-        ui.label(theme::muted("You can change this later in the settings."));
+        theme::card(ui, "Screenshots", None, |ui| {
+            ui.horizontal(|ui| {
+                let browse_width = 92.0;
+                let mut text = self.draft.screenshots_folder.display().to_string();
+                let edit = ui.add(
+                    egui::TextEdit::singleline(&mut text)
+                        .desired_width(ui.available_width() - browse_width - 8.0)
+                        .margin(egui::vec2(8.0, 7.0)),
+                );
+                if edit.changed() {
+                    self.draft.screenshots_folder = PathBuf::from(text);
+                    self.screenshots_error = None;
+                }
+                if theme::button(ui, "Browse…", Press::Allowed)
+                    .on_hover_text("Choose the screenshots folder")
+                    .clicked()
+                {
+                    match win::pick_folder(&self.draft.screenshots_folder) {
+                        Ok(Some(p)) => {
+                            self.draft.screenshots_folder = p;
+                            self.screenshots_error = None;
+                        }
+                        Ok(None) => {}
+                        Err(e) => self.status = Some(format!("Could not choose the folder: {e}")),
+                    }
+                }
+            });
+            if let Some(error) = &self.screenshots_error {
+                theme::status(ui, error, Tone::Bad);
+            }
+            ui.add(
+                egui::Label::new(theme::muted(
+                    "Screenshots go to <game>\\ inside it; Desktop when no game runs.",
+                ))
+                .wrap(),
+            );
+        });
+        ui.label(theme::muted("You can change these later in the settings."));
     }
 
     fn bottom_bar(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         ui.horizontal_centered(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // Two actions on one hotkey cannot be saved; a warning does not hold anyone up.
+                let conflict = keys::conflict(&self.draft).is_some();
                 match self.step.next() {
                     Some(next) => {
-                        if theme::primary_button(ui, "Next", Press::Allowed).clicked() {
+                        let press = if self.step == Step::Clips && conflict {
+                            Press::Blocked
+                        } else {
+                            Press::Allowed
+                        };
+                        if theme::primary_button(ui, "Next", press).clicked() {
+                            self.keys.end();
                             self.step = next;
                             self.status = None;
                         }
@@ -340,6 +461,7 @@ impl WelcomeApp {
                 if theme::button(ui, "Back", press).clicked()
                     && let Some(back) = back
                 {
+                    self.keys.end();
                     self.step = back;
                     self.status = None;
                 }
@@ -359,6 +481,8 @@ impl eframe::App for WelcomeApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.keys.frame(&ctx, &mut self.draft);
         let margin = egui::Margin::symmetric(24, 0);
         egui::Panel::bottom("bottom")
             .resizable(false)
@@ -381,11 +505,18 @@ impl eframe::App for WelcomeApp {
                 ui.spacing_mut().item_spacing.y = theme::GAP;
                 self.header(ui);
                 ui.add_space(4.0);
-                match self.step {
-                    Step::Clips => self.clips_step(ui),
-                    Step::Autostart => self.autostart_step(ui),
-                    Step::Folder => self.folder_step(ui),
-                }
+                // Notes under a hotkey or a folder can make a step longer than the window.
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = theme::GAP;
+                        match self.step {
+                            Step::Clips => self.clips_step(ui),
+                            Step::Autostart => self.autostart_step(ui),
+                            Step::Folder => self.folder_step(ui),
+                        }
+                        ui.add_space(8.0);
+                    });
             });
     }
 }
@@ -444,11 +575,28 @@ fn card_frame(stroke: Stroke) -> egui::Frame {
         .inner_margin(Margin::same(14))
 }
 
-/// A key combination drawn as a key cap.
-fn key_cap(ui: &mut egui::Ui, keys: &str) {
-    egui::Frame::new()
+/// Whether a key cap waits for the new keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyState {
+    Shown,
+    Capturing,
+}
+
+/// A key cap that can be clicked to change the hotkey; crimson-edged while it waits for the
+/// keys. Returns whether it was clicked.
+fn key_button(ui: &mut egui::Ui, keys: &str, state: KeyState) -> bool {
+    let id = ui.next_auto_id().with("key_button");
+    let hovered = ui.ctx().read_response(id).is_some_and(|r| r.hovered());
+    let stroke = if state == KeyState::Capturing {
+        Stroke::new(1.5, theme::CRIMSON_BRIGHT)
+    } else if hovered {
+        Stroke::new(1.0, theme::TEXT_MUTED)
+    } else {
+        Stroke::new(1.0, theme::BORDER_STRONG)
+    };
+    let frame = egui::Frame::new()
         .fill(theme::SUNKEN)
-        .stroke(Stroke::new(1.0, theme::BORDER_STRONG))
+        .stroke(stroke)
         .corner_radius(CornerRadius::same(6))
         .inner_margin(Margin::symmetric(9, 3))
         .show(ui, |ui| {
@@ -458,24 +606,20 @@ fn key_cap(ui: &mut egui::Ui, keys: &str) {
                     .color(theme::TEXT),
             );
         });
-}
-
-/// A card: a title with its hotkey on the right, and what it does under them.
-fn key_card(ui: &mut egui::Ui, name: &str, keys: &str, text: &str) {
-    card_frame(Stroke::new(1.0, theme::BORDER)).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(name)
-                    .font(theme::semibold(theme::TEXT_TITLE))
-                    .color(theme::TEXT),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                key_cap(ui, keys);
-            });
-        });
-        ui.add(egui::Label::new(theme::muted(text)).wrap());
-    });
+    let response = ui
+        .interact(frame.response.rect, id, egui::Sense::click())
+        .on_hover_text("Click, then press the new combination")
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, keys));
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            frame.response.rect.expand(2.0),
+            8,
+            Stroke::new(2.0, theme::FOCUS),
+            egui::StrokeKind::Outside,
+        );
+    }
+    response.clicked()
 }
 
 /// Whether an answer is the chosen one.
@@ -585,16 +729,25 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rc-welcome-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("config.toml");
-        let defaults = Config::with_defaults(dir.join("output"));
+        let defaults = Config::with_defaults(config::DefaultFolders::under(&dir));
         // The recommended answer is the one shown first.
         assert!(defaults.start_with_windows);
 
         let mut app = WelcomeApp::new(path.clone(), defaults.clone());
         app.draft.start_with_windows = false;
         app.draft.output_folder = dir.join("chosen");
+        app.draft.screenshots_folder = dir.join("shots");
+        app.draft.hotkey_screenshot = "F12".parse().unwrap();
+        // Steam's key: a warning, which does not stop the choice from being saved.
+        assert!(
+            app.keys
+                .advice(&app.draft, HotkeyField::Screenshot)
+                .is_some()
+        );
         assert!(app.write(FolderCheck::Probe));
         assert!(app.saved);
         assert!(dir.join("chosen").join(config::CLIPS_SUBFOLDER).is_dir());
+        assert!(dir.join("shots").is_dir());
 
         let loaded = config::load(&path, &defaults);
         assert!(loaded.issues.is_empty());

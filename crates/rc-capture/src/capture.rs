@@ -12,7 +12,8 @@ use crate::device::GraphicsDevice;
 use crate::pacing::{Pacer, SlotWork, first_slot_at_or_after};
 use crate::pool::{SharedTexture, TexturePool};
 use crate::priority::{RaisedThread, raised_during};
-use crate::session::{Session, close_frame, request_borderless_access};
+use crate::session::{Session, close_frame, frame_texture, request_borderless_access};
+use crate::snapshot::Snapshot;
 use crate::{Context, Error};
 
 mod types;
@@ -252,6 +253,25 @@ impl MonitorCapture {
         self.health_at = 0;
         tracing::info!("capture moved to a new Direct3D device");
         Ok(())
+    }
+
+    /// Queues a copy of the picture the slot most recently returned shows,
+    /// at the captured resolution and untouched (BGRA8, before the NV12
+    /// conversion), and hands it out to be read back on another thread.
+    ///
+    /// Costs one GPU copy and one event query, on this call only. Returns
+    /// `None` when there is no captured picture to copy: the capture has not
+    /// received one yet, or its session is being rebuilt (the stream then
+    /// shows black or a repeat of an older picture), or the device is lost.
+    ///
+    /// # Errors
+    ///
+    /// The failing Direct3D call. The capture itself is not affected.
+    pub fn snapshot(&mut self) -> Result<Option<Snapshot>, Error> {
+        if self.device_lost {
+            return Ok(None);
+        }
+        self.gpu.snapshot()
     }
 
     /// Diagnostics for the slot most recently returned.
@@ -611,6 +631,21 @@ impl Gpu {
                 Err(error)
             }
         }
+    }
+
+    /// See [`MonitorCapture::snapshot`]. The frame behind `last` is the
+    /// newest held one. It goes back to the compositor once its successor has
+    /// been converted and the GPU has passed its mark, so the mark is moved
+    /// behind the copy: the compositor cannot reuse the buffer while the copy
+    /// still reads it.
+    fn snapshot(&mut self) -> Result<Option<Snapshot>, Error> {
+        let Some(held) = self.held.back_mut() else {
+            return Ok(None);
+        };
+        let texture = frame_texture(&held.frame)?;
+        let snapshot = Snapshot::copy(&self.graphics, &texture)?;
+        held.conversion = self.converter.mark();
+        Ok(Some(snapshot))
     }
 
     /// Returns to the compositor every superseded frame whose conversion the

@@ -1,4 +1,4 @@
-//! Well-known locations: config, logs, default output folder.
+//! Well-known locations: config, logs, default output and screenshots folders.
 #![expect(unsafe_code, reason = "SHGetKnownFolderPath FFI")]
 
 use std::path::PathBuf;
@@ -6,13 +6,15 @@ use std::path::PathBuf;
 use anyhow::Context as _;
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Shell::{
-    FOLDERID_LocalAppData, FOLDERID_RoamingAppData, FOLDERID_Videos, KF_FLAG_DEFAULT,
-    SHGetKnownFolderPath,
+    FOLDERID_LocalAppData, FOLDERID_Pictures, FOLDERID_RoamingAppData, FOLDERID_Videos,
+    KF_FLAG_DEFAULT, SHGetKnownFolderPath,
 };
 use windows::core::GUID;
 
 pub const APP_DIR: &str = "RadREC";
 pub const PRODUCT_NAME: &str = "RadREC";
+/// The default screenshots folder's name, inside the Pictures library.
+pub const SCREENSHOTS_DIR: &str = "RadREC Screenshots";
 
 fn known_folder(id: &GUID) -> anyhow::Result<PathBuf> {
     // SAFETY: `id` is a valid KNOWNFOLDERID; no token (current user). On success the returned
@@ -72,4 +74,20 @@ pub fn default_output_folder() -> anyhow::Result<PathBuf> {
         return Ok(dir.join("output"));
     }
     Ok(known_folder(&FOLDERID_Videos)?.join(PRODUCT_NAME))
+}
+
+/// `<Pictures library>\RadREC Screenshots`
+pub fn default_screenshots_folder() -> anyhow::Result<PathBuf> {
+    if let Some(dir) = test_data_dir() {
+        return Ok(dir.join("screenshots"));
+    }
+    Ok(known_folder(&FOLDERID_Pictures)?.join(SCREENSHOTS_DIR))
+}
+
+/// The folders a fresh configuration starts with.
+pub fn default_folders() -> anyhow::Result<crate::config::DefaultFolders> {
+    Ok(crate::config::DefaultFolders {
+        output: default_output_folder()?,
+        screenshots: default_screenshots_folder()?,
+    })
 }

@@ -183,7 +183,7 @@ mod tests {
 
     #[test]
     fn run_key_follows_the_setting() {
-        let mut c = Config::with_defaults(PathBuf::from(r"C:\V"));
+        let mut c = Config::with_defaults(crate::config::DefaultFolders::under(Path::new(r"C:\V")));
         c.start_with_windows = true;
         assert_eq!(desired_run_key(&c), RunKey::Present);
         c.start_with_windows = false;

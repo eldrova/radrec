@@ -13,11 +13,13 @@
 //! is better): a value far below the highest level records the near-lossless reference that
 //! `tools/quality/rc_quality.py` tunes the levels against.
 //!
-//! Clips go to `DIR/clips/<game or Desktop>`, recordings to `DIR/recordings/<game or Desktop>`, the log to `DIR/headless.log` and
+//! Clips go to `DIR/clips/<game or Desktop>`, recordings to `DIR/recordings/<game or Desktop>`,
+//! screenshots to `DIR/screenshots/<game or Desktop>`, the log to `DIR/headless.log` and
 //! one line per command, event and statistics sample to `DIR/events.txt` (and standard output
 //! when it is redirected). Without `--script`, commands are read from standard input.
 //!
-//! Commands: `wait SECONDS`, `clip`, `rec` (toggle), `stats`, `quit`, `reminder SECONDS` (shows
+//! Commands: `wait SECONDS`, `clip`, `rec` (toggle), `shot` (screenshot), `stats`, `quit`,
+//! `reminder SECONDS` (shows
 //! the recording reminder for a recording of that length),
 //! `set replay SECONDS | quality LEVEL | cursor on|off | always A,B | never A,B`,
 //! `fault device-lost | session | item-closed | encoder | video-panic | audio-panic | controller-panic
@@ -295,6 +297,10 @@ fn print_events(events: &Receiver<EngineEvent>, lines: &Lines, feedback: Feedbac
                 );
                 cue(Cue::ClipSaved, audio);
             }
+            EngineEvent::ScreenshotSaved { path } => {
+                lines.write("EVENT", &format!("screenshot path={}", path.display()));
+                cue(Cue::ScreenshotSaved, audio);
+            }
             EngineEvent::RecordingFinished { path, duration } => lines.write(
                 "EVENT",
                 &format!(
@@ -387,6 +393,7 @@ impl Session {
         match command {
             Command::Wait(length) => self.wait(length),
             Command::Clip => self.engine.save_clip(),
+            Command::Screenshot => self.engine.save_screenshot(),
             Command::ToggleRecording => self.engine.toggle_recording(),
             Command::Stats => self.print_stats(),
             Command::Reminder(elapsed) => crate::notice::show_recording_time(elapsed),
@@ -420,6 +427,7 @@ pub fn run(args: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
         replay_length: options.replay,
         clips_folder: options.out.join("clips"),
         recordings_folder: options.out.join("recordings"),
+        screenshots_folder: options.out.join("screenshots"),
         capture_cursor: options.cursor,
         quality: options.quality,
         file_name_format: options.name_format,

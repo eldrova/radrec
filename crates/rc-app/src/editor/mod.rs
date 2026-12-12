@@ -113,9 +113,13 @@ pub fn run(open: Open) -> anyhow::Result<()> {
 /// The configured output folder (the file picker starts there).
 fn output_folder() -> PathBuf {
     let defaults = paths::default_output_folder().unwrap_or_default();
+    let folders = config::DefaultFolders {
+        output: defaults.clone(),
+        screenshots: paths::default_screenshots_folder().unwrap_or_default(),
+    };
     match paths::config_file() {
         Ok(file) => {
-            config::load(&file, &Config::with_defaults(defaults))
+            config::load(&file, &Config::with_defaults(folders))
                 .config
                 .output_folder
         }

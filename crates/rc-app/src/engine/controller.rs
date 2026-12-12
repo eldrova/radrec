@@ -44,6 +44,7 @@ use super::policy::{self, Cut, LocalTime};
 use super::real::{Host, JOBS_WAIT, Msg, next_id, reap_then};
 use super::recording::{self, Continued, Stop, StopCause};
 use super::router::{Ended, Router, RouterStats};
+use super::screenshots::ShotJob;
 use super::sight::Sight;
 use super::stages::{DetectorStage, VideoStage, VideoView};
 use super::timeline::{Timeline, ticks_to_duration};
@@ -255,6 +256,7 @@ impl<'a> Controller<'a> {
                     self.start_recording(time, Continued::No);
                 }
             },
+            Msg::Screenshot { time } => self.save_screenshot(time),
             Msg::Apply(settings) => self.apply(settings),
             // The tick that follows every message reads what changed.
             Msg::Nudge => {}
@@ -274,6 +276,7 @@ impl<'a> Controller<'a> {
                 self.host.recording_done(done);
             }
             Msg::ClipDone(done) => self.host.clip_done(done),
+            Msg::ScreenshotDone(done) => self.host.screenshot_done(done),
             Msg::Recovered { path, duration } => self.host.recovered(path, duration),
             #[cfg(feature = "diagnostics")]
             Msg::Debug(command) => self.inject(command),
@@ -335,6 +338,29 @@ impl<'a> Controller<'a> {
         match &self.detected {
             rc_detect::State::Desktop => None,
             rc_detect::State::Game(game) => Some(&game.name),
+        }
+    }
+
+    // ----- screenshots ------------------------------------------------------------------------
+
+    /// Asks the video thread for a copy of the picture it shows next. The file is named and
+    /// placed as a clip would be, in the screenshots folder.
+    fn save_screenshot(&mut self, time: LocalTime) {
+        if !self.video_view.up {
+            self.host
+                .operation_error("Screenshot not saved: screen capture is not running.");
+            return;
+        }
+        let job = ShotJob {
+            dir: self
+                .settings
+                .screenshots_folder
+                .join(policy::game_folder(self.game_name())),
+            stem: file_name::render(&self.settings.file_name_format, self.game_name(), time),
+        };
+        if !self.video.screenshot(job, self.host.shots.sender()) {
+            self.host
+                .operation_error("Screenshot not saved: the previous one is still being taken.");
         }
     }
 

@@ -18,8 +18,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/eldrova/radrec/releases/latest/download/RadREC-Setup.exe">
-    <img src="https://img.shields.io/badge/Download-RadREC--Setup.exe-C8102E?style=for-the-badge&logo=windows11&logoColor=white" alt="Download RadREC-Setup.exe">
+  <a href="https://github.com/eldrova/radrec/releases/latest">
+    <img src="https://img.shields.io/badge/Download-RadREC%20Setup-C8102E?style=for-the-badge&logo=windows11&logoColor=white" alt="Download the RadREC setup">
   </a>
 </p>
 
@@ -84,17 +84,18 @@ Also required:
 
 ## Install
 
-1. Download [RadREC-Setup.exe](https://github.com/eldrova/radrec/releases/latest/download/RadREC-Setup.exe)
+1. Download `RadREC-Setup-<version>.exe` from the [latest release](https://github.com/eldrova/radrec/releases/latest)
    and run it. It installs for the current user and does not ask for administrator rights.
 2. The installer is not code-signed, so Windows SmartScreen may show a warning: choose
    "More info", then "Run anyway".
-3. On its first start RadREC shows a short welcome window: how clips and recordings differ,
-   whether it should start with Windows (recommended), and where your clips and recordings go.
+3. On its first start RadREC shows a short welcome window: how clips, recordings and screenshots
+   differ (each hotkey can be changed right there), whether it should start with Windows
+   (recommended), and where your clips, recordings and screenshots go.
    The replay buffer is already on while it asks. After that RadREC lives in the notification
    area (system tray); click the tray icon to open the settings.
 
 To remove it, use "Installed apps" in Windows Settings. The uninstaller removes the program, its
-settings and its logs. Your clips and recordings are never touched.
+settings and its logs. Your clips, recordings and screenshots are never touched.
 
 ## What it does
 
@@ -107,14 +108,20 @@ settings and its logs. Your clips and recordings are never touched.
 - **Recording**: start and stop with a hotkey (default `Alt+F9`) or from the settings window,
   which counts down from 3 and gets out of the picture first. The replay buffer keeps running
   during a recording.
+- **Screenshots**: a hotkey (default `Alt+F11`) saves the picture on screen as a lossless PNG at
+  full resolution, copied from the frame RadREC already captures. Nothing extra runs until the
+  key is pressed; the file is written on a low-priority thread. Screenshots go to their own
+  folder (default `Pictures\RadREC Screenshots`), in `<game>\` or `Desktop`.
+- **Hotkeys you can change**: in the welcome window or the settings. A key another program
+  already uses (for example Steam's screenshot key) gets a yellow warning but is allowed.
 - **Files**: MP4 with AV1 video (2560x1440, 60 fps, 8-bit 4:2:0, BT.709) and one stereo AAC
   track at 48 kHz. Clips go to `Clips\<game>\`, recordings to `Recordings\<game>\`, and to
   `Desktop` when no game is running.
 - **Feedback that never ends up in the video**: a short sound in games and a small notice on the
   desktop when a clip is saved or a recording starts or stops. While recording, a reminder with
   the running time can appear every 15, 30 or 60 minutes. Notices are hidden from the capture.
-- **Tray icon**: shows a green badge while a recording runs. Its menu opens the editor, the
-  latest clip, the output folder and the settings.
+- **Tray icon**: shows a green badge while a recording runs. Its menu saves a screenshot and
+  opens the editor, the latest clip, the videos folder, the screenshots folder and the settings.
 - **No microphone, no webcam, no streaming.** RadREC records the game and its sound.
 
 | Quality | Average bitrate | 30-second clip | VMAF |
@@ -190,7 +197,7 @@ Requires the Rust toolchain (MSVC target) on Windows 11.
 
 ```powershell
 cargo build --release -p rc-app            # target\release\RadREC.exe
-ISCC.exe installer\radrec.iss              # out\release\RadREC-Setup.exe (Inno Setup 6)
+ISCC.exe installer\radrec.iss              # out\release\RadREC-Setup-<version>.exe (Inno Setup 6)
 ```
 
 | Crate | Role |

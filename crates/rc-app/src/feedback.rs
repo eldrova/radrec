@@ -55,6 +55,7 @@ fn notice_text(cue: Cue) -> &'static str {
         Cue::ClipSavedWithoutPicture => "Clip saved, without the game's picture",
         Cue::RecordingStarted => "Recording started",
         Cue::RecordingStopped => "Recording stopped",
+        Cue::ScreenshotSaved => "Screenshot saved",
     }
 }
 
@@ -136,6 +137,7 @@ mod tests {
             Cue::ClipSavedWithoutPicture,
             Cue::RecordingStarted,
             Cue::RecordingStopped,
+            Cue::ScreenshotSaved,
         ] {
             assert!(!notice_text(cue).is_empty());
         }

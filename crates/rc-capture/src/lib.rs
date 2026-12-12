@@ -20,6 +20,11 @@
 //!    where that costs no picture; one that stays slower than the slot rate
 //!    gets a new picture with every call.
 //!
+//! 4. On request, [`MonitorCapture::snapshot`] copies the captured BGRA
+//!    picture behind the newest slot, at the monitor's resolution, into a
+//!    [`Snapshot`] that another thread reads back. Nothing is done for it on
+//!    any other slot.
+//!
 //! The picture in slot `n` is the screen as it was at the first update after
 //! slot `n - 1` was served, so video runs about half a frame to one frame
 //! behind its timestamp (8 to 10 ms measured at 300 Hz), constantly.
@@ -74,6 +79,7 @@ mod pool;
 mod priority;
 mod readback;
 mod session;
+mod snapshot;
 
 pub use capture::{
     Border, CaptureConfig, CursorCapture, Fault, FirstSlot, Frame, GpuTiming, MonitorCapture,
@@ -83,6 +89,7 @@ pub use clock::{epoch_now, qpc_ticks};
 pub use device::{GraphicsDevice, MONITOR_OVERRIDE, captured_monitor};
 pub use pool::SharedTexture;
 pub use readback::{Nv12Image, read_nv12};
+pub use snapshot::{BgraImage, Snapshot};
 
 use windows::Win32::Graphics::Dxgi::{
     DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,

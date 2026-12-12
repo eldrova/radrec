@@ -48,6 +48,7 @@ fn capture_objects_can_move_between_threads() {
     assert_send::<Frame>();
     assert_send::<SharedTexture>();
     assert_send::<GraphicsDevice>();
+    assert_send::<crate::Snapshot>();
 }
 
 #[test]
@@ -253,4 +254,75 @@ fn raising_only_while_waiting_leaves_the_caller_its_own_priority() {
     })
     .join()
     .unwrap();
+}
+
+/// Mean of BT.709 limited-range luma over every pixel of a BGRA picture,
+/// computed as the converter does (on the gamma-encoded values).
+fn mean_luma_of_bgra(pixels: &[u8]) -> f64 {
+    let mut sum = 0.0;
+    for [b, g, r, _] in pixels.as_chunks::<4>().0 {
+        let (b, g, r) = (f64::from(*b), f64::from(*g), f64::from(*r));
+        sum += 16.0 + (0.2126 * r + 0.7152 * g + 0.0722 * b) * 219.0 / 255.0;
+    }
+    sum / f64::from(u32::try_from(pixels.len() / 4).unwrap())
+}
+
+#[test]
+fn a_snapshot_is_the_streamed_picture_at_the_monitor_s_resolution() {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO};
+
+    let (graphics, mut capture, _) = start(FirstSlot::Upcoming, Duration::ZERO);
+    let mut taken = None;
+    for _ in 0..120 {
+        let frame = capture.next_frame().unwrap();
+        if let Some(snapshot) = capture.snapshot().unwrap() {
+            taken = Some((snapshot, frame));
+            break;
+        }
+    }
+    let (snapshot, frame) = taken.expect("a captured picture within two seconds");
+
+    // Read back on another thread while the capture goes on, as the app does.
+    let reader = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some(image) = snapshot.read().unwrap() {
+                return image;
+            }
+            assert!(Instant::now() < deadline, "the copy never finished");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    });
+    let streamed = crate::read_nv12(&graphics, &frame.texture).unwrap();
+    drop(frame);
+    for _ in 0..30 {
+        capture.next_frame().unwrap();
+    }
+    let image = reader.join().unwrap();
+
+    let mut info = MONITORINFO {
+        cbSize: u32::try_from(size_of::<MONITORINFO>()).unwrap(),
+        ..Default::default()
+    };
+    // SAFETY: a monitor handle and a live, sized MONITORINFO.
+    assert!(unsafe { GetMonitorInfoW(crate::captured_monitor(), &raw mut info) }.as_bool());
+    let width = u32::try_from(info.rcMonitor.right - info.rcMonitor.left).unwrap();
+    let height = u32::try_from(info.rcMonitor.bottom - info.rcMonitor.top).unwrap();
+    assert_eq!((image.width, image.height), (width, height));
+    assert_eq!(image.pixels.len(), width as usize * height as usize * 4);
+
+    // The same picture as the slot that was streamed, when no scaling is
+    // involved: whole-picture mean luma within rounding.
+    if (width, height) == (streamed.width, streamed.height) {
+        let snapshot_luma = mean_luma_of_bgra(&image.pixels);
+        let streamed_luma = streamed.y.iter().map(|y| f64::from(*y)).sum::<f64>()
+            / f64::from(u32::try_from(streamed.y.len()).unwrap());
+        assert!(
+            (snapshot_luma - streamed_luma).abs() < 1.0,
+            "snapshot {snapshot_luma:.2} vs stream {streamed_luma:.2}"
+        );
+    }
+    // Nothing of the capture was disturbed.
+    assert_eq!(capture.stats().device_losses, 0);
+    assert_eq!(capture.stats().session_failures, 0);
 }

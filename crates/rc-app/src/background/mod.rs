@@ -312,8 +312,8 @@ pub fn run(exe: PathBuf) -> anyhow::Result<()> {
     tracing::info!(exe = %exe.display(), version = env!("CARGO_PKG_VERSION"), "background start");
 
     let config_path = paths::config_file()?;
-    let default_output = paths::default_output_folder()?;
-    let defaults = Config::with_defaults(default_output.clone());
+    let default_folders = paths::default_folders()?;
+    let defaults = Config::with_defaults(default_folders.clone());
     // No settings file yet: the first start after installing. The welcome window asks what the
     // user wants and writes the file; until then autostart is left alone.
     let first_start = matches!(config_path.try_exists(), Ok(false));
@@ -343,7 +343,7 @@ pub fn run(exe: PathBuf) -> anyhow::Result<()> {
         hwnd,
         exe,
         config_path,
-        default_output,
+        default_folders,
         config: outcome.config,
         tray,
         hotkeys: Hotkeys::new(hwnd),

@@ -1,8 +1,8 @@
 //! The video thread's side of [`super`]: the loop that builds the stage, runs it frame by
 //! frame and rebuilds it when it breaks. See the parent module for what it does and why.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -243,6 +243,9 @@ impl Worker {
             if let Err(error) = self.inject(capture) {
                 return LoopEnd::Broken(error);
             }
+            if self.shared.shot_wanted.load(Ordering::Acquire) {
+                self.screenshot(capture);
+            }
             capture.watch_updates(self.shared.watch());
             let wanted = self.shared.wanted();
             if wanted != *settings
@@ -336,6 +339,34 @@ impl Worker {
             {
                 phases::warn(frame.index, &pass, unreported);
             }
+        }
+    }
+
+    /// Takes the waiting screenshot request: one GPU copy of the picture this slot shows,
+    /// handed to the screenshot writer, which does the rest on its own thread.
+    fn screenshot(&self, capture: &mut MonitorCapture) {
+        self.shared.shot_wanted.store(false, Ordering::Release);
+        let taken = self
+            .shared
+            .shot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let Some((job, writer)) = taken else {
+            return;
+        };
+        let picture = match capture.snapshot() {
+            Ok(Some(snapshot)) => Ok(snapshot),
+            Ok(None) => {
+                Err("Screenshot not saved: there is no picture of the screen right now.".to_owned())
+            }
+            Err(error) => {
+                tracing::error!(%error, "the screenshot copy could not be made");
+                Err("Screenshot not saved (details in the log file).".to_owned())
+            }
+        };
+        if !writer.deliver(job, picture) {
+            tracing::warn!("the screenshot writer is busy; this screenshot is dropped");
         }
     }
 

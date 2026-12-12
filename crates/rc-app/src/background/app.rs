@@ -12,7 +12,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::autostart;
-use crate::config::{self, Config};
+use crate::config::{self, Config, DefaultFolders};
 use crate::engine::{EngineEvent, EngineSettings, ErrorSeverity, RecordingState, ReplayState};
 use crate::feedback;
 use crate::ipc::{self, Command};
@@ -40,7 +40,7 @@ pub struct App {
     pub hwnd: HWND,
     pub exe: PathBuf,
     pub config_path: PathBuf,
-    pub default_output: PathBuf,
+    pub default_folders: DefaultFolders,
     pub config: Config,
     pub tray: Tray,
     pub hotkeys: Hotkeys,
@@ -124,10 +124,8 @@ impl App {
                 self.tray.refresh();
             }
             Event::FolderNotOpened => {
-                self.tray.notify(
-                    paths::PRODUCT_NAME,
-                    "The output folder could not be opened.",
-                );
+                self.tray
+                    .notify(paths::PRODUCT_NAME, "The folder could not be opened.");
             }
         }
         None
@@ -137,6 +135,7 @@ impl App {
         with_engine(|engine| match action {
             Action::SaveClip => engine.save_clip(),
             Action::ToggleRecording => engine.toggle_recording(),
+            Action::Screenshot => engine.save_screenshot(),
         });
     }
 
@@ -194,6 +193,16 @@ impl App {
                     }
                     if missing {
                         self.tray.notify(paths::PRODUCT_NAME, CLIP_WITHOUT_PICTURE);
+                    }
+                    self.clear_operation_error();
+                }
+                EngineEvent::ScreenshotSaved { .. } => {
+                    if self.config.feedback_sounds {
+                        feedback::give(
+                            Cue::ScreenshotSaved,
+                            self.status.engine.audio,
+                            self.config.feedback_volume,
+                        );
                     }
                     self.clear_operation_error();
                 }
@@ -273,6 +282,7 @@ impl App {
                 },
                 hk(Action::ToggleRecording)
             ),
+            screenshot: format!("Save screenshot{}", hk(Action::Screenshot)),
         }
     }
 
@@ -280,9 +290,11 @@ impl App {
         match id {
             menu::SAVE_CLIP => Self::perform(Action::SaveClip),
             menu::TOGGLE_RECORDING => Self::perform(Action::ToggleRecording),
+            menu::SCREENSHOT => Self::perform(Action::Screenshot),
             menu::OPEN_EDITOR => self.open_editor(EditorStart::Empty),
             menu::EDIT_LAST_CLIP => self.open_editor(EditorStart::LatestClip),
-            menu::OPEN_FOLDER => self.open_output_folder(),
+            menu::OPEN_FOLDER => self.open_folder(self.config.output_folder.clone()),
+            menu::OPEN_SCREENSHOTS => self.open_folder(self.config.screenshots_folder.clone()),
             menu::SETTINGS => self.open_settings(),
             menu::QUIT => {
                 tracing::info!("quit from tray menu");
@@ -338,10 +350,7 @@ impl App {
             tracing::error!(error = %e, "cannot update autostart");
         }
         self.status.replay_seconds = self.config.replay_seconds;
-        self.status.hotkey_problems = self.hotkeys.apply(
-            self.config.hotkey_save_clip,
-            self.config.hotkey_toggle_recording,
-        );
+        self.status.hotkey_problems = self.hotkeys.apply(self.config.hotkeys());
         if let Some(p) = self.status.hotkey_problems.first() {
             self.tray.notify("Hotkey problem", p);
         }
@@ -375,7 +384,7 @@ impl App {
     }
 
     fn reload_config(&mut self) {
-        let defaults = Config::with_defaults(self.default_output.clone());
+        let defaults = Config::with_defaults(self.default_folders.clone());
         let outcome = config::load(&self.config_path, &defaults);
         if outcome.config == self.config {
             tracing::info!("config reloaded, unchanged");
@@ -387,10 +396,10 @@ impl App {
         self.arm_reminder();
     }
 
-    fn open_output_folder(&self) {
+    fn open_folder(&self, path: PathBuf) {
         // The window handle as a plain number, for the worker thread.
         let target = self.hwnd.0 as isize;
-        folder::open(self.config.output_folder.clone(), move || {
+        folder::open(path, move || {
             let hwnd = HWND(target as *mut core::ffi::c_void);
             // SAFETY: PostMessageW may be called from any thread with any handle value; if the
             // window is gone the call fails and nothing else happens.

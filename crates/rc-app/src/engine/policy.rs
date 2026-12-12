@@ -98,15 +98,21 @@ pub fn game_folder(game: Option<&str>) -> String {
     }
 }
 
-/// `dir\<stem>.mp4`, or `dir\<stem> (2).mp4` and so on: the first name for which `taken` is
-/// false. `taken` must cover both files on disk and names promised to jobs still running.
-pub fn unique_path(dir: &Path, stem: &str, taken: impl Fn(&Path) -> bool) -> PathBuf {
-    let first = dir.join(format!("{stem}.mp4"));
+/// `dir\<stem>.<extension>`, or `dir\<stem> (2).<extension>` and so on: the first name for
+/// which `taken` is false. `taken` must cover both files on disk and names promised to jobs
+/// still running.
+pub fn unique_path(
+    dir: &Path,
+    stem: &str,
+    extension: &str,
+    taken: impl Fn(&Path) -> bool,
+) -> PathBuf {
+    let first = dir.join(format!("{stem}.{extension}"));
     if !taken(&first) {
         return first;
     }
     (2u32..)
-        .map(|n| dir.join(format!("{stem} ({n}).mp4")))
+        .map(|n| dir.join(format!("{stem} ({n}).{extension}")))
         .find(|candidate| !taken(candidate))
         .unwrap_or(first)
 }
@@ -403,11 +409,13 @@ mod tests {
     #[test]
     fn existing_names_are_never_reused() {
         let dir = Path::new(r"D:\Clips");
-        let none = unique_path(dir, "A 1", |_| false);
+        let none = unique_path(dir, "A 1", "mp4", |_| false);
         assert_eq!(none, dir.join("A 1.mp4"));
         let taken = [dir.join("A 1.mp4"), dir.join("A 1 (2).mp4")];
-        let third = unique_path(dir, "A 1", |p| taken.iter().any(|t| t == p));
+        let third = unique_path(dir, "A 1", "mp4", |p| taken.iter().any(|t| t == p));
         assert_eq!(third, dir.join("A 1 (3).mp4"));
+        let shot = unique_path(dir, "A 1", "png", |p| taken.iter().any(|t| t == p));
+        assert_eq!(shot, dir.join("A 1.png"));
     }
 
     #[test]

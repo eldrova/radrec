@@ -6,16 +6,16 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, RichText};
 
+use super::keys::{self, HotkeyField};
 use super::programs::running_programs;
 use super::theme::{self, Icon, Press, Tone};
-use super::{COUNTDOWN, GameList, HotkeyField, START_RECORDING, SettingsApp, win};
+use super::{COUNTDOWN, GameList, START_RECORDING, SettingsApp, win};
 use crate::config::{
     self, Quality, REMINDER_PRESETS, REPLAY_MAX_SECONDS, REPLAY_MIN_SECONDS, REPLAY_PRESETS,
 };
 use crate::engine::sys::local_time;
 use crate::feedback;
 use crate::file_name;
-use crate::hotkey::{self, Verdict};
 use crate::ipc::{self, Command, Recording};
 use crate::sound::{self, Cue};
 
@@ -79,8 +79,8 @@ impl SettingsApp {
     }
 
     fn hotkey_row(&mut self, ui: &mut egui::Ui, field: HotkeyField, label: &str) {
-        let current = self.hotkey(field);
-        let capturing = self.capturing == Some(field);
+        let current = field.get(&self.draft);
+        let capturing = self.keys.capturing() == Some(field);
         let clicked = theme::row(ui, label, None, |ui| {
             let text = if capturing {
                 RichText::new("Press the keys…  Esc cancels").font(theme::semibold(13.0))
@@ -92,23 +92,15 @@ impl SettingsApp {
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .clicked()
         });
-        if clicked {
-            if capturing {
-                self.end_capture();
-            } else {
-                self.start_capture(field);
-            }
+        if clicked && let Some(problem) = self.keys.toggle(field) {
+            self.status = Some((problem, Tone::Bad));
         }
-        let warning = self.hotkey_advice(field);
-        let notes: Vec<(String, Tone)> = self
-            .probe_notes
-            .iter()
-            .filter(|(f, _)| *f == field)
-            .map(|(_, m)| (m.clone(), Tone::Bad))
-            .chain(warning.map(|w| (w, Tone::Warn)))
-            .collect();
-        for (note, tone) in &notes {
-            theme::status(ui, note, *tone);
+        let (refusal, advice) = self.keys.notes(&self.draft, field);
+        if let Some(refusal) = refusal {
+            theme::status(ui, refusal, Tone::Bad);
+        }
+        if let Some(advice) = advice {
+            theme::status(ui, &advice, Tone::Warn);
         }
     }
 
@@ -121,11 +113,10 @@ impl SettingsApp {
                 self.hotkey_row(ui, HotkeyField::SaveClip, "Save clip");
                 theme::divider(ui);
                 self.hotkey_row(ui, HotkeyField::ToggleRecording, "Start / stop recording");
-                if let Verdict::Rejected(msg) = hotkey::check_pair(
-                    self.draft.hotkey_save_clip,
-                    self.draft.hotkey_toggle_recording,
-                ) {
-                    theme::status(ui, &msg, Tone::Bad);
+                theme::divider(ui);
+                self.hotkey_row(ui, HotkeyField::Screenshot, "Save screenshot");
+                if let Some(conflict) = keys::conflict(&self.draft) {
+                    theme::status(ui, &conflict, Tone::Bad);
                 }
             },
         );
@@ -191,37 +182,16 @@ impl SettingsApp {
         });
     }
 
+    /// Where files go: clips and recordings first, screenshots below them.
     pub(super) fn output_section(&mut self, ui: &mut egui::Ui) {
-        theme::card(ui, "Output folder", None, |ui| {
-            ui.horizontal(|ui| {
-                let browse_width = 92.0;
-                let mut text = self.draft.output_folder.display().to_string();
-                let edit = ui.add(
-                    egui::TextEdit::singleline(&mut text)
-                        .desired_width(ui.available_width() - browse_width - 8.0)
-                        .margin(egui::vec2(8.0, 7.0)),
-                );
-                if edit.changed() {
-                    self.draft.output_folder = PathBuf::from(text);
-                    self.folder_error = None;
-                }
-                if theme::button(ui, "Browse…", Press::Allowed).clicked() {
-                    match win::pick_folder(&self.draft.output_folder) {
-                        Ok(Some(p)) => {
-                            self.draft.output_folder = p;
-                            self.folder_error = None;
-                        }
-                        Ok(None) => {}
-                        Err(e) => {
-                            self.status =
-                                Some((format!("Could not choose the folder: {e}"), Tone::Bad));
-                        }
-                    }
-                }
-            });
-            if let Some(error) = &self.folder_error {
-                theme::status(ui, error, Tone::Bad);
-            }
+        theme::card(ui, "Output folders", None, |ui| {
+            ui.label(RichText::new("Clips and recordings").color(theme::TEXT));
+            folder_row(
+                ui,
+                &mut self.draft.output_folder,
+                &mut self.folder_error,
+                &mut self.status,
+            );
             ui.add(
                 egui::Label::new(theme::muted(&format!(
                     "Clips go to {}\\<game>\\ and recordings to {}\\<game>\\ inside it; Desktop \
@@ -232,18 +202,38 @@ impl SettingsApp {
                 .wrap(),
             );
             theme::divider(ui);
-            self.file_name_rows(ui);
+            ui.label(RichText::new("Screenshots").color(theme::TEXT));
+            folder_row(
+                ui,
+                &mut self.draft.screenshots_folder,
+                &mut self.screenshots_error,
+                &mut self.status,
+            );
+            ui.add(
+                egui::Label::new(theme::muted(
+                    "Lossless PNG at full resolution, in <game>\\ inside it; Desktop when no game \
+                     runs.",
+                ))
+                .wrap(),
+            );
         });
+    }
+
+    pub(super) fn file_name_section(&mut self, ui: &mut egui::Ui) {
+        theme::card(
+            ui,
+            "File names",
+            Some(
+                "Used for clips, recordings and screenshots. The game's folder stays even \
+                 without %GAME.",
+            ),
+            |ui| self.file_name_rows(ui),
+        );
     }
 
     /// The file name format: the field with its reset button, the placeholders, presets and an
     /// example of the result.
     fn file_name_rows(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("File name").color(theme::TEXT));
-        ui.add_space(-6.0);
-        ui.label(theme::muted(
-            "Used for clips and recordings. The game's folder stays even without %GAME.",
-        ));
         let format = &mut self.draft.file_name_format;
         ui.horizontal(|ui| {
             let reset_width = 32.0;
@@ -513,11 +503,11 @@ impl SettingsApp {
             };
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if theme::primary_button(ui, "Save", save).clicked() {
-                    self.end_capture();
+                    self.keys.end();
                     self.save();
                 }
                 if theme::button(ui, "Cancel", cancel).clicked() {
-                    self.end_capture();
+                    self.keys.end();
                     self.draft.clone_from(&self.saved);
                     self.custom_replay = !REPLAY_PRESETS.contains(&self.draft.replay_seconds);
                     self.folder_error = None;
@@ -556,5 +546,40 @@ fn quality_caption(quality: Quality) -> &'static str {
         Quality::Low => "Small files: about 9 Mbit/s, 34 MB per 30 sec clip.",
         Quality::Medium => "Recommended: about 12.5 Mbit/s, 48 MB per 30 sec clip.",
         Quality::High => "Best picture: about 21 Mbit/s, 78 MB per 30 sec clip.",
+    }
+}
+
+/// A folder field with its Browse button, then the folder's error, if any.
+fn folder_row(
+    ui: &mut egui::Ui,
+    folder: &mut PathBuf,
+    error: &mut Option<String>,
+    status: &mut Option<(String, Tone)>,
+) {
+    ui.horizontal(|ui| {
+        let browse_width = 92.0;
+        let mut text = folder.display().to_string();
+        let edit = ui.add(
+            egui::TextEdit::singleline(&mut text)
+                .desired_width(ui.available_width() - browse_width - 8.0)
+                .margin(egui::vec2(8.0, 7.0)),
+        );
+        if edit.changed() {
+            *folder = PathBuf::from(text);
+            *error = None;
+        }
+        if theme::button(ui, "Browse…", Press::Allowed).clicked() {
+            match win::pick_folder(folder) {
+                Ok(Some(p)) => {
+                    *folder = p;
+                    *error = None;
+                }
+                Ok(None) => {}
+                Err(e) => *status = Some((format!("Could not choose the folder: {e}"), Tone::Bad)),
+            }
+        }
+    });
+    if let Some(message) = error {
+        theme::status(ui, message, Tone::Bad);
     }
 }

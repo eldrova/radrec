@@ -285,6 +285,16 @@ impl Converter {
         if let Some(timer) = &mut self.timer {
             timer.end(&self.immediate);
         }
+        Ok(self.mark())
+    }
+
+    /// Marks this point in the immediate context's command stream and
+    /// flushes: [`is_finished`](Self::is_finished) reports the returned id
+    /// done once the GPU has executed everything issued before it, by any
+    /// user of the immediate context. A conversion ends with one; a copy of
+    /// a captured frame issued after its conversion needs another, so the
+    /// frame is not returned to the compositor while the copy reads it.
+    pub(crate) fn mark(&mut self) -> ConversionId {
         let id = ConversionId(self.next_finished);
         self.next_finished = (self.next_finished + 1) % FINISHED_QUERIES;
         if let Some(query) = self.finished.get(id.0) {
@@ -295,7 +305,7 @@ impl Converter {
         }
         // SAFETY: plain call on the live immediate context.
         unsafe { self.immediate.Flush() };
-        Ok(id)
+        id
     }
 
     /// True once the GPU has executed everything a conversion drew, and so

@@ -1,6 +1,9 @@
-//! The few operating-system facts the engine needs directly: free disk space, local time and
-//! a COM apartment that outlives the engine's threads.
-#![expect(unsafe_code, reason = "Win32 disk-space, clock and COM FFI")]
+//! The few operating-system facts the engine needs directly: free disk space, local time, a
+//! COM apartment that outlives the engine's threads and background priority for a thread.
+#![expect(
+    unsafe_code,
+    reason = "Win32 disk-space, clock, COM and thread priority FFI"
+)]
 
 use std::path::Path;
 use std::sync::Once;
@@ -8,6 +11,9 @@ use std::sync::Once;
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows::Win32::System::Com::CoIncrementMTAUsage;
 use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::System::Threading::{
+    GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
+};
 use windows::core::HSTRING;
 
 use super::policy::LocalTime;
@@ -30,6 +36,17 @@ pub fn keep_com_alive() {
             Err(error) => tracing::error!(%error, "CoIncrementMTAUsage failed"),
         }
     });
+}
+
+/// Puts the calling thread into background mode for the rest of its life: lowest CPU
+/// priority, and low disk and memory priority, so its work waits for everything a game does.
+pub fn background_priority() {
+    // SAFETY: GetCurrentThread returns a pseudo handle that needs no closing; background mode
+    // may only be entered for the calling thread, which is what that handle names.
+    let entered = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) };
+    if let Err(error) = entered {
+        tracing::warn!(%error, "the thread could not enter background mode");
+    }
 }
 
 /// Bytes the current user may still write to the volume that holds `dir`.

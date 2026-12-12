@@ -1,14 +1,16 @@
 ; RadREC setup (Inno Setup 6). Build the app first, then compile this file:
 ;   cargo build --release -p rc-app
-;   ISCC.exe installer\radrec.iss        -> out\release\RadREC-Setup.exe
+;   ISCC.exe installer\radrec.iss        -> out\release\RadREC-Setup-<version>.exe
 ; radrec.ico is a copy of the icon the app's build script makes (target\release\build\rc-app\*\out\app.ico).
 
 #define Exe "..\target\release\RadREC.exe"
+; The version comes from the exe (the workspace Cargo.toml), so the setup is never mislabelled.
+#define Version GetStringFileInfo(Exe, "ProductVersion")
 
 [Setup]
 AppId={{6F0B1A52-3C3E-4D0B-9E0A-7C2B8D51A9E4}
 AppName=RadREC
-AppVersion={#GetStringFileInfo(Exe, "ProductVersion")}
+AppVersion={#Version}
 AppPublisher=Eldrova
 AppPublisherURL=https://github.com/eldrova/radrec
 ; Per user, no administrator rights: the app never needs them either.
@@ -20,7 +22,8 @@ ArchitecturesInstallIn64BitMode=x64compatible
 ; Windows 11: borderless monitor capture needs it.
 MinVersion=10.0.22000
 OutputDir=..\out\release
-OutputBaseFilename=RadREC-Setup
+OutputBaseFilename=RadREC-Setup-{#Version}
+VersionInfoVersion={#Version}
 SetupIconFile=radrec.ico
 UninstallDisplayIcon={app}\RadREC.exe
 UninstallDisplayName=RadREC

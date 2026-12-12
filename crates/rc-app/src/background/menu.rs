@@ -16,6 +16,8 @@ pub const SETTINGS: usize = 4;
 pub const QUIT: usize = 5;
 pub const EDIT_LAST_CLIP: usize = 6;
 pub const OPEN_EDITOR: usize = 7;
+pub const SCREENSHOT: usize = 8;
+pub const OPEN_SCREENSHOTS: usize = 9;
 
 /// The texts that depend on the current state.
 #[derive(Debug)]
@@ -23,6 +25,7 @@ pub struct MenuModel {
     pub status_lines: Vec<String>,
     pub save_clip: String,
     pub toggle_recording: String,
+    pub screenshot: String,
 }
 
 /// Shows the menu at (`x`, `y`) and blocks, running a nested message loop, until the user picks
@@ -68,6 +71,12 @@ fn fill_and_track(
             TOGGLE_RECORDING,
             &HSTRING::from(model.toggle_recording.as_str()),
         )?;
+        AppendMenuW(
+            menu,
+            MF_STRING,
+            SCREENSHOT,
+            &HSTRING::from(model.screenshot.as_str()),
+        )?;
         AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null())?;
         AppendMenuW(menu, MF_STRING, OPEN_EDITOR, w!("Open editor"))?;
         AppendMenuW(
@@ -76,7 +85,13 @@ fn fill_and_track(
             EDIT_LAST_CLIP,
             w!("Edit last clip on editor"),
         )?;
-        AppendMenuW(menu, MF_STRING, OPEN_FOLDER, w!("Open output folder"))?;
+        AppendMenuW(menu, MF_STRING, OPEN_FOLDER, w!("Open videos folder"))?;
+        AppendMenuW(
+            menu,
+            MF_STRING,
+            OPEN_SCREENSHOTS,
+            w!("Open screenshots folder"),
+        )?;
         AppendMenuW(menu, MF_STRING, SETTINGS, w!("Settings…"))?;
         AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null())?;
         AppendMenuW(menu, MF_STRING, QUIT, w!("Quit"))?;

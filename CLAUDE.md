@@ -55,7 +55,7 @@ $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"
 - Long tests that the normal run skips: `cargo test -p rc-mux --release -- --ignored large thirty` (two 4.4 GB files, a thirty-hour timeline; about two minutes).
 - FFmpeg/ffprobe (verification only, never a dependency of the app): `C:\Users\Home\AppData\Local\Microsoft\WinGet\Packages\Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe\ffmpeg-9.1-full_build\bin\`
 - Test output (recordings, dumps) goes in `out\` at the repo root, which is git-ignored.
-- Setup program (Inno Setup 6, installed per user): `& "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe" installer\radrec.iss` after a release build; writes `out\release\RadREC-Setup.exe`, the file attached to a GitHub release.
+- Setup program (Inno Setup 6, installed per user): `& "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe" installer\radrec.iss` after a release build; writes `out\release\RadREC-Setup-<version>.exe` (version read from the exe), the file attached to a GitHub release.
 
 ## Code rules
 

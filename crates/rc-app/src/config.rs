@@ -60,14 +60,41 @@ impl Quality {
     }
 }
 
+/// The folders a fresh configuration starts with; they depend on the user's libraries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DefaultFolders {
+    /// Clips and recordings: `<Videos>\RadREC`.
+    pub output: PathBuf,
+    /// Screenshots: `<Pictures>\RadREC Screenshots`.
+    pub screenshots: PathBuf,
+}
+
+impl DefaultFolders {
+    /// Both folders under one test folder.
+    #[cfg(test)]
+    pub fn under(root: &Path) -> Self {
+        Self {
+            output: root.join("Videos"),
+            screenshots: root.join("Screenshots"),
+        }
+    }
+}
+
+/// The hotkeys the screenshot action falls back to, in order, when its default is already
+/// taken by one of the other two (a settings file from before screenshots existed).
+const SCREENSHOT_FALLBACKS: [&str; 4] = ["Alt+F11", "Alt+F12", "Ctrl+Alt+F11", "Ctrl+Alt+F12"];
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Config {
     /// Length of the replay buffer and of saved clips, in seconds.
     pub replay_seconds: u32,
     pub hotkey_save_clip: Hotkey,
     pub hotkey_toggle_recording: Hotkey,
+    pub hotkey_screenshot: Hotkey,
     /// Root output folder; clips and recordings go in subfolders.
     pub output_folder: PathBuf,
+    /// Screenshots go in `<game>` subfolders of this folder.
+    pub screenshots_folder: PathBuf,
     pub start_with_windows: bool,
     pub feedback_sounds: bool,
     /// Percent, 0..=[`MAX_FEEDBACK_VOLUME`].
@@ -87,13 +114,15 @@ pub struct Config {
 }
 
 impl Config {
-    /// Defaults, given the default output folder (which depends on the user's Videos library).
-    pub fn with_defaults(default_output: PathBuf) -> Self {
+    /// Defaults, given the default folders (which depend on the user's libraries).
+    pub fn with_defaults(folders: DefaultFolders) -> Self {
         Self {
             replay_seconds: 60,
             hotkey_save_clip: Hotkey::default_save_clip(),
             hotkey_toggle_recording: Hotkey::default_toggle_recording(),
-            output_folder: default_output,
+            hotkey_screenshot: Hotkey::default_screenshot(),
+            output_folder: folders.output,
+            screenshots_folder: folders.screenshots,
             start_with_windows: true,
             feedback_sounds: true,
             feedback_volume: DEFAULT_FEEDBACK_VOLUME,
@@ -115,6 +144,15 @@ impl Config {
         self.output_folder.join(RECORDINGS_SUBFOLDER)
     }
 
+    /// The three hotkeys: save clip, start/stop recording, screenshot.
+    pub fn hotkeys(&self) -> [Hotkey; 3] {
+        [
+            self.hotkey_save_clip,
+            self.hotkey_toggle_recording,
+            self.hotkey_screenshot,
+        ]
+    }
+
     /// Validates the whole configuration. Returns user-facing messages; empty means valid.
     pub fn validate(&self) -> Vec<String> {
         let mut problems = Vec::new();
@@ -123,14 +161,12 @@ impl Config {
                 "The replay length must be between {REPLAY_MIN_SECONDS} and {REPLAY_MAX_SECONDS} seconds."
             ));
         }
-        for h in [self.hotkey_save_clip, self.hotkey_toggle_recording] {
+        for h in self.hotkeys() {
             if let Verdict::Rejected(msg) = hotkey::check(h) {
                 problems.push(msg);
             }
         }
-        if let Verdict::Rejected(msg) =
-            hotkey::check_pair(self.hotkey_save_clip, self.hotkey_toggle_recording)
-        {
+        if let Verdict::Rejected(msg) = hotkey::check_distinct(&self.hotkeys()) {
             problems.push(msg);
         }
         if self.feedback_volume > MAX_FEEDBACK_VOLUME {
@@ -147,6 +183,10 @@ impl Config {
         if !self.output_folder.is_absolute() {
             problems.push("The output folder must be a full path (e.g. D:\\Videos).".to_owned());
         }
+        if !self.screenshots_folder.is_absolute() {
+            problems
+                .push("The screenshots folder must be a full path (e.g. D:\\Pictures).".to_owned());
+        }
         for name in self.always_game.iter().chain(&self.never_game) {
             if normalize_exe_name(name).is_none() {
                 problems.push(format!("Invalid program name: {name}"));
@@ -160,12 +200,14 @@ impl Config {
     /// saves; it touches the disk and may take long on a folder that is slow to answer.
     pub fn probe_output(&self) -> std::io::Result<()> {
         for dir in [self.clips_folder(), self.recordings_folder()] {
-            fs::create_dir_all(&dir)?;
-            let probe = dir.join(format!(".rc-write-test-{}.tmp", std::process::id()));
-            fs::File::create(&probe)?;
-            fs::remove_file(&probe)?;
+            probe_folder(&dir)?;
         }
         Ok(())
+    }
+
+    /// As [`Self::probe_output`], for the screenshots folder.
+    pub fn probe_screenshots(&self) -> std::io::Result<()> {
+        probe_folder(&self.screenshots_folder)
     }
 
     /// Serializes to TOML with a short header comment.
@@ -173,6 +215,14 @@ impl Config {
         let body = toml::to_string_pretty(self).context("serializing config")?;
         Ok(format!("{FILE_HEADER}{body}"))
     }
+}
+
+/// Creates `dir`, then creates and deletes a small file in it.
+fn probe_folder(dir: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dir)?;
+    let probe = dir.join(format!(".rc-write-test-{}.tmp", std::process::id()));
+    fs::File::create(&probe)?;
+    fs::remove_file(&probe)
 }
 
 /// Normalizes an executable name for the game lists: trimmed, lower case, must be a bare file name
@@ -239,7 +289,9 @@ pub fn parse_lenient(text: &str, defaults: &Config) -> (Config, Vec<String>) {
     field!(replay_seconds);
     field!(hotkey_save_clip);
     field!(hotkey_toggle_recording);
+    field!(hotkey_screenshot);
     field!(output_folder);
+    field!(screenshots_folder);
     field!(start_with_windows);
     field!(feedback_sounds);
     field!(feedback_volume);
@@ -257,12 +309,24 @@ pub fn parse_lenient(text: &str, defaults: &Config) -> (Config, Vec<String>) {
         }
     }
 
-    repair(&mut cfg, defaults, &mut issues);
+    let screenshot_in_file = if table.contains_key("hotkey_screenshot") {
+        InFile::Yes
+    } else {
+        InFile::No
+    };
+    repair(&mut cfg, defaults, screenshot_in_file, &mut issues);
     (cfg, issues)
 }
 
+/// Whether a setting was written in the file or taken from the defaults.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InFile {
+    Yes,
+    No,
+}
+
 /// Fixes values that parsed but are out of range, recording each repair.
-fn repair(cfg: &mut Config, defaults: &Config, issues: &mut Vec<String>) {
+fn repair(cfg: &mut Config, defaults: &Config, screenshot: InFile, issues: &mut Vec<String>) {
     let clamped = cfg
         .replay_seconds
         .clamp(REPLAY_MIN_SECONDS, REPLAY_MAX_SECONDS);
@@ -284,6 +348,11 @@ fn repair(cfg: &mut Config, defaults: &Config, issues: &mut Vec<String>) {
             defaults.hotkey_toggle_recording,
             "start/stop recording",
         ),
+        (
+            &mut cfg.hotkey_screenshot,
+            defaults.hotkey_screenshot,
+            "screenshot",
+        ),
     ] {
         if let Verdict::Rejected(msg) = hotkey::check(*hk) {
             issues.push(format!(
@@ -293,18 +362,41 @@ fn repair(cfg: &mut Config, defaults: &Config, issues: &mut Vec<String>) {
         }
     }
     if matches!(
-        hotkey::check_pair(cfg.hotkey_save_clip, cfg.hotkey_toggle_recording),
+        hotkey::check_distinct(&[cfg.hotkey_save_clip, cfg.hotkey_toggle_recording]),
         Verdict::Rejected(_)
     ) {
         issues.push("Both hotkeys were the same; they were reset to their defaults.".to_owned());
         cfg.hotkey_save_clip = defaults.hotkey_save_clip;
         cfg.hotkey_toggle_recording = defaults.hotkey_toggle_recording;
     }
+    let others = [cfg.hotkey_save_clip, cfg.hotkey_toggle_recording];
+    if others.contains(&cfg.hotkey_screenshot) {
+        // Silent for a file from before screenshots existed: the default was simply taken.
+        if screenshot == InFile::Yes {
+            issues.push(format!(
+                "The screenshot hotkey {} was also used by another action; it was changed.",
+                cfg.hotkey_screenshot
+            ));
+        }
+        cfg.hotkey_screenshot = SCREENSHOT_FALLBACKS
+            .iter()
+            .filter_map(|text| text.parse::<Hotkey>().ok())
+            .find(|hk| !others.contains(hk))
+            .unwrap_or(defaults.hotkey_screenshot);
+    }
     if cfg.output_folder.as_os_str().is_empty() || !cfg.output_folder.is_absolute() {
         if !cfg.output_folder.as_os_str().is_empty() {
             issues.push("The output folder was not a full path; using the default.".to_owned());
         }
         cfg.output_folder.clone_from(&defaults.output_folder);
+    }
+    if cfg.screenshots_folder.as_os_str().is_empty() || !cfg.screenshots_folder.is_absolute() {
+        if !cfg.screenshots_folder.as_os_str().is_empty() {
+            issues
+                .push("The screenshots folder was not a full path; using the default.".to_owned());
+        }
+        cfg.screenshots_folder
+            .clone_from(&defaults.screenshots_folder);
     }
     if cfg.feedback_volume > MAX_FEEDBACK_VOLUME {
         issues.push(format!(
@@ -434,7 +526,10 @@ mod tests {
     use super::*;
 
     fn defaults() -> Config {
-        Config::with_defaults(PathBuf::from(r"C:\Users\Test\Videos\RadREC"))
+        Config::with_defaults(DefaultFolders {
+            output: PathBuf::from(r"C:\Users\Test\Videos\RadREC"),
+            screenshots: PathBuf::from(r"C:\Users\Test\Pictures\RadREC Screenshots"),
+        })
     }
 
     fn temp_dir(tag: &str) -> PathBuf {
@@ -450,6 +545,8 @@ mod tests {
         assert_eq!(d.replay_seconds, 60);
         assert_eq!(d.hotkey_save_clip.to_string(), "Alt+F10");
         assert_eq!(d.hotkey_toggle_recording.to_string(), "Alt+F9");
+        assert_eq!(d.hotkey_screenshot.to_string(), "Alt+F11");
+        assert!(d.screenshots_folder.ends_with("RadREC Screenshots"));
         assert!(d.start_with_windows && d.feedback_sounds && d.capture_cursor);
         assert_eq!(d.quality, Quality::Medium);
         assert!(d.validate().is_empty());
@@ -487,6 +584,8 @@ mod tests {
         let mut c = defaults();
         c.replay_seconds = 120;
         c.hotkey_save_clip = "Ctrl+Alt+F11".parse().unwrap();
+        c.hotkey_screenshot = "Ctrl+Shift+F12".parse().unwrap();
+        c.screenshots_folder = PathBuf::from(r"E:\Shots");
         c.quality = Quality::High;
         c.feedback_volume = 15;
         c.file_name_format = "%DD.%MM.%CCYY %hh-%mm %GAME".to_owned();
@@ -497,7 +596,27 @@ mod tests {
         assert!(issues.is_empty(), "{issues:?}");
         assert_eq!(back, c);
         assert!(text.contains("hotkey_save_clip = \"Ctrl+Alt+F11\""));
+        assert!(text.contains("hotkey_screenshot = \"Ctrl+Shift+F12\""));
         assert!(text.contains("quality = \"high\""));
+    }
+
+    #[test]
+    fn a_file_from_before_screenshots_keeps_its_hotkeys() {
+        // The user had put "save clip" on the key that is now the screenshot default.
+        let text = "hotkey_save_clip = \"Alt+F11\"\nhotkey_toggle_recording = \"Alt+F12\"\n";
+        let (c, issues) = parse_lenient(text, &defaults());
+        assert!(issues.is_empty(), "{issues:?}");
+        assert_eq!(c.hotkey_save_clip.to_string(), "Alt+F11");
+        assert_eq!(c.hotkey_toggle_recording.to_string(), "Alt+F12");
+        assert_eq!(c.hotkey_screenshot.to_string(), "Ctrl+Alt+F11");
+        assert!(c.validate().is_empty());
+        assert_eq!(c.screenshots_folder, defaults().screenshots_folder);
+
+        // Written in the file and clashing: changed, and said so.
+        let text = "hotkey_screenshot = \"Alt+F10\"\n";
+        let (c, issues) = parse_lenient(text, &defaults());
+        assert_eq!(issues.len(), 1, "{issues:?}");
+        assert_eq!(c.hotkey_screenshot.to_string(), "Alt+F11");
     }
 
     #[test]
@@ -627,6 +746,9 @@ mod tests {
         for sub in [c.clips_folder(), c.recordings_folder()] {
             assert_eq!(fs::read_dir(&sub).unwrap().count(), 0, "{}", sub.display());
         }
+        c.screenshots_folder = dir.join("shots");
+        c.probe_screenshots().unwrap();
+        assert_eq!(fs::read_dir(dir.join("shots")).unwrap().count(), 0);
         // A path that runs through a file can never become a folder.
         let file = dir.join("a-file");
         fs::write(&file, b"x").unwrap();

@@ -31,7 +31,8 @@
 //!   times its loop.
 //! * [`audio`], [`stages`]: starting, watching and restarting the audio pipeline, the video
 //!   thread and the game detector.
-//! * [`clips`], [`recording`]: everything that touches the disk, on their own threads.
+//! * [`clips`], [`recording`], [`screenshots`]: everything that touches the disk, on their own
+//!   threads.
 //! * [`controller`]: owns the stages and turns the shell's commands into work for them.
 //! * [`real`]: the handle the shell holds, and the supervisor that keeps a controller running.
 
@@ -48,6 +49,7 @@ pub mod quality;
 pub mod real;
 pub mod recording;
 pub mod router;
+pub mod screenshots;
 pub mod sight;
 pub mod stages;
 #[cfg(feature = "diagnostics")]
@@ -69,6 +71,7 @@ pub struct EngineSettings {
     pub replay_length: Duration,
     pub clips_folder: PathBuf,
     pub recordings_folder: PathBuf,
+    pub screenshots_folder: PathBuf,
     pub capture_cursor: bool,
     pub quality: Quality,
     /// See [`crate::file_name`].
@@ -83,6 +86,7 @@ impl From<&Config> for EngineSettings {
             replay_length: Duration::from_secs(u64::from(c.replay_seconds)),
             clips_folder: c.clips_folder(),
             recordings_folder: c.recordings_folder(),
+            screenshots_folder: c.screenshots_folder.clone(),
             capture_cursor: c.capture_cursor,
             quality: c.quality,
             file_name_format: c.file_name_format.clone(),
@@ -98,6 +102,8 @@ pub trait Engine {
     fn save_clip(&mut self);
     /// Start a recording if none is running, otherwise stop it.
     fn toggle_recording(&mut self);
+    /// Save the picture on screen as a PNG at the captured resolution.
+    fn save_screenshot(&mut self);
     /// Apply changed settings without restarting the process.
     fn apply_settings(&mut self, settings: &EngineSettings);
     /// Stop everything, finishing any recording in progress, and wait for engine threads to end.
@@ -199,6 +205,9 @@ pub enum EngineEvent {
     RecordingFinished {
         path: PathBuf,
         duration: Duration,
+    },
+    ScreenshotSaved {
+        path: PathBuf,
     },
     /// `message` is user-facing; details belong in the log.
     Error {

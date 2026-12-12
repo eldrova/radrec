@@ -50,6 +50,7 @@ pub(super) enum Command {
     Wait(Duration),
     Clip,
     ToggleRecording,
+    Screenshot,
     Stats,
     /// Shows the recording reminder as if the recording had run this long.
     Reminder(Duration),
@@ -167,6 +168,7 @@ pub(super) fn parse_command(line: &str) -> anyhow::Result<Command> {
     Ok(match verb {
         "wait" => Command::Wait(parse_seconds(word()?)?),
         "clip" => Command::Clip,
+        "shot" => Command::Screenshot,
         "rec" => Command::ToggleRecording,
         "stats" => Command::Stats,
         "reminder" => Command::Reminder(parse_seconds(word()?)?),
@@ -277,6 +279,7 @@ mod tests {
             Command::Wait(Duration::from_millis(250))
         );
         assert_eq!(parse_command("clip")?, Command::Clip);
+        assert_eq!(parse_command("shot")?, Command::Screenshot);
         assert_eq!(parse_command("rec")?, Command::ToggleRecording);
         assert_eq!(
             parse_command("set replay 120")?,

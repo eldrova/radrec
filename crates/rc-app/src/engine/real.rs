@@ -1,3 +1,4 @@
+// ohmyrust:allow CLONE_DENSITY reason="each clone hands an owned sender or the shared name list to a worker thread once, when the engine starts; none is on a per-frame path"
 //! The real engine as the shell sees it: a handle whose methods return at once, and behind it
 //! a supervisor thread that keeps a [`Controller`] running.
 //!
@@ -59,6 +60,7 @@ use super::controller::{Controller, End};
 use super::diag::{DebugCommand, DebugOptions, Faults};
 use super::policy::{self, Backoff, LocalTime};
 use super::recording::{self, Continued, StopCause};
+use super::screenshots::{self, ScreenshotWriter};
 use super::{
     AudioCapture, Engine, EngineEvent, EngineSettings, EngineState, ErrorSeverity, EventSink,
     ReplayState, sys,
@@ -83,6 +85,9 @@ pub enum Msg {
         press_qpc: i64,
         time: LocalTime,
     },
+    Screenshot {
+        time: LocalTime,
+    },
     Apply(EngineSettings),
     /// Something the controller reads from shared state has changed (a stage's status, the
     /// detected game, the shutdown flag): look now rather than at the next tick.
@@ -100,6 +105,7 @@ pub enum Msg {
     },
     RecordingDone(recording::Done),
     ClipDone(clips::Done),
+    ScreenshotDone(screenshots::Done),
     /// A recording that an earlier run left unfinished has been repaired.
     Recovered {
         path: PathBuf,
@@ -155,11 +161,16 @@ pub fn reap_then<T: Send + 'static>(name: &str, value: T, then: impl FnOnce() + 
 pub struct Names(Arc<Mutex<HashSet<PathBuf>>>);
 
 impl Names {
-    /// A path in `dir` that no file and no running job has. Looks at the disk: for worker
-    /// threads only.
+    /// A path in `dir` that no file and no running job has: `<stem>.mp4`. Looks at the disk:
+    /// for worker threads only.
     pub fn reserve(&self, dir: &Path, stem: &str) -> PathBuf {
+        self.reserve_as(dir, stem, "mp4")
+    }
+
+    /// As [`Self::reserve`], with another extension.
+    pub fn reserve_as(&self, dir: &Path, stem: &str, extension: &str) -> PathBuf {
         let mut taken = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let path = policy::unique_path(dir, stem, |candidate| {
+        let path = policy::unique_path(dir, stem, extension, |candidate| {
             taken.contains(candidate)
                 || candidate.exists()
                 || rc_mux::clip_part_path(candidate).exists()
@@ -182,6 +193,7 @@ pub struct Host {
     pub events: EventSink,
     pub shutdown: Arc<AtomicBool>,
     pub clips: ClipWriter,
+    pub shots: ScreenshotWriter,
     pub names: Names,
     /// Clips and recordings handed to a worker that has not reported yet.
     pub jobs: usize,
@@ -241,6 +253,15 @@ impl Host {
         }
     }
 
+    pub fn screenshot_done(&self, done: screenshots::Done) {
+        match done.result {
+            Ok(path) => {
+                self.events.send(EngineEvent::ScreenshotSaved { path });
+            }
+            Err(message) => self.operation_error(message),
+        }
+    }
+
     pub fn recording_done(&mut self, done: recording::Done) {
         self.jobs = self.jobs.saturating_sub(1);
         let continued = if self.continued.remove(&done.id) {
@@ -281,8 +302,12 @@ impl Host {
             Msg::ToggleRecording { .. } => {
                 self.operation_error("Recording not started: the recording engine is restarting.");
             }
+            Msg::Screenshot { .. } => {
+                self.operation_error("Screenshot not saved: the recording engine is restarting.");
+            }
             Msg::Apply(new) => *settings = new,
             Msg::ClipDone(done) => self.clip_done(done),
+            Msg::ScreenshotDone(done) => self.screenshot_done(done),
             Msg::RecordingDone(done) => self.recording_done(done),
             Msg::Recovered { path, duration } => self.recovered(path, duration),
             // A pipeline that finished starting for a controller that is gone.
@@ -354,6 +379,7 @@ impl RealEngine {
             events,
             shutdown: Arc::clone(&shutdown),
             clips: ClipWriter::spawn(tx.clone(), names.clone())?,
+            shots: ScreenshotWriter::spawn(tx.clone(), names.clone())?,
             names,
             jobs: 0,
             pending_clips: 0,
@@ -446,6 +472,13 @@ impl Engine for RealEngine {
         tracing::info!("engine: toggle_recording");
         self.send(Msg::ToggleRecording {
             press_qpc,
+            time: sys::local_time(),
+        });
+    }
+
+    fn save_screenshot(&mut self) {
+        tracing::info!("engine: save_screenshot");
+        self.send(Msg::Screenshot {
             time: sys::local_time(),
         });
     }

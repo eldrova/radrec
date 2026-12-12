@@ -17,6 +17,7 @@ use rc_detect::{Detector, DetectorConfig};
 use super::policy::{self, Backoff};
 use super::real::{Msg, nudge, reap};
 use super::router::Router;
+use super::screenshots::{ShotJob, ShotSender};
 use super::timeline::{Timeline, ticks_to_duration};
 #[cfg(feature = "diagnostics")]
 use super::video::VideoFault;
@@ -112,6 +113,11 @@ impl VideoStage {
             self.watch = watch;
             self.handle.watch_updates(watch);
         }
+    }
+
+    /// See [`VideoHandle::screenshot`].
+    pub fn screenshot(&self, job: ShotJob, writer: ShotSender) -> bool {
+        self.handle.screenshot(job, writer)
     }
 
     #[cfg(feature = "diagnostics")]

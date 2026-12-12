@@ -3,6 +3,7 @@
 //! toolkit (eframe/egui with the glow renderer). The look lives in [`theme`].
 
 mod capture;
+mod keys;
 mod programs;
 mod sections;
 pub mod theme;
@@ -17,15 +18,11 @@ use eframe::egui::{self, RichText};
 
 use crate::autostart;
 use crate::config::{self, Config, REPLAY_PRESETS};
-use crate::hotkey::{self, Verdict};
 use crate::ipc::{self, Command, Delivery};
 use crate::paths;
-use capture::Press;
+use keys::KeyEditor;
 use programs::RunningProgram;
 use theme::Tone;
-
-/// How often a capturing hotkey field looks for the key that was pressed.
-const CAPTURE_POLL: Duration = Duration::from_millis(30);
 
 /// The RadREC logo at 64 x 64, straight-alpha RGBA, made by `build.rs`.
 const WINDOW_ICON: &[u8; 64 * 64 * 4] =
@@ -64,8 +61,10 @@ static START_RECORDING: AtomicBool = AtomicBool::new(false);
 /// Runs the settings window until it is closed. The caller holds the single-instance mutex.
 pub fn run() -> anyhow::Result<()> {
     let config_path = paths::config_file()?;
-    let default_output = paths::default_output_folder()?;
-    let outcome = config::load(&config_path, &Config::with_defaults(default_output));
+    let outcome = config::load(
+        &config_path,
+        &Config::with_defaults(paths::default_folders()?),
+    );
 
     let viewport = egui::ViewportBuilder::default()
         .with_title(ipc::SETTINGS_TITLE)
@@ -94,12 +93,6 @@ pub fn run() -> anyhow::Result<()> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HotkeyField {
-    SaveClip,
-    ToggleRecording,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GameList {
     Always,
     Never,
@@ -115,12 +108,9 @@ struct SettingsApp {
     needs_rewrite: bool,
     /// Why the recordings folder cannot be used, shown next to the field.
     folder_error: Option<String>,
-    capturing: Option<HotkeyField>,
-    /// The hotkeys the file had when this window opened (save clip, toggle recording). The
-    /// user saw the advice about them when they chose them, so it is not repeated.
-    opened_hotkeys: (hotkey::Hotkey, hotkey::Hotkey),
-    /// Result of probing a newly captured combination: field and message.
-    probe_notes: Vec<(HotkeyField, String)>,
+    /// Why the screenshots folder cannot be used, shown next to the field.
+    screenshots_error: Option<String>,
+    keys: KeyEditor,
     custom_replay: bool,
     new_entry: [String; 2],
     running: Option<Vec<RunningProgram>>,
@@ -129,8 +119,6 @@ struct SettingsApp {
     countdown: Option<Instant>,
     confirm_close: bool,
     allow_close: bool,
-    /// The window's key messages can be read (see [`capture`]).
-    capture_ready: bool,
 }
 
 impl SettingsApp {
@@ -138,17 +126,13 @@ impl SettingsApp {
         let custom_replay = !REPLAY_PRESETS.contains(&outcome.config.replay_seconds);
         Self {
             config_path,
-            opened_hotkeys: (
-                outcome.config.hotkey_save_clip,
-                outcome.config.hotkey_toggle_recording,
-            ),
+            keys: KeyEditor::new(&outcome.config),
             saved: outcome.config.clone(),
             draft: outcome.config,
             needs_rewrite: !outcome.issues.is_empty(),
             load_issues: outcome.issues,
             folder_error: None,
-            capturing: None,
-            probe_notes: Vec::new(),
+            screenshots_error: None,
             custom_replay,
             new_entry: [String::new(), String::new()],
             running: None,
@@ -156,7 +140,6 @@ impl SettingsApp {
             countdown: None,
             confirm_close: false,
             allow_close: false,
-            capture_ready: false,
         }
     }
 
@@ -169,91 +152,6 @@ impl SettingsApp {
     /// problems and should be replaced by a clean one.
     fn can_save(&self) -> bool {
         self.changed() || self.needs_rewrite
-    }
-
-    /// The hotkey a field shows.
-    fn hotkey(&self, field: HotkeyField) -> hotkey::Hotkey {
-        match field {
-            HotkeyField::SaveClip => self.draft.hotkey_save_clip,
-            HotkeyField::ToggleRecording => self.draft.hotkey_toggle_recording,
-        }
-    }
-
-    /// The advice about a field's hotkey (it may clash with a game or another program), only
-    /// for a combination chosen in this window: once the window is opened again the choice is
-    /// taken as made and the advice is gone.
-    fn hotkey_advice(&self, field: HotkeyField) -> Option<String> {
-        let current = self.hotkey(field);
-        let opened = match field {
-            HotkeyField::SaveClip => self.opened_hotkeys.0,
-            HotkeyField::ToggleRecording => self.opened_hotkeys.1,
-        };
-        match hotkey::check(current) {
-            Verdict::Warning(advice) if current != opened => Some(advice),
-            Verdict::Ok | Verdict::Warning(_) | Verdict::Rejected(_) => None,
-        }
-    }
-
-    fn start_capture(&mut self, field: HotkeyField) {
-        if !capture::begin() {
-            self.status = Some(("The hotkey cannot be read right now.".to_owned(), Tone::Bad));
-            return;
-        }
-        self.capturing = Some(field);
-    }
-
-    fn end_capture(&mut self) {
-        self.capturing = None;
-        capture::end();
-    }
-
-    fn set_note(&mut self, field: HotkeyField, note: String) {
-        self.probe_notes.retain(|(f, _)| *f != field);
-        self.probe_notes.push((field, note));
-    }
-
-    /// Takes the key press read by [`capture`] while a hotkey field is capturing.
-    fn handle_capture(&mut self, ctx: &egui::Context) {
-        let Some(field) = self.capturing else { return };
-        if !capture::is_active() {
-            // The window lost the keyboard focus and the capture ended itself.
-            self.capturing = None;
-            return;
-        }
-        // The key messages never reach the toolkit, so nothing else wakes this window up.
-        ctx.request_repaint_after(CAPTURE_POLL);
-        let Some(press) = capture::take_press() else {
-            return;
-        };
-        let hk = match press {
-            Press::Cancel => {
-                self.end_capture();
-                return;
-            }
-            Press::Unsupported => {
-                // Stay in capture mode, let the user try again.
-                self.set_note(field, "This key cannot be used as a hotkey.".to_owned());
-                return;
-            }
-            Press::Hotkey(hk) => hk,
-        };
-        if let Verdict::Rejected(msg) = hotkey::check(hk) {
-            tracing::info!(?field, hotkey = %hk, "pressed combination cannot be a hotkey");
-            self.set_note(field, msg);
-            return;
-        }
-        if win::probe_hotkey(hk) == win::Availability::TakenByAnotherProgram {
-            tracing::info!(?field, hotkey = %hk, "pressed combination is taken");
-            self.set_note(field, format!("{hk} is used by another program."));
-            return;
-        }
-        tracing::info!(?field, hotkey = %hk, vk = hk.key.vk(), "hotkey captured");
-        self.probe_notes.retain(|(f, _)| *f != field);
-        match field {
-            HotkeyField::SaveClip => self.draft.hotkey_save_clip = hk,
-            HotkeyField::ToggleRecording => self.draft.hotkey_toggle_recording = hk,
-        }
-        self.end_capture();
     }
 
     fn save(&mut self) {
@@ -272,6 +170,16 @@ impl SettingsApp {
             return;
         }
         self.folder_error = None;
+        if let Err(e) = self.draft.probe_screenshots() {
+            tracing::warn!(folder = %self.draft.screenshots_folder.display(), error = %e, "screenshots folder is not usable");
+            self.screenshots_error = Some(format!("Cannot write to this folder: {e}"));
+            self.status = Some((
+                "Not saved: the screenshots folder cannot be used.".to_owned(),
+                Tone::Bad,
+            ));
+            return;
+        }
+        self.screenshots_error = None;
         if let Err(e) = config::save(&self.config_path, &self.draft) {
             tracing::error!(error = %e, "saving config failed");
             self.status = Some((format!("Could not save: {e}"), Tone::Bad));
@@ -324,7 +232,7 @@ impl SettingsApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             }
         } else {
-            self.end_capture();
+            self.keys.end();
         }
     }
 
@@ -384,11 +292,7 @@ impl eframe::App for SettingsApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        if !self.capture_ready {
-            // The window exists by the first frame; until then there is nothing to subclass.
-            self.capture_ready = win::own_window().is_some_and(capture::install);
-        }
-        self.handle_capture(&ctx);
+        self.keys.frame(&ctx, &mut self.draft);
         self.close_question(&ctx);
 
         let margin = egui::Margin::symmetric(16, 0);
@@ -425,6 +329,7 @@ impl eframe::App for SettingsApp {
                         self.hotkey_section(ui);
                         self.record_section(ui);
                         self.output_section(ui);
+                        self.file_name_section(ui);
                         self.general_section(ui);
                         self.games_section(ui);
                         ui.add_space(4.0);
@@ -433,7 +338,7 @@ impl eframe::App for SettingsApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.end_capture();
+        self.keys.end();
     }
 }
 
@@ -446,7 +351,9 @@ mod tests {
     }
 
     fn defaults() -> Config {
-        Config::with_defaults(PathBuf::from(r"C:\Videos\RC"))
+        Config::with_defaults(config::DefaultFolders::under(std::path::Path::new(
+            r"C:\RC",
+        )))
     }
 
     /// Runs the logic pass eframe runs for a minimised window (no `ui` pass), with a close
@@ -516,36 +423,6 @@ mod tests {
         // Nothing to revert and no reason to ask before closing, but Save is offered.
         assert!(!a.changed());
         assert!(a.can_save());
-    }
-
-    #[test]
-    fn hotkey_advice_is_shown_only_for_a_combination_chosen_in_this_window() {
-        let f9: hotkey::Hotkey = "F9".parse().unwrap();
-        assert!(matches!(hotkey::check(f9), Verdict::Warning(_)));
-        let outcome = |config| config::LoadOutcome {
-            config,
-            issues: Vec::new(),
-            backup: None,
-        };
-
-        // Chosen now: the advice is shown, and stays after saving while the window is open.
-        let mut a = app(outcome(defaults()));
-        assert_eq!(a.hotkey_advice(HotkeyField::SaveClip), None);
-        a.draft.hotkey_save_clip = f9;
-        assert!(a.hotkey_advice(HotkeyField::SaveClip).is_some());
-        assert_eq!(a.hotkey_advice(HotkeyField::ToggleRecording), None);
-        a.saved.clone_from(&a.draft);
-        assert!(a.hotkey_advice(HotkeyField::SaveClip).is_some());
-
-        // Already in the file when the window opens: not repeated.
-        let mut a = app(outcome(Config {
-            hotkey_save_clip: f9,
-            ..defaults()
-        }));
-        assert_eq!(a.hotkey_advice(HotkeyField::SaveClip), None);
-        // The same combination moved to the other action is a new choice there.
-        a.draft.hotkey_toggle_recording = f9;
-        assert!(a.hotkey_advice(HotkeyField::ToggleRecording).is_some());
     }
 
     #[test]

@@ -6,8 +6,10 @@
 //! ```
 //!
 //! The thread runs at raised priority and waits for nothing but the slot timer and the
-//! encoder: packets go to the router through a [`Feed`], which never blocks; settings and the
-//! key-frame request are read from atomics; statistics are published with a `try_lock`.
+//! encoder: packets go to the router through a [`Feed`], which never blocks; settings, the
+//! key-frame request and a screenshot request are read from atomics; statistics are published
+//! with a `try_lock`. A screenshot costs this thread one GPU copy on the slot after the
+//! request (see [`super::screenshots`]) and nothing on any other slot.
 //! Where each pass of the loop spends its time is measured ([`super::phases`]).
 //!
 //! # Slots
@@ -53,6 +55,7 @@ use self::worker::Worker;
 use super::gpu_priority;
 use super::phases::{PhaseClock, PhaseStats};
 use super::router::{Feed, Router};
+use super::screenshots::{ShotJob, ShotSender};
 use super::timeline::Timeline;
 use crate::config::Quality;
 
@@ -161,6 +164,9 @@ struct Shared {
     wanted: AtomicU32,
     /// Whether the capture counts whole-picture updates ([`VideoHandle::watch_updates`]).
     watch: AtomicBool,
+    /// A screenshot is waiting in `shot`: the one thing the frame loop reads on every slot.
+    shot_wanted: AtomicBool,
+    shot: Mutex<Option<(ShotJob, ShotSender)>>,
     /// QPC time of the thread's last sign of life.
     alive_at: AtomicI64,
     up: AtomicBool,
@@ -225,6 +231,8 @@ impl VideoHandle {
             stop: AtomicBool::new(false),
             wanted: AtomicU32::new(settings.pack()),
             watch: AtomicBool::new(false),
+            shot_wanted: AtomicBool::new(false),
+            shot: Mutex::new(None),
             alive_at: AtomicI64::new(qpc_ticks()),
             up: AtomicBool::new(false),
             failures: AtomicU32::new(0),
@@ -284,6 +292,22 @@ impl VideoHandle {
         self.shared
             .watch
             .store(watch == UpdateWatch::On, Ordering::Relaxed);
+    }
+
+    /// Asks for a copy of the picture of the next slot, delivered to `writer`. Returns `false`
+    /// when the previous request has not been taken yet.
+    pub fn screenshot(&self, job: ShotJob, writer: ShotSender) -> bool {
+        let mut shot = self
+            .shared
+            .shot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if shot.is_some() {
+            return false;
+        }
+        *shot = Some((job, writer));
+        self.shared.shot_wanted.store(true, Ordering::Release);
+        true
     }
 
     #[cfg(feature = "diagnostics")]

@@ -226,6 +226,11 @@ impl Hotkey {
     pub const fn default_toggle_recording() -> Self {
         Self::new(Modifiers::ALT, Key(0x78))
     }
+
+    /// Alt+F11: default "save screenshot".
+    pub const fn default_screenshot() -> Self {
+        Self::new(Modifiers::ALT, Key(0x7A))
+    }
 }
 
 /// Why a hotkey string could not be parsed.
@@ -373,9 +378,12 @@ pub fn check(hotkey: Hotkey) -> Verdict {
                 "{text} on its own is often used by games; combining it with Ctrl or Alt is recommended."
             ));
         }
-        return Verdict::Rejected(
-            "A hotkey must include Ctrl, Alt or Win (except F13–F24).".to_owned(),
-        );
+        let rule = "A hotkey must include Ctrl, Alt or Win (except F13–F24).";
+        return Verdict::Rejected(match clash(&text) {
+            // Shift+Tab: say whose key it is, and why it still cannot be taken.
+            Some(Verdict::Warning(owner)) => format!("{owner} {rule}"),
+            _ => rule.to_owned(),
+        });
     }
     if m.contains(Modifiers::CTRL)
         && m.contains(Modifiers::ALT)
@@ -404,12 +412,17 @@ fn clash(text: &str) -> Option<Verdict> {
         .map(|(_, owner)| Verdict::Warning(format!("{text} is also used by {owner}.")))
 }
 
-/// Checks the two configured hotkeys against each other.
-pub fn check_pair(save_clip: Hotkey, toggle_recording: Hotkey) -> Verdict {
-    if save_clip == toggle_recording {
-        Verdict::Rejected("The two actions cannot share the same hotkey.".to_owned())
-    } else {
-        Verdict::Ok
+/// Checks the configured hotkeys against each other: no two actions may share one.
+pub fn check_distinct(hotkeys: &[Hotkey]) -> Verdict {
+    let shared = hotkeys
+        .iter()
+        .enumerate()
+        .find(|(i, hk)| hotkeys.iter().skip(i + 1).any(|other| other == *hk));
+    match shared {
+        Some((_, hk)) => Verdict::Rejected(format!(
+            "{hk} is set for two actions; each needs its own hotkey."
+        )),
+        None => Verdict::Ok,
     }
 }
 
@@ -425,6 +438,7 @@ mod tests {
     fn defaults_format_canonically() {
         assert_eq!(Hotkey::default_save_clip().to_string(), "Alt+F10");
         assert_eq!(Hotkey::default_toggle_recording().to_string(), "Alt+F9");
+        assert_eq!(Hotkey::default_screenshot().to_string(), "Alt+F11");
     }
 
     #[test]
@@ -514,11 +528,13 @@ mod tests {
     fn defaults_are_accepted() {
         assert_eq!(check(Hotkey::default_save_clip()), Verdict::Ok);
         assert_eq!(check(Hotkey::default_toggle_recording()), Verdict::Ok);
+        assert_eq!(check(Hotkey::default_screenshot()), Verdict::Ok);
         assert_eq!(
-            check_pair(
+            check_distinct(&[
                 Hotkey::default_save_clip(),
-                Hotkey::default_toggle_recording()
-            ),
+                Hotkey::default_toggle_recording(),
+                Hotkey::default_screenshot(),
+            ]),
             Verdict::Ok
         );
     }
@@ -535,10 +551,19 @@ mod tests {
         assert!(matches!(check(hk("Ctrl+Shift+S")), Verdict::Warning(w) if w.contains("AMD")));
         assert!(matches!(check(hk("Win+G")), Verdict::Warning(w) if w.contains("Xbox")));
         assert!(matches!(check(hk("Win+K")), Verdict::Warning(_)));
+        assert!(matches!(check(hk("Shift+Tab")), Verdict::Rejected(w) if w.contains("Steam")));
         assert!(matches!(
-            check_pair(hk("Alt+F9"), hk("alt+f9")),
+            check_distinct(&[hk("Alt+F9"), hk("alt+f9")]),
             Verdict::Rejected(_)
         ));
+        assert!(matches!(
+            check_distinct(&[hk("Alt+F1"), hk("Alt+F9"), hk("alt+f9")]),
+            Verdict::Rejected(w) if w.starts_with("Alt+F9")
+        ));
+        assert_eq!(
+            check_distinct(&[hk("Alt+F1"), hk("Alt+F2"), hk("Alt+F3")]),
+            Verdict::Ok
+        );
     }
 
     #[test]

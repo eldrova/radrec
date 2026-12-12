@@ -15,6 +15,7 @@ use super::{
 enum StubCommand {
     SaveClip,
     ToggleRecording,
+    Screenshot,
     Apply(EngineSettings),
     Shutdown,
 }
@@ -59,6 +60,11 @@ impl Engine for StubEngine {
     fn toggle_recording(&mut self) {
         tracing::info!("engine: toggle_recording");
         self.send(StubCommand::ToggleRecording);
+    }
+
+    fn save_screenshot(&mut self) {
+        tracing::info!("engine: save_screenshot");
+        self.send(StubCommand::Screenshot);
     }
 
     fn apply_settings(&mut self, settings: &EngineSettings) {
@@ -130,6 +136,12 @@ fn stub_worker(mut settings: EngineSettings, events: &EventSink, rx: &Receiver<S
                     finish_recording(&settings, events, started);
                 }
             },
+            StubCommand::Screenshot => {
+                let path = settings
+                    .screenshots_folder
+                    .join(format!("Screenshot_{}.png", unix_seconds()));
+                events.send(EngineEvent::ScreenshotSaved { path });
+            }
             StubCommand::Apply(new) => settings = new,
             StubCommand::Shutdown => break,
         }
@@ -157,8 +169,8 @@ fn unix_seconds() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Config;
-    use std::path::PathBuf;
+    use crate::config::{Config, DefaultFolders};
+    use std::path::Path;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
@@ -170,12 +182,13 @@ mod tests {
         let (sink, rx) = EventSink::new(move || {
             n.fetch_add(1, Ordering::SeqCst);
         });
-        let cfg = Config::with_defaults(PathBuf::from(r"C:\Videos\RC"));
+        let cfg = Config::with_defaults(DefaultFolders::under(Path::new(r"C:\RC")));
         let mut engine: Box<dyn Engine> =
             Box::new(StubEngine::spawn(EngineSettings::from(&cfg), sink).unwrap());
         engine.save_clip();
         engine.toggle_recording();
         engine.toggle_recording();
+        engine.save_screenshot();
         engine.shutdown();
 
         let events: Vec<_> = rx.try_iter().collect();
@@ -185,7 +198,9 @@ mod tests {
         );
         assert!(events.iter().any(|e| matches!(e,
             EngineEvent::ClipSaved { path, duration }
-                if path.starts_with(r"C:\Videos\RC\Clips") && *duration == Duration::from_secs(60))));
+                if path.starts_with(r"C:\RC\Videos\Clips") && *duration == Duration::from_secs(60))));
+        assert!(events.iter().any(|e| matches!(e,
+            EngineEvent::ScreenshotSaved { path } if path.starts_with(r"C:\RC\Screenshots"))));
         assert!(
             events
                 .iter()

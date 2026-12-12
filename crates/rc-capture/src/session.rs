@@ -293,16 +293,21 @@ impl Session {
         graphics: &GraphicsDevice,
         frame: &Direct3D11CaptureFrame,
     ) -> Result<&SourceView, Error> {
-        let surface = frame.Surface().context("Direct3D11CaptureFrame::Surface")?;
-        let access: IDirect3DDxgiInterfaceAccess = surface
-            .cast()
-            .context("IDirect3DSurface as IDirect3DDxgiInterfaceAccess")?;
-        // SAFETY: plain COM call on a live interface; the requested interface
-        // type is the one the generic return value names.
-        let texture: ID3D11Texture2D = unsafe { access.GetInterface() }
-            .context("IDirect3DDxgiInterfaceAccess::GetInterface")?;
+        let texture = frame_texture(frame)?;
         self.views.get_or_create(graphics, &texture)
     }
+}
+
+/// The Direct3D texture behind a captured frame: a buffer of the frame pool,
+/// owned by the compositor again once the frame is closed.
+pub(crate) fn frame_texture(frame: &Direct3D11CaptureFrame) -> Result<ID3D11Texture2D, Error> {
+    let surface = frame.Surface().context("Direct3D11CaptureFrame::Surface")?;
+    let access: IDirect3DDxgiInterfaceAccess = surface
+        .cast()
+        .context("IDirect3DSurface as IDirect3DDxgiInterfaceAccess")?;
+    // SAFETY: plain COM call on a live interface; the requested interface
+    // type is the one the generic return value names.
+    unsafe { access.GetInterface() }.context("IDirect3DDxgiInterfaceAccess::GetInterface")
 }
 
 /// The WinRT wrapper of the Direct3D device that the frame pool wants.

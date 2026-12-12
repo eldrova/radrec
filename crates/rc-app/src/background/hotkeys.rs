@@ -48,15 +48,17 @@ const LEASE_TIMER: usize = TIMER_BASE + 0x10;
 pub enum Action {
     SaveClip,
     ToggleRecording,
+    Screenshot,
 }
 
 impl Action {
-    const ALL: [Self; 2] = [Self::SaveClip, Self::ToggleRecording];
+    const ALL: [Self; 3] = [Self::SaveClip, Self::ToggleRecording, Self::Screenshot];
 
     fn index(self) -> usize {
         match self {
             Self::SaveClip => 0,
             Self::ToggleRecording => 1,
+            Self::Screenshot => 2,
         }
     }
 
@@ -64,6 +66,7 @@ impl Action {
         match self {
             Self::SaveClip => 1,
             Self::ToggleRecording => 2,
+            Self::Screenshot => 3,
         }
     }
 
@@ -76,6 +79,7 @@ impl Action {
         match self {
             Self::SaveClip => "save clip",
             Self::ToggleRecording => "start/stop recording",
+            Self::Screenshot => "screenshot",
         }
     }
 }
@@ -90,8 +94,8 @@ pub enum Path {
 /// Pure de-duplication state between the two paths. Times are passed in for testability.
 #[derive(Debug, Default)]
 pub struct Deduper {
-    pending: [bool; 2],
-    last_fired: [Option<Instant>; 2],
+    pending: [bool; 3],
+    last_fired: [Option<Instant>; 3],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -223,24 +227,21 @@ impl Hotkeys {
         }
     }
 
-    /// Replaces the bindings. Returns user-facing problems (e.g. a combination taken by another
-    /// program); the remaining bindings still work.
-    pub fn apply(&mut self, save_clip: Hotkey, toggle_recording: Hotkey) -> Vec<String> {
+    /// Replaces the bindings: the hotkeys of save clip, start/stop recording and screenshot, in
+    /// that order. Returns user-facing problems (e.g. a combination taken by another program);
+    /// the remaining bindings still work.
+    pub fn apply(&mut self, hotkeys: [Hotkey; 3]) -> Vec<String> {
         self.unregister_all();
-        self.bindings = vec![
-            Binding {
-                action: Action::SaveClip,
-                hotkey: save_clip,
+        self.bindings = Action::ALL
+            .into_iter()
+            .zip(hotkeys)
+            .map(|(action, hotkey)| Binding {
+                action,
+                hotkey,
                 registered: false,
                 held: false,
-            },
-            Binding {
-                action: Action::ToggleRecording,
-                hotkey: toggle_recording,
-                registered: false,
-                held: false,
-            },
-        ];
+            })
+            .collect();
         if self.suspended {
             Vec::new()
         } else {

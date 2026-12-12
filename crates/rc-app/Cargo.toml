@@ -20,7 +20,8 @@ rc-mux = { workspace = true }
 anyhow = "1"
 # The editor's own window handle (owner of its file picker); already used by eframe.
 raw-window-handle = "0.6"
-png = { version = "0.18", optional = true }
+# Screenshots are saved as PNG.
+png = "0.18"
 thiserror = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 toml = "1"
@@ -68,7 +69,7 @@ windows = { workspace = true, features = [
 # `--headless` mode with its fault injection, the stub engine (`RC_ENGINE=stub`, `RC_STUB_*`)
 # and `RC_CAPTURE_MONITOR`. Never enabled in the build the user runs.
 # Also the editor's test script (`RC_EDITOR_SCRIPT`), which saves window screenshots as PNG.
-diagnostics = ["rc-capture/diagnostics", "dep:png"]
+diagnostics = ["rc-capture/diagnostics"]
 
 [build-dependencies]
 embed-resource = "3"
