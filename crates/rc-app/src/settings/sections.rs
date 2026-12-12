@@ -110,9 +110,9 @@ impl SettingsApp {
             "Hotkeys",
             Some("Work everywhere, also inside games."),
             |ui| {
-                self.hotkey_row(ui, HotkeyField::SaveClip, "Save clip");
-                theme::divider(ui);
                 self.hotkey_row(ui, HotkeyField::ToggleRecording, "Start / stop recording");
+                theme::divider(ui);
+                self.hotkey_row(ui, HotkeyField::SaveClip, "Save clip");
                 theme::divider(ui);
                 self.hotkey_row(ui, HotkeyField::Screenshot, "Save screenshot");
                 if let Some(conflict) = keys::conflict(&self.draft) {

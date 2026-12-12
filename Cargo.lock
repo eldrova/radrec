@@ -2010,7 +2010,7 @@ checksum = "20675572f6f24e9e76ef639bc5552774ed45f1c30e2951e1e99c59888861c539"
 
 [[package]]
 name = "rc-amf"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "rc-core",
  "thiserror 2.0.21",
@@ -2021,7 +2021,7 @@ dependencies = [
 
 [[package]]
 name = "rc-app"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "eframe",
@@ -2045,7 +2045,7 @@ dependencies = [
 
 [[package]]
 name = "rc-audio"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "rc-core",
  "thiserror 2.0.21",
@@ -2056,7 +2056,7 @@ dependencies = [
 
 [[package]]
 name = "rc-capture"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "rc-core",
  "thiserror 2.0.21",
@@ -2067,11 +2067,11 @@ dependencies = [
 
 [[package]]
 name = "rc-core"
-version = "0.3.0"
+version = "0.4.0"
 
 [[package]]
 name = "rc-detect"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "thiserror 2.0.21",
  "tracing",
@@ -2080,7 +2080,7 @@ dependencies = [
 
 [[package]]
 name = "rc-mux"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "rc-core",
  "rc-replay",
@@ -2091,7 +2091,7 @@ dependencies = [
 
 [[package]]
 name = "rc-replay"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "rc-core",
  "thiserror 2.0.21",
