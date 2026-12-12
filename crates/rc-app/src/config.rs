@@ -41,10 +41,10 @@ pub enum Quality {
 impl Quality {
     pub const ALL: [Self; 3] = [Self::Low, Self::Medium, Self::High];
 
-    /// User-facing label.
+    /// User-facing name.
     pub fn label(self) -> &'static str {
         match self {
-            Self::Low => "Low (small files)",
+            Self::Low => "Low",
             Self::Medium => "Balanced",
             Self::High => "High",
         }

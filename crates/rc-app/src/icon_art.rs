@@ -31,7 +31,8 @@ impl Shape {
 
 const DARK: [u8; 3] = [0x1A, 0x1A, 0x1A];
 const LIGHT: [u8; 3] = [0xF2, 0xF2, 0xF2];
-const RED: [u8; 3] = [0xE5, 0x30, 0x2A];
+/// The logo's crimson.
+const RED: [u8; 3] = [0xFA, 0x1F, 0x2D];
 const AMBER: [u8; 3] = [0xFF, 0xB0, 0x20];
 
 fn layers(kind: IconKind) -> Vec<(Shape, [u8; 3])> {

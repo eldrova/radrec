@@ -50,8 +50,13 @@ const HEIGHT: i32 = 44;
 const MARGIN: i32 = 24;
 const CORNER: i32 = 12;
 const OPACITY: u8 = 235;
-const BACKGROUND: COLORREF = COLORREF(0x0020_2020);
-const TEXT: COLORREF = COLORREF(0x00FF_FFFF);
+/// The settings window's surface colour (#18181C) and text; COLORREF is 0x00BBGGRR.
+const BACKGROUND: COLORREF = COLORREF(0x001C_1818);
+const TEXT: COLORREF = COLORREF(0x00F0_EDED);
+/// The logo's crimson (#FA1F2D), as a strip along the left edge.
+const ACCENT: COLORREF = COLORREF(0x002D_1FFA);
+/// Width of the accent strip in 96-dpi pixels.
+const ACCENT_WIDTH: i32 = 5;
 
 /// The notice on screen right now (window handle value), so a newer one can replace it.
 static CURRENT: AtomicIsize = AtomicIsize::new(0);
@@ -314,6 +319,15 @@ fn paint(hwnd: HWND) {
         let _ = DeleteObject(brush.into());
 
         let dpi = GetDpiForSystem();
+        // The window's rounded region clips the strip's outer corners.
+        let strip = RECT {
+            right: rect.left + scale(ACCENT_WIDTH, dpi),
+            ..rect
+        };
+        let brush = CreateSolidBrush(ACCENT);
+        FillRect(dc, &raw const strip, brush);
+        let _ = DeleteObject(brush.into());
+        rect.left = strip.right;
         let font = CreateFontW(
             -scale(15, dpi),
             0,

@@ -1,29 +1,26 @@
 //! Settings mode (`--settings`): a short-lived process showing one compact dark window. It edits
 //! the config file and tells the background process to reload it. Only this process loads the GUI
-//! toolkit (eframe/egui with the glow renderer).
+//! toolkit (eframe/egui with the glow renderer). The look lives in [`theme`].
 
 mod capture;
 mod programs;
+mod sections;
+mod theme;
 mod win;
 
 use std::path::PathBuf;
 use std::time::Duration;
 
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{self, RichText};
 
 use crate::autostart;
-use crate::config::{
-    self, Config, Quality, REPLAY_MAX_SECONDS, REPLAY_MIN_SECONDS, REPLAY_PRESETS,
-};
+use crate::config::{self, Config, REPLAY_PRESETS};
 use crate::hotkey::{self, Verdict};
 use crate::ipc::{self, Command, Delivery};
 use crate::paths;
 use capture::Press;
-use programs::{RunningProgram, running_programs};
-
-const WARN: Color32 = Color32::from_rgb(0xF5, 0xB0, 0x41);
-const BAD: Color32 = Color32::from_rgb(0xF2, 0x6B, 0x5B);
-const GOOD: Color32 = Color32::from_rgb(0x6C, 0xD1, 0x8C);
+use programs::RunningProgram;
+use theme::Tone;
 
 /// How often a capturing hotkey field looks for the key that was pressed.
 const CAPTURE_POLL: Duration = Duration::from_millis(30);
@@ -61,8 +58,8 @@ pub fn run() -> anyhow::Result<()> {
     };
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(ipc::SETTINGS_TITLE)
-        .with_inner_size([470.0, 700.0])
-        .with_min_inner_size([470.0, 420.0])
+        .with_inner_size([540.0, 760.0])
+        .with_min_inner_size([480.0, 460.0])
         .with_maximize_button(false)
         .with_icon(icon);
     let at = test_position();
@@ -80,13 +77,8 @@ pub fn run() -> anyhow::Result<()> {
         "RadREC.Settings",
         options,
         Box::new(|cc| {
-            cc.egui_ctx.set_theme(egui::ThemePreference::Dark);
-            cc.egui_ctx
-                .send_viewport_cmd(egui::ViewportCommand::SetTheme(egui::SystemTheme::Dark));
-            cc.egui_ctx.global_style_mut(|s| {
-                s.spacing.item_spacing = egui::vec2(8.0, 6.0);
-                s.spacing.button_padding = egui::vec2(8.0, 3.0);
-            });
+            theme::install_fonts(&cc.egui_ctx);
+            theme::apply(&cc.egui_ctx);
             Ok(Box::new(app))
         }),
     )
@@ -99,23 +91,6 @@ pub fn run() -> anyhow::Result<()> {
 enum HotkeyField {
     SaveClip,
     ToggleRecording,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Tone {
-    Good,
-    Warn,
-    Bad,
-}
-
-impl Tone {
-    fn color(self) -> Color32 {
-        match self {
-            Self::Good => GOOD,
-            Self::Warn => WARN,
-            Self::Bad => BAD,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,6 +120,8 @@ struct SettingsApp {
     allow_close: bool,
     /// The window's key messages can be read (see [`capture`]).
     capture_ready: bool,
+    /// The logo in the header, uploaded on the first frame.
+    logo: Option<egui::TextureHandle>,
 }
 
 impl SettingsApp {
@@ -166,6 +143,7 @@ impl SettingsApp {
             confirm_close: false,
             allow_close: false,
             capture_ready: false,
+            logo: None,
         }
     }
 
@@ -291,293 +269,6 @@ impl SettingsApp {
         });
     }
 
-    fn section(ui: &mut egui::Ui, title: &str) {
-        ui.add_space(6.0);
-        ui.label(RichText::new(title).strong().size(15.0));
-        ui.separator();
-    }
-
-    fn replay_section(&mut self, ui: &mut egui::Ui) {
-        Self::section(ui, "Replay buffer");
-        ui.label("Length of a saved clip:");
-        ui.horizontal_wrapped(|ui| {
-            for s in REPLAY_PRESETS {
-                let selected = !self.custom_replay && self.draft.replay_seconds == s;
-                let text = if s >= 60 {
-                    format!("{} min", s / 60)
-                } else {
-                    format!("{s} s")
-                };
-                if ui.selectable_label(selected, text).clicked() {
-                    self.custom_replay = false;
-                    self.draft.replay_seconds = s;
-                }
-            }
-            if ui.selectable_label(self.custom_replay, "Custom").clicked() {
-                self.custom_replay = true;
-            }
-            if self.custom_replay {
-                ui.add(
-                    egui::DragValue::new(&mut self.draft.replay_seconds)
-                        .range(REPLAY_MIN_SECONDS..=REPLAY_MAX_SECONDS)
-                        .suffix(" s"),
-                );
-            }
-        });
-    }
-
-    fn hotkey_row(&mut self, ui: &mut egui::Ui, field: HotkeyField, label: &str) {
-        let current = match field {
-            HotkeyField::SaveClip => self.draft.hotkey_save_clip,
-            HotkeyField::ToggleRecording => self.draft.hotkey_toggle_recording,
-        };
-        ui.label(label);
-        let capturing = self.capturing == Some(field);
-        let text = if capturing {
-            RichText::new("Press the keys…  (Esc: cancel)").color(WARN)
-        } else {
-            RichText::new(current.to_string()).monospace()
-        };
-        let response = ui.add_sized([190.0, 22.0], egui::Button::new(text).selected(capturing));
-        if response.clicked() {
-            if capturing {
-                self.end_capture();
-            } else {
-                self.start_capture(field);
-            }
-        }
-        ui.end_row();
-        let warning = match hotkey::check(current) {
-            Verdict::Warning(w) => Some(w),
-            Verdict::Ok | Verdict::Rejected(_) => None,
-        };
-        let notes = self
-            .probe_notes
-            .iter()
-            .filter(|(f, _)| *f == field)
-            .map(|(_, m)| (m.as_str(), Tone::Bad))
-            .chain(warning.as_deref().map(|w| (w, Tone::Warn)));
-        for (note, tone) in notes {
-            ui.label("");
-            ui.add(egui::Label::new(RichText::new(note).size(12.0).color(tone.color())).wrap());
-            ui.end_row();
-        }
-    }
-
-    fn hotkey_section(&mut self, ui: &mut egui::Ui) {
-        Self::section(ui, "Hotkeys");
-        egui::Grid::new("hotkeys")
-            .num_columns(2)
-            .spacing([12.0, 6.0])
-            .show(ui, |ui| {
-                self.hotkey_row(ui, HotkeyField::SaveClip, "Save clip");
-                self.hotkey_row(ui, HotkeyField::ToggleRecording, "Start / stop recording");
-            });
-        if let Verdict::Rejected(msg) = hotkey::check_pair(
-            self.draft.hotkey_save_clip,
-            self.draft.hotkey_toggle_recording,
-        ) {
-            ui.label(RichText::new(msg).size(12.0).color(BAD));
-        }
-    }
-
-    fn output_section(&mut self, ui: &mut egui::Ui) {
-        Self::section(ui, "Output folder");
-        ui.horizontal(|ui| {
-            let mut text = self.draft.output_folder.display().to_string();
-            let edit = ui.add(egui::TextEdit::singleline(&mut text).desired_width(290.0));
-            if edit.changed() {
-                self.draft.output_folder = PathBuf::from(text);
-                self.folder_error = None;
-            }
-            if ui.button("Browse…").clicked() {
-                match win::pick_folder(&self.draft.output_folder) {
-                    Ok(Some(p)) => {
-                        self.draft.output_folder = p;
-                        self.folder_error = None;
-                    }
-                    Ok(None) => {}
-                    Err(e) => {
-                        self.status = Some((format!("Could not choose the folder: {e}"), Tone::Bad))
-                    }
-                }
-            }
-        });
-        if let Some(error) = &self.folder_error {
-            ui.label(RichText::new(error).size(12.0).color(BAD));
-        }
-        ui.label(
-            RichText::new(format!(
-                "Clips: {}\\<game>\\   Recordings: {}\\<game>\\",
-                config::CLIPS_SUBFOLDER,
-                config::RECORDINGS_SUBFOLDER
-            ))
-            .size(12.0)
-            .weak(),
-        );
-    }
-
-    fn general_section(&mut self, ui: &mut egui::Ui) {
-        Self::section(ui, "General");
-        egui::Grid::new("quality")
-            .num_columns(2)
-            .spacing([12.0, 6.0])
-            .show(ui, |ui| {
-                ui.label("Quality");
-                egui::ComboBox::from_id_salt("quality_combo")
-                    .selected_text(self.draft.quality.label())
-                    .width(190.0)
-                    .show_ui(ui, |ui| {
-                        for q in Quality::ALL {
-                            ui.selectable_value(&mut self.draft.quality, q, q.label());
-                        }
-                    });
-                ui.end_row();
-            });
-        ui.checkbox(&mut self.draft.capture_cursor, "Include the mouse cursor");
-        ui.checkbox(
-            &mut self.draft.feedback_sounds,
-            "Notify when a clip is saved and when a recording starts or stops (a sound in games, a short notice on the desktop)",
-        );
-        ui.checkbox(&mut self.draft.start_with_windows, "Start with Windows");
-    }
-
-    fn game_list(&mut self, ui: &mut egui::Ui, which: GameList) {
-        let (title, idx) = match which {
-            GameList::Always => ("Always treat as a game", 0),
-            GameList::Never => ("Never treat as a game", 1),
-        };
-        ui.label(RichText::new(title).strong());
-        let list = match which {
-            GameList::Always => &mut self.draft.always_game,
-            GameList::Never => &mut self.draft.never_game,
-        };
-        if list.is_empty() {
-            ui.label(RichText::new("(empty)").size(12.0).weak());
-        }
-        let mut remove = None;
-        for (i, name) in list.iter().enumerate() {
-            ui.horizontal(|ui| {
-                if ui
-                    .small_button("×")
-                    .on_hover_text("Remove from the list")
-                    .clicked()
-                {
-                    remove = Some(i);
-                }
-                ui.label(RichText::new(name).monospace());
-            });
-        }
-        if let Some(i) = remove {
-            list.remove(i);
-        }
-        ui.horizontal(|ui| {
-            let Some(entry) = self.new_entry.get_mut(idx) else {
-                return;
-            };
-            let edit = ui.add(
-                egui::TextEdit::singleline(entry)
-                    .hint_text("game.exe")
-                    .desired_width(ui.available_width() - 52.0),
-            );
-            let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if (ui.button("Add").clicked() || enter) && !entry.is_empty() {
-                if config::add_exe_name(list, entry) {
-                    entry.clear();
-                } else {
-                    self.status = Some((
-                        "Enter a valid program name (e.g. game.exe).".to_owned(),
-                        Tone::Bad,
-                    ));
-                }
-            }
-        });
-        ui.horizontal(|ui| {
-            let running = &mut self.running;
-            ui.menu_button("From running programs…", |ui| {
-                let programs = running.get_or_insert_with(running_programs);
-                if programs.is_empty() {
-                    ui.label("No program with an open window was found.");
-                }
-                egui::ScrollArea::vertical()
-                    .max_height(260.0)
-                    .show(ui, |ui| {
-                        for program in programs.iter() {
-                            if ui.button(&program.label).clicked() {
-                                config::add_exe_name(list, &program.exe);
-                                ui.close();
-                            }
-                        }
-                    });
-            });
-        });
-    }
-
-    fn games_section(&mut self, ui: &mut egui::Ui) {
-        Self::section(ui, "Game detection");
-        ui.label(
-            RichText::new(
-                "When a game is detected only its audio is recorded; otherwise all system audio is.",
-            )
-            .size(12.0)
-            .weak(),
-        );
-        ui.columns(2, |cols| {
-            if let [left, right] = cols {
-                self.game_list(left, GameList::Always);
-                self.game_list(right, GameList::Never);
-            }
-        });
-    }
-
-    fn bottom_bar(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            let changed = self.changed();
-            let can_save = self.can_save();
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let save =
-                    ui.add_enabled(can_save, egui::Button::new(RichText::new("Save").strong()));
-                if save.clicked() {
-                    self.end_capture();
-                    self.save();
-                }
-                if ui
-                    .add_enabled(changed, egui::Button::new("Cancel"))
-                    .clicked()
-                {
-                    self.end_capture();
-                    self.draft.clone_from(&self.saved);
-                    self.custom_replay = !REPLAY_PRESETS.contains(&self.draft.replay_seconds);
-                    self.folder_error = None;
-                    self.status = None;
-                }
-                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    if let Some((text, tone)) = self
-                        .status
-                        .as_ref()
-                        .filter(|(_, t)| !can_save || *t != Tone::Good)
-                    {
-                        ui.label(RichText::new(text).size(12.0).color(tone.color()));
-                    } else if changed {
-                        ui.label(
-                            RichText::new("There are unsaved changes.")
-                                .size(12.0)
-                                .weak(),
-                        );
-                    } else if can_save {
-                        ui.label(
-                            RichText::new("Save writes the corrected settings file.")
-                                .size(12.0)
-                                .weak(),
-                        );
-                    }
-                });
-            });
-        });
-        ui.add_space(2.0);
-    }
-
     /// A close request (the close button, or the application quitting): with unsaved changes it
     /// is held back and the user is asked. Runs in [`eframe::App::logic`], which also runs while
     /// the window is minimised (then no `ui` pass runs, and a close request handled only there
@@ -608,16 +299,24 @@ impl SettingsApp {
         }
         let mut choice = None;
         egui::Modal::new(egui::Id::unique("confirm_close")).show(ctx, |ui| {
-            ui.label("There are unsaved changes.");
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                if ui.button("Save and close").clicked() {
+            ui.set_max_width(380.0);
+            ui.label(
+                RichText::new("Save your changes?")
+                    .font(theme::semibold(theme::TEXT_TITLE))
+                    .color(theme::TEXT),
+            );
+            ui.label(theme::muted(
+                "The settings window is closing with unsaved changes.",
+            ));
+            ui.add_space(8.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if theme::primary_button(ui, "Save and close", theme::Press::Allowed).clicked() {
                     choice = Some(0);
                 }
-                if ui.button("Close without saving").clicked() {
+                if theme::button(ui, "Don't save", theme::Press::Allowed).clicked() {
                     choice = Some(1);
                 }
-                if ui.button("Cancel").clicked() {
+                if theme::button(ui, "Cancel", theme::Press::Allowed).clicked() {
                     choice = Some(2);
                 }
             });
@@ -656,28 +355,56 @@ impl eframe::App for SettingsApp {
         self.handle_capture(&ctx);
         self.close_question(&ctx);
 
-        egui::Panel::bottom("bottom").show(ui, |ui| self.bottom_bar(ui));
-        egui::CentralPanel::default().show(ui, |ui| {
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                if !self.load_issues.is_empty() {
-                    egui::Frame::new()
-                        .fill(Color32::from_rgb(0x3A, 0x2E, 0x14))
-                        .inner_margin(6.0)
-                        .corner_radius(4.0)
-                        .show(ui, |ui| {
-                            ui.label(RichText::new("The settings file had problems; these settings were reset to their defaults:").color(WARN));
-                            for issue in &self.load_issues {
-                                ui.label(RichText::new(format!("• {issue}")).size(12.0));
-                            }
-                        });
-                }
-                self.replay_section(ui);
-                self.hotkey_section(ui);
-                self.output_section(ui);
-                self.general_section(ui);
-                self.games_section(ui);
+        let margin = egui::Margin::symmetric(16, 0);
+        egui::Panel::top("header")
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::BG)
+                    .inner_margin(egui::Margin {
+                        left: margin.left,
+                        right: margin.right,
+                        top: 14,
+                        bottom: 10,
+                    }),
+            )
+            .show_separator_line(false)
+            .show(ui, |ui| self.header(ui));
+        egui::Panel::bottom("bottom")
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::BG)
+                    .stroke(egui::Stroke::new(1.0, theme::BORDER))
+                    .inner_margin(margin),
+            )
+            .show(ui, |ui| self.bottom_bar(ui));
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin {
+                left: margin.left,
+                right: margin.right,
+                top: 0,
+                bottom: 0,
+            }))
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = theme::GAP;
+                        if !self.load_issues.is_empty() {
+                            theme::banner(
+                                ui,
+                                Tone::Warn,
+                                "The settings file had problems; these settings were reset to their defaults:",
+                                &self.load_issues,
+                            );
+                        }
+                        self.replay_section(ui);
+                        self.hotkey_section(ui);
+                        self.output_section(ui);
+                        self.general_section(ui);
+                        self.games_section(ui);
+                        ui.add_space(4.0);
+                    });
             });
-        });
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

@@ -1,0 +1,380 @@
+//! The sections of the settings window: what each card shows and what its controls change.
+
+use std::path::PathBuf;
+
+use eframe::egui::{self, RichText};
+
+use super::programs::running_programs;
+use super::theme::{self, Press, Tone};
+use super::{GameList, HotkeyField, SettingsApp, WINDOW_ICON, win};
+use crate::config::{self, Quality, REPLAY_MAX_SECONDS, REPLAY_MIN_SECONDS, REPLAY_PRESETS};
+use crate::hotkey::{self, Verdict};
+use crate::paths;
+
+impl SettingsApp {
+    pub(super) fn header(&mut self, ui: &mut egui::Ui) {
+        let logo = self.logo.get_or_insert_with(|| {
+            ui.ctx().load_texture(
+                "logo",
+                egui::ColorImage::from_rgba_unmultiplied([64, 64], WINDOW_ICON),
+                egui::TextureOptions::LINEAR,
+            )
+        });
+        ui.horizontal(|ui| {
+            ui.add(egui::Image::new((logo.id(), egui::vec2(30.0, 30.0))));
+            ui.add_space(2.0);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.label(
+                    RichText::new(paths::PRODUCT_NAME)
+                        .font(theme::semibold(theme::TEXT_HEADER))
+                        .color(theme::TEXT),
+                );
+                ui.label(theme::muted("Settings"));
+            });
+        });
+    }
+
+    pub(super) fn replay_section(&mut self, ui: &mut egui::Ui) {
+        theme::card(
+            ui,
+            "Replay buffer",
+            Some("Always on while RadREC runs. The save clip hotkey keeps this much of the past."),
+            |ui| {
+                ui.label(RichText::new("Clip length").color(theme::TEXT));
+                let mut labels: Vec<String> = REPLAY_PRESETS
+                    .iter()
+                    .map(|&s| {
+                        if s >= 60 {
+                            format!("{} min", s / 60)
+                        } else {
+                            format!("{s} s")
+                        }
+                    })
+                    .collect();
+                labels.push("Custom".to_owned());
+                let selected = if self.custom_replay {
+                    Some(REPLAY_PRESETS.len())
+                } else {
+                    REPLAY_PRESETS
+                        .iter()
+                        .position(|&s| s == self.draft.replay_seconds)
+                };
+                ui.horizontal_wrapped(|ui| {
+                    if let Some(i) = theme::segmented(ui, &labels, selected) {
+                        match REPLAY_PRESETS.get(i) {
+                            Some(&seconds) => {
+                                self.custom_replay = false;
+                                self.draft.replay_seconds = seconds;
+                            }
+                            None => self.custom_replay = true,
+                        }
+                    }
+                    if self.custom_replay {
+                        ui.add(
+                            egui::DragValue::new(&mut self.draft.replay_seconds)
+                                .range(REPLAY_MIN_SECONDS..=REPLAY_MAX_SECONDS)
+                                .suffix(" s"),
+                        );
+                    }
+                });
+            },
+        );
+    }
+
+    fn hotkey_row(&mut self, ui: &mut egui::Ui, field: HotkeyField, label: &str) {
+        let current = match field {
+            HotkeyField::SaveClip => self.draft.hotkey_save_clip,
+            HotkeyField::ToggleRecording => self.draft.hotkey_toggle_recording,
+        };
+        let capturing = self.capturing == Some(field);
+        let clicked = theme::row(ui, label, None, |ui| {
+            let text = if capturing {
+                RichText::new("Press the keys…  Esc cancels").font(theme::semibold(13.0))
+            } else {
+                RichText::new(current.to_string()).font(theme::semibold(13.5))
+            };
+            ui.add_sized([200.0, 32.0], egui::Button::new(text).selected(capturing))
+                .on_hover_text("Click, then press the new combination")
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+        });
+        if clicked {
+            if capturing {
+                self.end_capture();
+            } else {
+                self.start_capture(field);
+            }
+        }
+        let warning = match hotkey::check(current) {
+            Verdict::Warning(w) => Some(w),
+            Verdict::Ok | Verdict::Rejected(_) => None,
+        };
+        let notes: Vec<(String, Tone)> = self
+            .probe_notes
+            .iter()
+            .filter(|(f, _)| *f == field)
+            .map(|(_, m)| (m.clone(), Tone::Bad))
+            .chain(warning.map(|w| (w, Tone::Warn)))
+            .collect();
+        for (note, tone) in &notes {
+            theme::status(ui, note, *tone);
+        }
+    }
+
+    pub(super) fn hotkey_section(&mut self, ui: &mut egui::Ui) {
+        theme::card(
+            ui,
+            "Hotkeys",
+            Some("Work everywhere, also inside games."),
+            |ui| {
+                self.hotkey_row(ui, HotkeyField::SaveClip, "Save clip");
+                theme::divider(ui);
+                self.hotkey_row(ui, HotkeyField::ToggleRecording, "Start / stop recording");
+                if let Verdict::Rejected(msg) = hotkey::check_pair(
+                    self.draft.hotkey_save_clip,
+                    self.draft.hotkey_toggle_recording,
+                ) {
+                    theme::status(ui, &msg, Tone::Bad);
+                }
+            },
+        );
+    }
+
+    pub(super) fn output_section(&mut self, ui: &mut egui::Ui) {
+        theme::card(ui, "Output folder", None, |ui| {
+            ui.horizontal(|ui| {
+                let browse_width = 92.0;
+                let mut text = self.draft.output_folder.display().to_string();
+                let edit = ui.add(
+                    egui::TextEdit::singleline(&mut text)
+                        .desired_width(ui.available_width() - browse_width - 8.0)
+                        .margin(egui::vec2(8.0, 7.0)),
+                );
+                if edit.changed() {
+                    self.draft.output_folder = PathBuf::from(text);
+                    self.folder_error = None;
+                }
+                if theme::button(ui, "Browse…", Press::Allowed).clicked() {
+                    match win::pick_folder(&self.draft.output_folder) {
+                        Ok(Some(p)) => {
+                            self.draft.output_folder = p;
+                            self.folder_error = None;
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            self.status =
+                                Some((format!("Could not choose the folder: {e}"), Tone::Bad));
+                        }
+                    }
+                }
+            });
+            if let Some(error) = &self.folder_error {
+                theme::status(ui, error, Tone::Bad);
+            }
+            ui.add(
+                egui::Label::new(theme::muted(&format!(
+                    "Clips go to {}\\<game>\\ and recordings to {}\\<game>\\ inside it; Desktop \
+                     when no game runs.",
+                    config::CLIPS_SUBFOLDER,
+                    config::RECORDINGS_SUBFOLDER
+                )))
+                .wrap(),
+            );
+        });
+    }
+
+    pub(super) fn general_section(&mut self, ui: &mut egui::Ui) {
+        theme::card(ui, "Recording", None, |ui| {
+            ui.label(RichText::new("Quality").color(theme::TEXT));
+            let labels: Vec<String> = Quality::ALL.iter().map(|q| q.label().to_owned()).collect();
+            let selected = Quality::ALL.iter().position(|q| *q == self.draft.quality);
+            if let Some(q) =
+                theme::segmented(ui, &labels, selected).and_then(|i| Quality::ALL.get(i))
+            {
+                self.draft.quality = *q;
+            }
+            ui.add_space(-4.0);
+            ui.label(theme::muted(quality_caption(self.draft.quality)));
+            theme::divider(ui);
+            theme::row(ui, "Include the mouse cursor", None, |ui| {
+                theme::toggle(
+                    ui,
+                    &mut self.draft.capture_cursor,
+                    "Include the mouse cursor",
+                )
+            });
+            theme::divider(ui);
+            theme::row(
+                ui,
+                "Notifications",
+                Some(
+                    "When a clip is saved and a recording starts or stops: a short sound in games, a small notice on the desktop.",
+                ),
+                |ui| theme::toggle(ui, &mut self.draft.feedback_sounds, "Notifications"),
+            );
+            theme::divider(ui);
+            theme::row(ui, "Start with Windows", None, |ui| {
+                theme::toggle(ui, &mut self.draft.start_with_windows, "Start with Windows")
+            });
+        });
+    }
+
+    fn game_list(&mut self, ui: &mut egui::Ui, which: GameList) {
+        let (title, idx) = match which {
+            GameList::Always => ("Always a game", 0),
+            GameList::Never => ("Never a game", 1),
+        };
+        ui.label(
+            RichText::new(title)
+                .font(theme::semibold(theme::TEXT_BODY))
+                .color(theme::TEXT),
+        );
+        let list = match which {
+            GameList::Always => &mut self.draft.always_game,
+            GameList::Never => &mut self.draft.never_game,
+        };
+        if list.is_empty() {
+            ui.label(theme::muted("No programs"));
+        }
+        let mut remove = None;
+        for (i, name) in list.iter().enumerate() {
+            egui::Frame::new()
+                .fill(theme::SUNKEN)
+                .stroke(egui::Stroke::new(1.0, theme::BORDER))
+                .corner_radius(egui::CornerRadius::same(6))
+                .inner_margin(egui::Margin::symmetric(8, 2))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(egui::Button::new("×").frame_when_inactive(false).small())
+                            .on_hover_text(format!("Remove {name}"))
+                            .clicked()
+                        {
+                            remove = Some(i);
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.add(
+                                egui::Label::new(RichText::new(name).color(theme::TEXT)).truncate(),
+                            );
+                        });
+                    });
+                });
+        }
+        if let Some(i) = remove {
+            list.remove(i);
+        }
+        ui.horizontal(|ui| {
+            let Some(entry) = self.new_entry.get_mut(idx) else {
+                return;
+            };
+            let edit = ui.add(
+                egui::TextEdit::singleline(entry)
+                    .hint_text("game.exe")
+                    .desired_width(ui.available_width() - 60.0)
+                    .margin(egui::vec2(8.0, 6.0)),
+            );
+            let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if (ui.button("Add").clicked() || enter) && !entry.is_empty() {
+                if config::add_exe_name(list, entry) {
+                    entry.clear();
+                } else {
+                    self.status = Some((
+                        "Enter a valid program name (e.g. game.exe).".to_owned(),
+                        Tone::Bad,
+                    ));
+                }
+            }
+        });
+        let running = &mut self.running;
+        ui.menu_button("From running programs…", |ui| {
+            let programs = running.get_or_insert_with(running_programs);
+            if programs.is_empty() {
+                ui.label("No program with an open window was found.");
+            }
+            egui::ScrollArea::vertical()
+                .max_height(260.0)
+                .show(ui, |ui| {
+                    for program in programs.iter() {
+                        if ui.button(&program.label).clicked() {
+                            config::add_exe_name(list, &program.exe);
+                            ui.close();
+                        }
+                    }
+                });
+        });
+    }
+
+    pub(super) fn games_section(&mut self, ui: &mut egui::Ui) {
+        theme::card(
+            ui,
+            "Game detection",
+            Some(
+                "While a game is detected only its audio is recorded; otherwise all system audio is. Correct the detection for a program here.",
+            ),
+            |ui| {
+                ui.columns(2, |cols| {
+                    if let [left, right] = cols {
+                        self.game_list(left, GameList::Always);
+                        self.game_list(right, GameList::Never);
+                    }
+                });
+            },
+        );
+    }
+
+    pub(super) fn bottom_bar(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            let changed = self.changed();
+            let can_save = self.can_save();
+            let save = if can_save {
+                Press::Allowed
+            } else {
+                Press::Blocked
+            };
+            let cancel = if changed {
+                Press::Allowed
+            } else {
+                Press::Blocked
+            };
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if theme::primary_button(ui, "Save", save).clicked() {
+                    self.end_capture();
+                    self.save();
+                }
+                if theme::button(ui, "Cancel", cancel).clicked() {
+                    self.end_capture();
+                    self.draft.clone_from(&self.saved);
+                    self.custom_replay = !REPLAY_PRESETS.contains(&self.draft.replay_seconds);
+                    self.folder_error = None;
+                    self.status = None;
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    if let Some((text, tone)) = self
+                        .status
+                        .as_ref()
+                        .filter(|(_, t)| !can_save || *t != Tone::Good)
+                    {
+                        theme::status(ui, text, *tone);
+                    } else if changed {
+                        ui.label(theme::muted("Unsaved changes"));
+                    } else if can_save {
+                        ui.label(theme::muted("Save writes the corrected settings file."));
+                    }
+                });
+            });
+        });
+        ui.add_space(10.0);
+    }
+}
+
+/// What a quality level costs on disk (measured on a Cyberpunk 2077 reference, 2026-12-12).
+fn quality_caption(quality: Quality) -> &'static str {
+    match quality {
+        Quality::Low => "Small files: about 9 Mbit/s, 4 GB per hour.",
+        Quality::Medium => "Recommended: about 12.5 Mbit/s, 5.6 GB per hour.",
+        Quality::High => "Best picture: about 21 Mbit/s, 9.3 GB per hour.",
+    }
+}
