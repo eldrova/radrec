@@ -69,12 +69,12 @@ fn fill_and_track(
             &HSTRING::from(model.toggle_recording.as_str()),
         )?;
         AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null())?;
-        AppendMenuW(menu, MF_STRING, OPEN_EDITOR, w!("Open RadREC Editor"))?;
+        AppendMenuW(menu, MF_STRING, OPEN_EDITOR, w!("Open editor"))?;
         AppendMenuW(
             menu,
             MF_STRING,
             EDIT_LAST_CLIP,
-            w!("Edit last clip on RadREC Editor"),
+            w!("Edit last clip on editor"),
         )?;
         AppendMenuW(menu, MF_STRING, OPEN_FOLDER, w!("Open output folder"))?;
         AppendMenuW(menu, MF_STRING, SETTINGS, w!("Settings…"))?;
