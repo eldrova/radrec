@@ -5,8 +5,12 @@
 //! RecordAndClip.exe --headless --out DIR [--replay SECONDS] [--quality low|medium|high]
 //!     [--no-cursor] [--always-game NAME]... [--never-game NAME]... [--feedback]
 //!     [--stats-every SECONDS] [--rec-queue-packets N] [--rec-queue-bytes N]
-//!     [--script "COMMAND; COMMAND; ..."]
+//!     [--q-index N | --q-index INTRA,INTER,B] [--script "COMMAND; COMMAND; ..."]
 //! ```
+//!
+//! `--q-index` replaces the q indexes of every quality level for the whole run (1..=255, lower
+//! is better): a value far below the highest level records the near-lossless reference that
+//! `tools/quality/rc_quality.py` tunes the levels against.
 //!
 //! Clips go to `DIR/clips`, recordings to `DIR/recordings`, the log to `DIR/headless.log` and
 //! one line per command, event and statistics sample to `DIR/events.txt` (and standard output
@@ -75,6 +79,7 @@ struct Options {
     stats_every: Option<Duration>,
     rec_queue_packets: Option<usize>,
     rec_queue_bytes: Option<u64>,
+    q_indexes: Option<(u8, u8, u8)>,
     script: Option<String>,
 }
 
@@ -114,6 +119,25 @@ fn parse_quality(text: &str) -> anyhow::Result<Quality> {
     })
 }
 
+/// One q index for all frame types, or `INTRA,INTER,B`.
+fn parse_q_indexes(text: &str) -> anyhow::Result<(u8, u8, u8)> {
+    let parse = |part: &str| -> anyhow::Result<u8> {
+        match part.trim().parse() {
+            Ok(q) if q >= 1 => Ok(q),
+            _ => bail!("not a q index in 1..=255: {part}"),
+        }
+    };
+    let parts: Vec<&str> = text.split(',').collect();
+    Ok(match parts.as_slice() {
+        [all] => {
+            let q = parse(all)?;
+            (q, q, q)
+        }
+        [intra, inter, b] => (parse(intra)?, parse(inter)?, parse(b)?),
+        _ => bail!("expected N or INTRA,INTER,B: {text}"),
+    })
+}
+
 fn parse_switch(text: &str) -> anyhow::Result<bool> {
     Ok(match text {
         "on" => true,
@@ -142,6 +166,7 @@ fn parse_options(args: impl IntoIterator<Item = String>) -> anyhow::Result<Optio
         stats_every: None,
         rec_queue_packets: None,
         rec_queue_bytes: None,
+        q_indexes: None,
         script: None,
     };
     let mut args = args.into_iter();
@@ -159,6 +184,7 @@ fn parse_options(args: impl IntoIterator<Item = String>) -> anyhow::Result<Optio
             "--stats-every" => options.stats_every = Some(parse_seconds(&value()?)?),
             "--rec-queue-packets" => options.rec_queue_packets = Some(value()?.parse()?),
             "--rec-queue-bytes" => options.rec_queue_bytes = Some(value()?.parse()?),
+            "--q-index" => options.q_indexes = Some(parse_q_indexes(&value()?)?),
             "--script" => options.script = Some(value()?),
             other => bail!("unknown option: {other}"),
         }
@@ -564,6 +590,11 @@ pub fn run(args: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
         lines.write("BAD", &format!("no log file: {error:#}"));
     }
     lines.write("START", &format!("pid={}", std::process::id()));
+    if let Some(q_indexes) = options.q_indexes {
+        crate::engine::quality::override_q_indexes(q_indexes);
+        tracing::info!(?q_indexes, "q indexes overridden for every quality level");
+        lines.write("Q", &format!("intra,inter,b={q_indexes:?}"));
+    }
 
     let settings = EngineSettings {
         replay_length: options.replay,
@@ -674,6 +705,18 @@ mod tests {
         assert_eq!(o.feedback, Feedback::On);
         assert_eq!(o.stats_every, Some(Duration::from_millis(2500)));
         assert_eq!(o.script.as_deref(), Some("wait 1; clip"));
+        assert_eq!(o.q_indexes, None);
+        Ok(())
+    }
+
+    #[test]
+    fn q_index_override() -> anyhow::Result<()> {
+        let q = |text: &str| parse_options(args(&["--out", "x", "--q-index", text]));
+        assert_eq!(q("8")?.q_indexes, Some((8, 8, 8)));
+        assert_eq!(q("4, 8,12")?.q_indexes, Some((4, 8, 12)));
+        for bad in ["", "0", "256", "8,8", "8,0,8", "8,8,8,8", "x"] {
+            assert!(q(bad).is_err(), "{bad}");
+        }
         Ok(())
     }
 

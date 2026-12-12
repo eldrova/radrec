@@ -1,8 +1,10 @@
 //! The one place that decides what a quality level means for the encoder.
 //!
 //! The three levels are placeholders until they are tuned against real gameplay footage; only
-//! the q indexes below differ between them. Everything else is fixed by measurements made with
-//! the encoder on the target machine:
+//! the q indexes below differ between them. `tools/quality/rc_quality.py` produces the table
+//! they are chosen from; it encodes with the settings below (its `SHIPPING_FLAGS`), so a change
+//! here must be made there too. Everything else is fixed by measurements made with the encoder
+//! on the target machine:
 //!
 //! * **Quality preset**: 173 fps unpaced in this mode, almost three times real time. The High
 //!   Quality preset is below real time.
@@ -30,9 +32,32 @@ const fn q_indexes(quality: Quality) -> (u8, u8, u8) {
 /// Key-frame distance in frames (two seconds).
 pub const GOP_LENGTH: u32 = 120;
 
+/// Q indexes that replace those of every level, for the rest of the process.
+#[cfg(feature = "diagnostics")]
+static Q_OVERRIDE: std::sync::OnceLock<(u8, u8, u8)> = std::sync::OnceLock::new();
+
+/// Makes every quality level encode with these q indexes (intra, inter, B) from now on. The
+/// headless mode's `--q-index` uses it to record the near-lossless reference the quality
+/// levels are tuned against; everything but the q indexes stays what the application uses.
+/// Only the first call counts.
+#[cfg(feature = "diagnostics")]
+pub fn override_q_indexes(q_indexes: (u8, u8, u8)) {
+    if Q_OVERRIDE.set(q_indexes).is_err() {
+        tracing::warn!("the q indexes were overridden before; the first override stays");
+    }
+}
+
 /// The encoder configuration for a quality level.
 pub fn encoder_config(quality: Quality) -> Av1EncoderConfig {
-    let (q_intra, q_inter, q_inter_b) = q_indexes(quality);
+    let q_indexes = q_indexes(quality);
+    #[cfg(feature = "diagnostics")]
+    let q_indexes = Q_OVERRIDE.get().copied().unwrap_or(q_indexes);
+    config_with(q_indexes)
+}
+
+/// The application's encoder configuration with the given q indexes for intra, inter and B
+/// frames.
+fn config_with((q_intra, q_inter, q_inter_b): (u8, u8, u8)) -> Av1EncoderConfig {
     Av1EncoderConfig {
         quality_preset: QualityPreset::Quality,
         rate_control: RateControl::Cqp {
@@ -66,6 +91,28 @@ mod tests {
             assert_eq!(config.gop_length, 120);
             assert_eq!((config.width, config.height), (2560, 1440));
         }
+    }
+
+    #[test]
+    fn only_the_q_indexes_differ_between_configurations() {
+        let reference = config_with((8, 8, 8));
+        reference.validate().unwrap();
+        assert_eq!(
+            reference.rate_control,
+            RateControl::Cqp {
+                q_intra: 8,
+                q_inter: 8,
+                q_inter_b: 8
+            }
+        );
+        let level = encoder_config(Quality::High);
+        assert_eq!(
+            Av1EncoderConfig {
+                rate_control: level.rate_control,
+                ..reference
+            },
+            level
+        );
     }
 
     #[test]
