@@ -39,6 +39,17 @@ pub fn settings() -> anyhow::Result<()> {
     crate::settings::run()
 }
 
+/// The first-start window. It runs in the settings process's place (same lock), so the settings
+/// window cannot open beside it; a click on the tray icon brings it to the front instead.
+pub fn welcome() -> anyhow::Result<()> {
+    let Some(_instance) = ipc::acquire(Instance::Settings)? else {
+        ipc::focus_settings_window();
+        return Ok(());
+    };
+    init_logging("settings");
+    crate::settings::welcome::run()
+}
+
 /// No single-instance lock: several editors may be open at once, and none of them touches the
 /// recorder's state.
 pub fn editor(open: crate::editor::Open) -> anyhow::Result<()> {

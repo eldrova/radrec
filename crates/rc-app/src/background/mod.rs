@@ -47,7 +47,7 @@ use crate::config::{self, Config};
 use crate::engine::{self, Engine, EngineSettings, EngineState, EventSink};
 use crate::ipc::{self, Command};
 use crate::paths;
-use app::{App, ApplyWhen, Deferred};
+use app::{App, ApplyWhen, Deferred, SettingsWindow};
 use hotkeys::{Hotkeys, RawKey};
 use queue::Queue;
 use status::Status;
@@ -314,8 +314,11 @@ pub fn run(exe: PathBuf) -> anyhow::Result<()> {
     let config_path = paths::config_file()?;
     let default_output = paths::default_output_folder()?;
     let defaults = Config::with_defaults(default_output.clone());
+    // No settings file yet: the first start after installing. The welcome window asks what the
+    // user wants and writes the file; until then autostart is left alone.
+    let first_start = matches!(config_path.try_exists(), Ok(false));
     let outcome = config::load(&config_path, &defaults);
-    tracing::info!(path = %config_path.display(), config = ?outcome.config, "config loaded");
+    tracing::info!(path = %config_path.display(), first_start, config = ?outcome.config, "config loaded");
 
     COMMAND_MSG.store(ipc::command_message(), Ordering::Relaxed);
     // SAFETY: RegisterWindowMessageW only reads the static NUL-terminated string it is given.
@@ -355,7 +358,12 @@ pub fn run(exe: PathBuf) -> anyhow::Result<()> {
         settings_child: None,
         recording_since: None,
     };
-    app.apply_config(ApplyWhen::Startup);
+    if first_start {
+        app.apply_config(ApplyWhen::FirstStart);
+        app.open_window(SettingsWindow::Welcome);
+    } else {
+        app.apply_config(ApplyWhen::Startup);
+    }
     if let Some(first) = outcome.issues.first() {
         let backup = outcome
             .backup

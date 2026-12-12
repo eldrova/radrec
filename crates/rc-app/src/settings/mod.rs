@@ -6,6 +6,7 @@ mod capture;
 mod programs;
 mod sections;
 pub mod theme;
+pub mod welcome;
 mod win;
 
 use std::path::PathBuf;

@@ -23,6 +23,10 @@ use crate::engine::RecordingState;
 pub const BACKGROUND_CLASS: PCWSTR = w!("RadREC.Background");
 /// Title of the settings window (used to find and focus an open one).
 pub const SETTINGS_TITLE: &str = "RadREC — Settings";
+/// The first-start window, shown by the settings process instead of the settings.
+pub const WELCOME_TITLE: &str = "Welcome to RadREC";
+/// The titles the settings process's window may have.
+const SETTINGS_PROCESS_TITLES: [&str; 2] = [SETTINGS_TITLE, WELCOME_TITLE];
 
 /// How long one [`Command::SuspendHotkeys`] keeps the hotkeys off. The settings process repeats
 /// the command every [`SUSPEND_RENEW`] while it captures, so the hotkeys come back by themselves
@@ -178,11 +182,18 @@ pub fn send(command: Command) -> anyhow::Result<Delivery> {
     Ok(Delivery::Sent)
 }
 
-/// The settings window of process `pid`, found by its title and checked against the process.
-/// (The process's first visible top-level window is not necessarily it: the toolkit keeps a
-/// visible 16x16 helper window, which can come first in the z-order.)
+/// The window of settings process `pid` (the settings or the first-start window), found by its
+/// title and checked against the process. (The process's first visible top-level window is not
+/// necessarily it: the toolkit keeps a visible 16x16 helper window, which can come first in the
+/// z-order.)
 pub fn settings_window_of(pid: u32) -> Option<HWND> {
-    let title = HSTRING::from(SETTINGS_TITLE);
+    SETTINGS_PROCESS_TITLES
+        .iter()
+        .find_map(|title| window_of(pid, title))
+}
+
+fn window_of(pid: u32, title: &str) -> Option<HWND> {
+    let title = HSTRING::from(title);
     let mut after = None;
     // Bounded: only windows with exactly this title are visited.
     for _ in 0..16 {
@@ -230,16 +241,13 @@ pub fn close_settings_window_of(pid: u32) -> bool {
     unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) }.is_ok()
 }
 
-/// Focuses the open settings window, if any. Returns whether one was found.
+/// Focuses the open settings (or first-start) window, if any. Returns whether one was found.
 pub fn focus_settings_window() -> bool {
-    // SAFETY: plain call; the title is a valid NUL-terminated string for the call.
-    match unsafe { FindWindowW(PCWSTR::null(), &HSTRING::from(SETTINGS_TITLE)) } {
-        Ok(hwnd) => {
-            focus_window(hwnd);
-            true
-        }
-        Err(_) => false,
-    }
+    let found = SETTINGS_PROCESS_TITLES.iter().find_map(|title| {
+        // SAFETY: plain call; the title is a valid NUL-terminated string for the call.
+        unsafe { FindWindowW(PCWSTR::null(), &HSTRING::from(*title)) }.ok()
+    });
+    found.inspect(|&hwnd| focus_window(hwnd)).is_some()
 }
 
 /// Owns a named mutex for the lifetime of a process mode.

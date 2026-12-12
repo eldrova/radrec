@@ -88,8 +88,10 @@ Also required:
    and run it. It installs for the current user and does not ask for administrator rights.
 2. The installer is not code-signed, so Windows SmartScreen may show a warning: choose
    "More info", then "Run anyway".
-3. RadREC starts in the notification area (system tray) and the replay buffer is on at once.
-   Click the tray icon to open the settings.
+3. On its first start RadREC shows a short welcome window: how clips and recordings differ,
+   whether it should start with Windows (recommended), and where your clips and recordings go.
+   The replay buffer is already on while it asks. After that RadREC lives in the notification
+   area (system tray); click the tray icon to open the settings.
 
 To remove it, use "Installed apps" in Windows Settings. The uninstaller removes the program, its
 settings and its logs. Your clips and recordings are never touched.

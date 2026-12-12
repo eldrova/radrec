@@ -54,7 +54,7 @@ pub const TEXT_BODY: f32 = 14.0;
 pub const TEXT_TITLE: f32 = 15.5;
 pub const TEXT_HEADER: f32 = 19.0;
 const RADIUS_CONTROL: u8 = 6;
-const RADIUS_CARD: u8 = 10;
+pub const RADIUS_CARD: u8 = 10;
 /// Space between cards and around the page.
 pub const GAP: f32 = 12.0;
 /// Height of a window's bottom action bar: a 32 px button with 12 px above and below.

@@ -3,6 +3,8 @@
 //! One executable, two modes:
 //! - default: background process (Win32 message loop, tray, hotkeys, engine), no GUI toolkit;
 //! - `--settings`: short-lived settings window process (eframe/egui);
+//! - `--welcome`: the same process showing the first-start window instead (the background process
+//!   opens it once, when there is no settings file yet);
 //! - `--edit [<file> | --latest-clip]`: short-lived trim editor process (eframe/egui), any
 //!   number at once.
 //!
@@ -54,6 +56,7 @@ fn test_position<T: std::str::FromStr>(variable: &str) -> Option<(T, T)> {
 enum Mode {
     Background,
     Settings,
+    Welcome,
     Edit,
     Quit,
     #[cfg(feature = "diagnostics")]
@@ -65,6 +68,7 @@ fn parse_mode(args: impl IntoIterator<Item = String>) -> Mode {
     for arg in args {
         match arg.as_str() {
             "--settings" => mode = Mode::Settings,
+            "--welcome" => mode = Mode::Welcome,
             // What follows `--edit` is the editor's (a file name could look like a switch).
             "--edit" => return Mode::Edit,
             "--quit" => mode = Mode::Quit,
@@ -86,6 +90,7 @@ fn main() -> anyhow::Result<()> {
     let result = match mode {
         Mode::Background => startup::background(),
         Mode::Settings => startup::settings(),
+        Mode::Welcome => startup::welcome(),
         Mode::Edit => startup::editor(editor::parse_args(std::env::args().skip(1))),
         Mode::Quit => startup::quit(),
         #[cfg(feature = "diagnostics")]
@@ -93,7 +98,10 @@ fn main() -> anyhow::Result<()> {
     };
     if let Err(e) = &result {
         tracing::error!(error = format!("{e:#}"), ?mode, "fatal error");
-        if matches!(mode, Mode::Background | Mode::Settings | Mode::Edit) {
+        if matches!(
+            mode,
+            Mode::Background | Mode::Settings | Mode::Welcome | Mode::Edit
+        ) {
             startup::show_fatal_error(e);
         }
     }
@@ -109,6 +117,7 @@ mod tests {
         let m = |a: &[&str]| parse_mode(a.iter().map(ToString::to_string));
         assert_eq!(m(&[]), Mode::Background);
         assert_eq!(m(&["--settings"]), Mode::Settings);
+        assert_eq!(m(&["--welcome"]), Mode::Welcome);
         assert_eq!(m(&["--quit"]), Mode::Quit);
         assert_eq!(m(&["--edit"]), Mode::Edit);
         assert_eq!(m(&["--edit", "--quit"]), Mode::Edit);

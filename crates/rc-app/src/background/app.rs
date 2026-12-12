@@ -55,7 +55,27 @@ pub struct App {
 pub enum ApplyWhen {
     /// The engine was just created with this config.
     Startup,
+    /// As `Startup`, but there is no settings file yet: the Run value is left alone until the
+    /// welcome window has asked whether RadREC starts with Windows.
+    FirstStart,
     Reload,
+}
+
+/// What the settings process is started to show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsWindow {
+    Settings,
+    /// The first-start window.
+    Welcome,
+}
+
+impl SettingsWindow {
+    fn arg(self) -> &'static str {
+        match self {
+            Self::Settings => "--settings",
+            Self::Welcome => "--welcome",
+        }
+    }
 }
 
 /// Work that must run after the borrow of the application state is released, because it runs a
@@ -312,7 +332,9 @@ impl App {
     pub fn apply_config(&mut self, when: ApplyWhen) {
         // No folder is touched here: this is the message-loop thread. The settings window
         // checks the folder before it saves, and the engine creates it when it writes.
-        if let Err(e) = autostart::sync(&self.config, &self.exe) {
+        if when != ApplyWhen::FirstStart
+            && let Err(e) = autostart::sync(&self.config, &self.exe)
+        {
             tracing::error!(error = %e, "cannot update autostart");
         }
         self.status.replay_seconds = self.config.replay_seconds;
@@ -377,6 +399,12 @@ impl App {
     }
 
     fn open_settings(&mut self) {
+        self.open_window(SettingsWindow::Settings);
+    }
+
+    /// Starts the settings process showing `window`, or brings its window to the front if it is
+    /// already open (whichever of the two it shows).
+    pub fn open_window(&mut self, window: SettingsWindow) {
         if let Some(child) = self.settings_child.as_mut()
             && matches!(child.try_wait(), Ok(None))
         {
@@ -389,11 +417,11 @@ impl App {
         // foreground right, if we have it, to the process started below.
         let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
         match std::process::Command::new(&self.exe)
-            .arg("--settings")
+            .arg(window.arg())
             .spawn()
         {
             Ok(child) => {
-                tracing::info!(pid = child.id(), "settings process started");
+                tracing::info!(pid = child.id(), ?window, "settings process started");
                 self.settings_child = Some(child);
             }
             Err(e) => {
