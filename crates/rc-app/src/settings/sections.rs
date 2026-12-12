@@ -249,6 +249,15 @@ impl SettingsApp {
             }
             ui.add_space(-4.0);
             ui.label(theme::muted(quality_caption(self.draft.quality)));
+            if self.draft.quality != self.saved.quality {
+                ui.add(
+                    egui::Label::new(theme::muted(
+                        "Saving restarts the replay buffer, so the next clips hold only the new \
+                         quality. A recording in progress goes on.",
+                    ))
+                    .wrap(),
+                );
+            }
             theme::divider(ui);
             theme::row(ui, "Include the mouse cursor", None, |ui| {
                 theme::toggle(

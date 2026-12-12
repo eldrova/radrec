@@ -566,3 +566,45 @@ fn end_reasons_round_trip() {
     assert_eq!(Ended::from_code(0), None);
     assert_eq!(Ended::from_code(200), None);
 }
+
+#[test]
+fn restarting_the_replay_empties_it_and_keeps_recordings() {
+    let dir = TempDir::new("restart-replay");
+    let (router, mut feed, mut sound) = running();
+    let started = recording(&router, &dir, 1, RecordingOptions::default());
+    feed.key_requested(0);
+    for n in 0..30 {
+        let sync = if n == 0 {
+            SyncPoint::Yes
+        } else {
+            SyncPoint::No
+        };
+        feed.packet(video(n, sync));
+    }
+    for index in 0..20 {
+        sound.packet(audio(index));
+    }
+    assert_eq!(router.replay_stats().video_packets, 30);
+
+    router.restart_replay();
+    assert_eq!(router.replay_stats().video_packets, 0);
+    assert_eq!(router.replay_stats().audio_packets, 0);
+    assert_eq!(started.ended(), None, "the recording goes on");
+
+    // The new encoder's first frame is a key frame: the buffer fills again from it, and the
+    // recording takes every frame of both encoders.
+    for n in 30..60 {
+        let sync = if n == 30 {
+            SyncPoint::Yes
+        } else {
+            SyncPoint::No
+        };
+        feed.packet(video(n, sync));
+    }
+    for index in 20..58 {
+        sound.packet(audio(index));
+    }
+    assert_eq!(router.replay_stats().video_packets, 30);
+    let summary = router.take_recording(1).unwrap().finish_at(60_000).unwrap();
+    assert_eq!(summary.video_frames, 60);
+}

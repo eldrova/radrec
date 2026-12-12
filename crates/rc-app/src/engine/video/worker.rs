@@ -414,10 +414,15 @@ impl Worker {
             *encoder = Av1Encoder::new(runtime, graphics.device(), &config)
                 .context("creating the encoder for the new quality level")?;
             let stream = self.router.set_video_track(encoder.video_track_config());
+            // A replaced stream has emptied the buffer already; a continuing one would mix the
+            // old quality into the next clips for as long as the buffer is, so start it again.
+            if stream == TrackChange::Continues {
+                self.router.restart_replay();
+            }
             tracing::info!(
                 quality = ?wanted.quality,
                 ?stream,
-                "encoder replaced for the new quality level"
+                "encoder replaced for the new quality level; replay buffer restarted"
             );
         }
         Ok(())

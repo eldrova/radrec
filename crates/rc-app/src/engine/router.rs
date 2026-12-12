@@ -461,6 +461,14 @@ impl Router {
         change
     }
 
+    /// Empties the replay buffer and nothing else: recordings continue and the timeline is
+    /// unchanged. Used when the quality level changes, so that a clip saved afterwards holds
+    /// only the new quality instead of old frames followed by new ones. The buffer fills again
+    /// from the next key frame (a new encoder starts with one).
+    pub fn restart_replay(&self) {
+        self.lock().replay.clear();
+    }
+
     /// Announces the audio stream of a (re)started audio pipeline. From now on only packets
     /// fed with this `source` number are accepted, so a pipeline that was given up on and
     /// wakes up later cannot mix its packets into the stream.
