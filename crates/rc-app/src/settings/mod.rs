@@ -120,8 +120,6 @@ struct SettingsApp {
     allow_close: bool,
     /// The window's key messages can be read (see [`capture`]).
     capture_ready: bool,
-    /// The logo in the header, uploaded on the first frame.
-    logo: Option<egui::TextureHandle>,
 }
 
 impl SettingsApp {
@@ -143,7 +141,6 @@ impl SettingsApp {
             confirm_close: false,
             allow_close: false,
             capture_ready: false,
-            logo: None,
         }
     }
 
@@ -356,19 +353,6 @@ impl eframe::App for SettingsApp {
         self.close_question(&ctx);
 
         let margin = egui::Margin::symmetric(16, 0);
-        egui::Panel::top("header")
-            .frame(
-                egui::Frame::new()
-                    .fill(theme::BG)
-                    .inner_margin(egui::Margin {
-                        left: margin.left,
-                        right: margin.right,
-                        top: 14,
-                        bottom: 10,
-                    }),
-            )
-            .show_separator_line(false)
-            .show(ui, |ui| self.header(ui));
         egui::Panel::bottom("bottom")
             .frame(
                 egui::Frame::new()
@@ -381,7 +365,7 @@ impl eframe::App for SettingsApp {
             .frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin {
                 left: margin.left,
                 right: margin.right,
-                top: 0,
+                top: 14,
                 bottom: 0,
             }))
             .show(ui, |ui| {

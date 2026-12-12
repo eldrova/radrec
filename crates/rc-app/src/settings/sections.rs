@@ -6,35 +6,11 @@ use eframe::egui::{self, RichText};
 
 use super::programs::running_programs;
 use super::theme::{self, Press, Tone};
-use super::{GameList, HotkeyField, SettingsApp, WINDOW_ICON, win};
+use super::{GameList, HotkeyField, SettingsApp, win};
 use crate::config::{self, Quality, REPLAY_MAX_SECONDS, REPLAY_MIN_SECONDS, REPLAY_PRESETS};
 use crate::hotkey::{self, Verdict};
-use crate::paths;
 
 impl SettingsApp {
-    pub(super) fn header(&mut self, ui: &mut egui::Ui) {
-        let logo = self.logo.get_or_insert_with(|| {
-            ui.ctx().load_texture(
-                "logo",
-                egui::ColorImage::from_rgba_unmultiplied([64, 64], WINDOW_ICON),
-                egui::TextureOptions::LINEAR,
-            )
-        });
-        ui.horizontal(|ui| {
-            ui.add(egui::Image::new((logo.id(), egui::vec2(30.0, 30.0))));
-            ui.add_space(2.0);
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                ui.label(
-                    RichText::new(paths::PRODUCT_NAME)
-                        .font(theme::semibold(theme::TEXT_HEADER))
-                        .color(theme::TEXT),
-                );
-                ui.label(theme::muted("Settings"));
-            });
-        });
-    }
-
     pub(super) fn replay_section(&mut self, ui: &mut egui::Ui) {
         theme::card(
             ui,
@@ -370,11 +346,12 @@ impl SettingsApp {
     }
 }
 
-/// What a quality level costs on disk (measured on a Cyberpunk 2077 reference, 2026-12-12).
+/// What a quality level costs on disk (measured on a Cyberpunk 2077 reference, 2026-12-12): video
+/// 8.8 / 12.5 / 20.7 Mbit/s plus 192 kbit/s AAC, for a 30 second clip.
 fn quality_caption(quality: Quality) -> &'static str {
     match quality {
-        Quality::Low => "Small files: about 9 Mbit/s, 4 GB per hour.",
-        Quality::Medium => "Recommended: about 12.5 Mbit/s, 5.6 GB per hour.",
-        Quality::High => "Best picture: about 21 Mbit/s, 9.3 GB per hour.",
+        Quality::Low => "Small files: about 9 Mbit/s, 34 MB per 30 sec clip.",
+        Quality::Medium => "Recommended: about 12.5 Mbit/s, 48 MB per 30 sec clip.",
+        Quality::High => "Best picture: about 21 Mbit/s, 78 MB per 30 sec clip.",
     }
 }
