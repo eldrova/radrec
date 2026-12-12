@@ -1,4 +1,4 @@
-//! Monitor capture for Record and Clip: a strictly constant 60 fps stream of
+//! Monitor capture for RadREC: a strictly constant 60 fps stream of
 //! NV12 Direct3D 11 textures that never leaves the GPU.
 //!
 //! # Pipeline

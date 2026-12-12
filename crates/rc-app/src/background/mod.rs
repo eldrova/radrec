@@ -288,7 +288,7 @@ fn create_window() -> anyhow::Result<HWND> {
         let hwnd = CreateWindowExW(
             WS_EX_TOOLWINDOW,
             ipc::BACKGROUND_CLASS,
-            w!("Record and Clip"),
+            w!("RadREC"),
             WS_OVERLAPPED,
             0,
             0,

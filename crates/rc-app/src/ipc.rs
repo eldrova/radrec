@@ -17,9 +17,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{HSTRING, PCWSTR, w};
 
 /// Window class of the background process's hidden top-level window.
-pub const BACKGROUND_CLASS: PCWSTR = w!("RecordAndClip.Background");
+pub const BACKGROUND_CLASS: PCWSTR = w!("RadREC.Background");
 /// Title of the settings window (used to find and focus an open one).
-pub const SETTINGS_TITLE: &str = "Record and Clip — Settings";
+pub const SETTINGS_TITLE: &str = "RadREC — Settings";
 
 /// How long one [`Command::SuspendHotkeys`] keeps the hotkeys off. The settings process repeats
 /// the command every [`SUSPEND_RENEW`] while it captures, so the hotkeys come back by themselves
@@ -27,8 +27,8 @@ pub const SETTINGS_TITLE: &str = "Record and Clip — Settings";
 pub const SUSPEND_LEASE: Duration = Duration::from_secs(3);
 pub const SUSPEND_RENEW: Duration = Duration::from_secs(1);
 
-const BACKGROUND_MUTEX: &str = "Local\\RecordAndClip.Background";
-const SETTINGS_MUTEX: &str = "Local\\RecordAndClip.Settings";
+const BACKGROUND_MUTEX: &str = "Local\\RadREC.Background";
+const SETTINGS_MUTEX: &str = "Local\\RadREC.Settings";
 
 /// Commands sent to the background process as `wParam` of the registered command message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,7 +72,7 @@ impl Command {
 /// The registered message id for [`Command`]s (same value in every process of the session).
 pub fn command_message() -> u32 {
     // SAFETY: plain call with a static NUL-terminated string.
-    unsafe { RegisterWindowMessageW(w!("RecordAndClip.Command.v1")) }
+    unsafe { RegisterWindowMessageW(w!("RadREC.Command.v1")) }
 }
 
 /// The background process's window, if one is running in this session.

@@ -6,7 +6,7 @@ publish.workspace = true
 build = "build.rs"
 
 [[bin]]
-name = "RecordAndClip"
+name = "RadREC"
 path = "src/main.rs"
 
 [dependencies]
@@ -64,6 +64,7 @@ diagnostics = ["rc-capture/diagnostics"]
 
 [build-dependencies]
 embed-resource = "3"
+png = "0.18"
 
 [lints]
 workspace = true

@@ -271,7 +271,7 @@ fn create_window(o: &Options) -> anyhow::Result<HWND> {
         let class = WNDCLASSW {
             lpfnWndProc: Some(wndproc),
             hInstance: instance.into(),
-            lpszClassName: w!("RecordAndClip.AvSource"),
+            lpszClassName: w!("RadREC.AvSource"),
             ..Default::default()
         };
         anyhow::ensure!(

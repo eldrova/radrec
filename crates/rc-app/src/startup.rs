@@ -81,10 +81,10 @@ mod tests {
     #[test]
     fn the_error_text_names_the_cause_and_the_log_folder() {
         let error = anyhow::anyhow!("AMF could not be loaded").context("starting engine");
-        let text = fatal_error_text(&error, Some(Path::new(r"C:\Logs\RecordAndClip")));
-        assert!(text.starts_with("Record and Clip could not start."));
+        let text = fatal_error_text(&error, Some(Path::new(r"C:\Logs\RadREC")));
+        assert!(text.starts_with("RadREC could not start."));
         assert!(text.contains("starting engine: AMF could not be loaded"));
-        assert!(text.ends_with(r"C:\Logs\RecordAndClip"));
+        assert!(text.ends_with(r"C:\Logs\RadREC"));
         assert!(!fatal_error_text(&error, None).contains("log folder"));
     }
 }

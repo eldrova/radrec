@@ -1,4 +1,4 @@
-//! Shared data types for the Record and Clip pipeline.
+//! Shared data types for the RadREC pipeline.
 //!
 //! Every stage (capture, encode, audio, replay buffer, muxer) exchanges the
 //! types defined here, so this crate is the contract between them. It has no

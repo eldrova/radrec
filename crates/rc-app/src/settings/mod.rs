@@ -16,7 +16,6 @@ use crate::config::{
     self, Config, Quality, REPLAY_MAX_SECONDS, REPLAY_MIN_SECONDS, REPLAY_PRESETS,
 };
 use crate::hotkey::{self, Verdict};
-use crate::icon_art::{self, IconKind};
 use crate::ipc::{self, Command, Delivery};
 use crate::paths;
 use capture::Press;
@@ -45,6 +44,10 @@ fn test_position() -> Option<[f32; 2]> {
     }
 }
 
+/// The RadREC logo at 64 x 64, straight-alpha RGBA, made by `build.rs`.
+const WINDOW_ICON: &[u8; 64 * 64 * 4] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/window_icon.rgba"));
+
 /// Runs the settings window until it is closed. The caller holds the single-instance mutex.
 pub fn run() -> anyhow::Result<()> {
     let config_path = paths::config_file()?;
@@ -52,7 +55,7 @@ pub fn run() -> anyhow::Result<()> {
     let outcome = config::load(&config_path, &Config::with_defaults(default_output));
 
     let icon = egui::IconData {
-        rgba: icon_art::render_rgba(IconKind::Running, 64),
+        rgba: WINDOW_ICON.to_vec(),
         width: 64,
         height: 64,
     };
@@ -74,7 +77,7 @@ pub fn run() -> anyhow::Result<()> {
     };
     let app = SettingsApp::new(config_path, outcome);
     eframe::run_native(
-        "RecordAndClip.Settings",
+        "RadREC.Settings",
         options,
         Box::new(|cc| {
             cc.egui_ctx.set_theme(egui::ThemePreference::Dark);

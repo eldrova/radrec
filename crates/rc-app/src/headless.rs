@@ -2,7 +2,7 @@
 //! build with the `diagnostics` feature.
 //!
 //! ```text
-//! RecordAndClip.exe --headless --out DIR [--replay SECONDS] [--quality low|medium|high]
+//! RadREC.exe --headless --out DIR [--replay SECONDS] [--quality low|medium|high]
 //!     [--no-cursor] [--always-game NAME]... [--never-game NAME]... [--feedback]
 //!     [--stats-every SECONDS] [--rec-queue-packets N] [--rec-queue-bytes N]
 //!     [--q-index N | --q-index INTRA,INTER,B] [--script "COMMAND; COMMAND; ..."]

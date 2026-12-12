@@ -6,7 +6,7 @@ frames. They are chosen from a table this tool produces from one minute of real 
 
   python tools\quality\rc_quality.py build
       Builds what the other commands run, into target\quality (so the application's own build
-      in target\release is left alone): RecordAndClip.exe with the diagnostics feature and the
+      in target\release is left alone): RadREC.exe with the diagnostics feature and the
       amf_encode and nv12_dump examples. Not while a game runs.
 
   python tools\quality\rc_quality.py capture [--seconds 60] [--delay 10] [--q-index 8]
@@ -65,7 +65,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT / "out" / "quality"
 TARGET = ROOT / "target" / "quality"
-APP = TARGET / "release" / "RecordAndClip.exe"
+APP = TARGET / "release" / "RadREC.exe"
 AMF_ENCODE = TARGET / "release" / "examples" / "amf_encode.exe"
 NV12_DUMP = TARGET / "release" / "examples" / "nv12_dump.exe"
 
@@ -157,8 +157,8 @@ def need(path):
 
 
 def app_instances():
-    """Process ids of every running RecordAndClip.exe."""
-    out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq RecordAndClip.exe", "/FO", "CSV", "/NH"],
+    """Process ids of every running RadREC.exe."""
+    out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq RadREC.exe", "/FO", "CSV", "/NH"],
                          capture_output=True, text=True, check=False).stdout
     return [int(row[1]) for row in csv.reader(out.splitlines())
             if len(row) > 1 and row[0].lower() == "recordandclip.exe" and row[1].isdigit()]
@@ -169,7 +169,7 @@ def wait_for_free_encoder():
     told = 0.0
     while app_instances():
         if time.monotonic() - told > 120:
-            say("  RecordAndClip.exe is running: waiting until it has been quit "
+            say("  RadREC.exe is running: waiting until it has been quit "
                 "(its replay buffer uses the encoder all the time)")
             told = time.monotonic()
         time.sleep(15)
@@ -379,8 +379,8 @@ def capture(args):
     ffprobe = tool("ffprobe", args.ffmpeg_dir)
     running = app_instances()
     if running:
-        sys.exit(f"RecordAndClip.exe is running (pid {running}). Quit it first (tray icon, or "
-                 "RecordAndClip.exe --quit): two recorders would share the encoder and cost the "
+        sys.exit(f"RadREC.exe is running (pid {running}). Quit it first (tray icon, or "
+                 "RadREC.exe --quit): two recorders would share the encoder and cost the "
                  "game twice.")
     newer = [path for path in (ROOT / "crates").glob("*/src/**/*.rs")
              if path.stat().st_mtime > APP.stat().st_mtime]
@@ -847,7 +847,7 @@ def dump(args):
     need(NV12_DUMP)
     running = app_instances()
     if running:
-        sys.exit(f"RecordAndClip.exe is running (pid {running}); quit it first")
+        sys.exit(f"RadREC.exe is running (pid {running}); quit it first")
     out = Path(args.out).resolve()
     command = [str(NV12_DUMP), "--out", str(out), "--seconds", str(args.seconds)]
     return subprocess.run(command, env=clean_environment(args.monitor), check=False).returncode

@@ -26,7 +26,7 @@ pub struct Location {
 /// Where Windows looks for programs to start at log-on.
 pub const RUN: Location = Location {
     key: r"Software\Microsoft\Windows\CurrentVersion\Run",
-    value: "Record and Clip",
+    value: "RadREC",
 };
 
 /// The command line stored for autostart.
@@ -159,8 +159,8 @@ mod tests {
 
     /// A key of its own, so the test never touches the real Run key.
     const TEST: Location = Location {
-        key: r"Software\RecordAndClip.Test\Run",
-        value: "Record and Clip",
+        key: r"Software\RadREC.Test\Run",
+        value: "RadREC",
     };
 
     struct RemoveTestKey;
@@ -170,21 +170,15 @@ mod tests {
             // SAFETY: both names are NUL-terminated HSTRINGs that outlive the calls.
             unsafe {
                 let _ = RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(TEST.key));
-                let _ = RegDeleteTreeW(
-                    HKEY_CURRENT_USER,
-                    &HSTRING::from(r"Software\RecordAndClip.Test"),
-                );
+                let _ = RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(r"Software\RadREC.Test"));
             }
         }
     }
 
     #[test]
     fn run_command_is_quoted() {
-        let exe = PathBuf::from(r"C:\Program Files\Record and Clip\RecordAndClip.exe");
-        assert_eq!(
-            run_command(&exe),
-            r#""C:\Program Files\Record and Clip\RecordAndClip.exe""#
-        );
+        let exe = PathBuf::from(r"C:\Program Files\RadREC\RadREC.exe");
+        assert_eq!(run_command(&exe), r#""C:\Program Files\RadREC\RadREC.exe""#);
     }
 
     #[test]
@@ -199,8 +193,8 @@ mod tests {
     #[test]
     fn the_value_follows_the_setting_and_the_executable() {
         let _cleanup = RemoveTestKey;
-        let old = PathBuf::from(r"C:\Old place\RecordAndClip.exe");
-        let new = PathBuf::from(r"D:\New place\RecordAndClip.exe");
+        let old = PathBuf::from(r"C:\Old place\RadREC.exe");
+        let new = PathBuf::from(r"D:\New place\RadREC.exe");
         assert_eq!(read(TEST).unwrap(), None);
 
         // Absent and wanted: written.

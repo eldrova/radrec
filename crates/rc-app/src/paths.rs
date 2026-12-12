@@ -11,8 +11,8 @@ use windows::Win32::UI::Shell::{
 };
 use windows::core::GUID;
 
-pub const APP_DIR: &str = "RecordAndClip";
-pub const PRODUCT_NAME: &str = "Record and Clip";
+pub const APP_DIR: &str = "RadREC";
+pub const PRODUCT_NAME: &str = "RadREC";
 
 fn known_folder(id: &GUID) -> anyhow::Result<PathBuf> {
     // SAFETY: `id` is a valid KNOWNFOLDERID; no token (current user). On success the returned
@@ -46,7 +46,7 @@ pub fn test_data_dir() -> Option<PathBuf> {
     }
 }
 
-/// `%APPDATA%\RecordAndClip\config.toml`
+/// `%APPDATA%\RadREC\config.toml`
 pub fn config_file() -> anyhow::Result<PathBuf> {
     if let Some(dir) = test_data_dir() {
         return Ok(dir.join("config.toml"));
@@ -56,7 +56,7 @@ pub fn config_file() -> anyhow::Result<PathBuf> {
         .join("config.toml"))
 }
 
-/// `%LOCALAPPDATA%\RecordAndClip\logs`
+/// `%LOCALAPPDATA%\RadREC\logs`
 pub fn log_dir() -> anyhow::Result<PathBuf> {
     if let Some(dir) = test_data_dir() {
         return Ok(dir.join("logs"));
@@ -66,7 +66,7 @@ pub fn log_dir() -> anyhow::Result<PathBuf> {
         .join("logs"))
 }
 
-/// `<Videos library>\Record and Clip`
+/// `<Videos library>\RadREC`
 pub fn default_output_folder() -> anyhow::Result<PathBuf> {
     if let Some(dir) = test_data_dir() {
         return Ok(dir.join("output"));

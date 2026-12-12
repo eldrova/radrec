@@ -222,7 +222,7 @@ mod tests {
         assert_eq!(s.tray_state(), TrayState::Running);
         assert_eq!(
             s.tooltip(),
-            "Record and Clip\nReplay buffer on (last 1 min)\nNo game: all system audio"
+            "RadREC\nReplay buffer on (last 1 min)\nNo game: all system audio"
         );
         s.engine.recording = RecordingState::Recording;
         s.engine.source = AudioSource::Game {
@@ -277,7 +277,7 @@ mod tests {
         assert_eq!(
             s.tooltip(),
             format!(
-                "Record and Clip\nReplay buffer on (last 1 min)\n{PICTURE_HIDDEN_LINE}\nGame: \
+                "RadREC\nReplay buffer on (last 1 min)\n{PICTURE_HIDDEN_LINE}\nGame: \
                  Cyberpunk2077.exe"
             )
         );

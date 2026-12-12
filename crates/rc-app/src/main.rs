@@ -1,4 +1,4 @@
-//! Record and Clip: tray application, hotkeys, settings and pipeline wiring.
+//! RadREC: tray application, hotkeys, settings and pipeline wiring.
 //!
 //! One executable, two modes:
 //! - default: background process (Win32 message loop, tray, hotkeys, engine), no GUI toolkit;

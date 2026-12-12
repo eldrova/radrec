@@ -1,5 +1,5 @@
-//! Notification-area icon: three generated icons, tooltip, balloon, re-creation after Explorer
-//! restarts, and re-adding whenever an update shows that the shell no longer has the icon.
+//! Notification-area icon: the RadREC logo, or a generated icon while recording or in error;
+//! tooltip, balloon, re-creation after Explorer restarts, and re-adding whenever an update shows that the shell no longer has the icon.
 #![expect(unsafe_code, reason = "Shell_NotifyIcon and GDI FFI")]
 
 use windows::Win32::Foundation::HWND;
@@ -7,6 +7,7 @@ use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
     DeleteObject, HBITMAP,
 };
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetSystemMetricsForDpi};
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_NOSOUND, NIIF_WARNING, NIM_ADD,
@@ -14,8 +15,10 @@ use windows::Win32::UI::Shell::{
     NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateIconIndirect, DestroyIcon, HICON, ICONINFO, SM_CXSMICON,
+    CreateIconIndirect, DestroyIcon, HICON, ICONINFO, IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW,
+    SM_CXSMICON,
 };
+use windows::core::PCWSTR;
 
 use crate::icon_art::{self, IconKind};
 
@@ -27,7 +30,8 @@ struct OwnedIcon(HICON);
 
 impl Drop for OwnedIcon {
     fn drop(&mut self) {
-        // SAFETY: the icon was created by CreateIconIndirect and is destroyed once.
+        // SAFETY: the icon was created by CreateIconIndirect or loaded by LoadImageW without
+        // LR_SHARED, so this process owns it; it is destroyed once.
         let _ = unsafe { DestroyIcon(self.0) };
     }
 }
@@ -98,6 +102,29 @@ fn create_icon(kind: IconKind, size: u32) -> anyhow::Result<OwnedIcon> {
     Ok(OwnedIcon(icon))
 }
 
+/// The logo: icon resource 1 of this executable (see `build.rs`), at `size` pixels. The `.ico`
+/// holds the common tray sizes, so Windows rarely has to scale.
+fn logo_icon(size: u32) -> anyhow::Result<OwnedIcon> {
+    let side = i32::try_from(size)?;
+    // SAFETY: no name: the handle of this process's own executable, which stays loaded.
+    let module = unsafe { GetModuleHandleW(None) }?;
+    // MAKEINTRESOURCE(1): a resource id travels in the low word of the name pointer.
+    let id = PCWSTR(std::ptr::without_provenance(1));
+    // SAFETY: `module` is this executable and `id` names its icon resource 1; without LR_SHARED
+    // the returned icon is ours to destroy, which OwnedIcon does.
+    let handle = unsafe {
+        LoadImageW(
+            Some(module.into()),
+            id,
+            IMAGE_ICON,
+            side,
+            side,
+            LR_DEFAULTCOLOR,
+        )
+    }?;
+    Ok(OwnedIcon(HICON(handle.0)))
+}
+
 fn small_icon_size() -> u32 {
     // SAFETY: both functions take only integer arguments and return an integer; no pointers.
     let px = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForSystem()) };
@@ -141,7 +168,7 @@ impl Tray {
             hwnd,
             callback_message,
             icons: [
-                create_icon(IconKind::Running, size)?,
+                logo_icon(size)?,
                 create_icon(IconKind::Recording, size)?,
                 create_icon(IconKind::Error, size)?,
             ],

@@ -41,7 +41,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
-const CLASS: PCWSTR = w!("RecordAndClip.Notice");
+const CLASS: PCWSTR = w!("RadREC.Notice");
 /// How long a notice stays on screen.
 const VISIBLE_MS: u32 = 1600;
 /// Size and margin in 96-dpi pixels.

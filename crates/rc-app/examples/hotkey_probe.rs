@@ -101,14 +101,14 @@ fn fullscreen(raw: RawMode, keys: &str) -> anyhow::Result<()> {
         let class = WNDCLASSW {
             lpfnWndProc: Some(wndproc),
             hInstance: instance.into(),
-            lpszClassName: w!("RecordAndClip.HotkeyProbe"),
+            lpszClassName: w!("RadREC.HotkeyProbe"),
             hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
             ..Default::default()
         };
         RegisterClassW(&raw const class);
         CreateWindowExW(
             WS_EX_TOPMOST,
-            w!("RecordAndClip.HotkeyProbe"),
+            w!("RadREC.HotkeyProbe"),
             w!("Hotkey probe (full screen)"),
             WS_POPUP,
             0,
@@ -190,7 +190,7 @@ fn tray_rect(bg: HWND) -> String {
 fn taskbar() -> anyhow::Result<()> {
     // SAFETY: plain lookups and one targeted post.
     unsafe {
-        let bg = FindWindowW(w!("RecordAndClip.Background"), PCWSTR::null())
+        let bg = FindWindowW(w!("RadREC.Background"), PCWSTR::null())
             .context("background not running")?;
         println!("tray icon before: {}", tray_rect(bg));
         let msg = RegisterWindowMessageW(w!("TaskbarCreated"));

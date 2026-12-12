@@ -1,13 +1,13 @@
-//! Icon artwork drawn in code. Pure functions, shared with `build.rs` (which uses them to make the
-//! executable's `.ico`).
+//! Tray artwork for the states that must stand out, drawn in code. Pure functions.
 //!
-//! Each icon has a dark outer edge and a light ring so it stays legible at 16 px on both light and
-//! dark taskbars. The three states differ in shape, not only colour:
-//! running = ring with a small dot, recording = large solid red disc, error = amber disc with `!`.
+//! While the app simply runs, the tray shows the RadREC logo (the executable's icon, made by
+//! `build.rs` from `assets/radrec.png`). Recording and errors get icons of their own whose shape
+//! differs from the logo, not only the colour, so they read at 16 px: recording = large solid red
+//! disc, error = amber disc with `!`. Each has a dark outer edge and a light ring so it stays
+//! legible on both light and dark taskbars.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IconKind {
-    Running,
     Recording,
     Error,
 }
@@ -31,19 +31,12 @@ impl Shape {
 
 const DARK: [u8; 3] = [0x1A, 0x1A, 0x1A];
 const LIGHT: [u8; 3] = [0xF2, 0xF2, 0xF2];
-const GREEN: [u8; 3] = [0x3D, 0xDC, 0x84];
 const RED: [u8; 3] = [0xE5, 0x30, 0x2A];
 const AMBER: [u8; 3] = [0xFF, 0xB0, 0x20];
 
 fn layers(kind: IconKind) -> Vec<(Shape, [u8; 3])> {
     let outline = (Shape::Disc(0.5, 0.5, 0.48), DARK);
     match kind {
-        IconKind::Running => vec![
-            outline,
-            (Shape::Disc(0.5, 0.5, 0.415), LIGHT),
-            (Shape::Disc(0.5, 0.5, 0.27), DARK),
-            (Shape::Disc(0.5, 0.5, 0.14), GREEN),
-        ],
         IconKind::Recording => vec![
             outline,
             (Shape::Disc(0.5, 0.5, 0.415), LIGHT),
@@ -130,7 +123,7 @@ mod tests {
 
     #[test]
     fn sizes_and_transparent_corners() {
-        for kind in [IconKind::Running, IconKind::Recording, IconKind::Error] {
+        for kind in [IconKind::Recording, IconKind::Error] {
             for size in [16, 20, 24, 32, 48, 256] {
                 let buf = render_rgba(kind, size);
                 assert_eq!(buf.len(), usize::try_from(size * size * 4).unwrap());
@@ -146,13 +139,11 @@ mod tests {
 
     #[test]
     fn states_are_distinct_at_16px() {
-        let r = render_rgba(IconKind::Running, 16);
         let c = render_rgba(IconKind::Recording, 16);
         let e = render_rgba(IconKind::Error, 16);
-        assert_ne!(r, c);
         assert_ne!(c, e);
-        // Recording centre is red, running centre is green.
+        // Recording centre is red, the error disc is amber.
         assert!(px(&c, 16, 8, 8)[0] > 200 && px(&c, 16, 8, 8)[1] < 80);
-        assert!(px(&r, 16, 8, 8)[1] > 180);
+        assert!(px(&e, 16, 4, 8)[1] > 150);
     }
 }

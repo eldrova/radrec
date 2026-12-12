@@ -25,7 +25,7 @@ pub const RECORDINGS_SUBFOLDER: &str = "Recordings";
 /// disappear the next time the file is saved.
 const RETIRED_KEYS: [&str; 1] = ["start_elevated"];
 
-const FILE_HEADER: &str = "# Record and Clip settings. Edit with the settings window; unknown or invalid\n\
+const FILE_HEADER: &str = "# RadREC settings. Edit with the settings window; unknown or invalid\n\
 # values fall back to defaults and the original file is kept as config.bad-*.toml.\n\n";
 
 /// Encoder quality level. The exact meaning is defined after encoder tuning.
@@ -378,7 +378,7 @@ mod tests {
     use super::*;
 
     fn defaults() -> Config {
-        Config::with_defaults(PathBuf::from(r"C:\Users\Test\Videos\Record and Clip"))
+        Config::with_defaults(PathBuf::from(r"C:\Users\Test\Videos\RadREC"))
     }
 
     fn temp_dir(tag: &str) -> PathBuf {
