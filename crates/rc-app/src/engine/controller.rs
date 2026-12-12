@@ -54,6 +54,7 @@ use super::{
     AudioSource, EngineEvent, EngineSettings, EngineState, Picture, RecordingState, ReplayState,
     sys,
 };
+use crate::file_name;
 
 /// How often the controller checks on the stages when nothing else wakes it.
 const TICK: Duration = Duration::from_millis(200);
@@ -361,7 +362,7 @@ impl<'a> Controller<'a> {
                 .settings
                 .clips_folder
                 .join(policy::game_folder(self.game_name())),
-            stem: policy::file_stem(self.game_name(), time),
+            stem: file_name::render(&self.settings.file_name_format, self.game_name(), time),
             replay_length: self.settings.replay_length,
         });
         self.host.pending_clips = self.pending_clips.len();
@@ -437,7 +438,7 @@ impl<'a> Controller<'a> {
                 .settings
                 .recordings_folder
                 .join(policy::game_folder(self.game_name())),
-            stem: policy::file_stem(self.game_name(), time),
+            stem: file_name::render(&self.settings.file_name_format, self.game_name(), time),
             timeline: self.timeline,
             router: Arc::clone(&self.router),
             options: self.recording_options(),

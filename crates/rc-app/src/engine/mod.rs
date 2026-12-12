@@ -71,6 +71,8 @@ pub struct EngineSettings {
     pub recordings_folder: PathBuf,
     pub capture_cursor: bool,
     pub quality: Quality,
+    /// See [`crate::file_name`].
+    pub file_name_format: String,
     pub always_game: Vec<String>,
     pub never_game: Vec<String>,
 }
@@ -83,6 +85,7 @@ impl From<&Config> for EngineSettings {
             recordings_folder: c.recordings_folder(),
             capture_cursor: c.capture_cursor,
             quality: c.quality,
+            file_name_format: c.file_name_format.clone(),
             always_game: c.always_game.clone(),
             never_game: c.never_game.clone(),
         }

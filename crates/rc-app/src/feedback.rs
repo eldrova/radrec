@@ -56,12 +56,13 @@ fn notice_text(cue: Cue) -> &'static str {
     }
 }
 
-/// Gives the feedback for `cue`, given what the audio stage is recording right now.
-pub fn give(cue: Cue, audio: AudioCapture) {
+/// Gives the feedback for `cue`, given what the audio stage is recording right now. `volume` is
+/// the sound's loudness in percent.
+pub fn give(cue: Cue, audio: AudioCapture, volume: u8) {
     let signal = forced().unwrap_or_else(|| choose(audio));
     tracing::info!(?cue, ?audio, ?signal, "feedback");
     match signal {
-        Signal::Sound => sound::play(cue),
+        Signal::Sound => sound::play(cue, volume),
         Signal::Notice => notice::show(notice_text(cue)),
     }
 }

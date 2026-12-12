@@ -5,10 +5,24 @@ use std::path::PathBuf;
 use eframe::egui::{self, RichText};
 
 use super::programs::running_programs;
-use super::theme::{self, Press, Tone};
+use super::theme::{self, Icon, Press, Tone};
 use super::{GameList, HotkeyField, SettingsApp, win};
 use crate::config::{self, Quality, REPLAY_MAX_SECONDS, REPLAY_MIN_SECONDS, REPLAY_PRESETS};
+use crate::engine::sys::local_time;
+use crate::file_name;
 use crate::hotkey::{self, Verdict};
+use crate::sound::{self, Cue};
+
+/// The game shown in the file name example.
+const EXAMPLE_GAME: &str = "Cyberpunk 2077";
+
+/// Ready-made file name formats: name and format.
+const FILE_NAME_PRESETS: [(&str, &str); 4] = [
+    ("Default", file_name::DEFAULT_FORMAT),
+    ("Date and time only", "%CCYY-%MM-%DD %hh-%mm-%ss"),
+    ("Day first", "%DD-%MM-%CCYY %hh-%mm-%ss %GAME"),
+    ("Month name", "%GAME %DD %B %CCYY %hh-%mm-%ss"),
+];
 
 impl SettingsApp {
     pub(super) fn replay_section(&mut self, ui: &mut egui::Ui) {
@@ -157,6 +171,69 @@ impl SettingsApp {
                 )))
                 .wrap(),
             );
+            theme::divider(ui);
+            self.file_name_rows(ui);
+        });
+    }
+
+    /// The file name format: the field with its reset button, the placeholders, presets and an
+    /// example of the result.
+    fn file_name_rows(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("File name").color(theme::TEXT));
+        ui.add_space(-6.0);
+        ui.label(theme::muted(
+            "Used for clips and recordings. The game's folder stays even without %GAME.",
+        ));
+        let format = &mut self.draft.file_name_format;
+        ui.horizontal(|ui| {
+            let reset_width = 32.0;
+            ui.add(
+                egui::TextEdit::singleline(format)
+                    .desired_width(ui.available_width() - reset_width - 8.0)
+                    .char_limit(file_name::MAX_FORMAT_CHARS)
+                    .margin(egui::vec2(8.0, 7.0)),
+            );
+            let is_default = format.as_str() == file_name::DEFAULT_FORMAT;
+            let press = if is_default {
+                Press::Blocked
+            } else {
+                Press::Allowed
+            };
+            if theme::icon_button(ui, Icon::Reset, "Back to the default format", press).clicked() {
+                *format = file_name::DEFAULT_FORMAT.to_owned();
+            }
+        });
+        let now = local_time();
+        match file_name::check(format) {
+            Ok(()) => {
+                let example = file_name::render(format, Some(EXAMPLE_GAME), now);
+                ui.label(theme::muted(&format!("Example: {example}.mp4")));
+            }
+            Err(problem) => theme::status(ui, &problem, Tone::Bad),
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+            ui.spacing_mut().button_padding = egui::vec2(7.0, 2.0);
+            for placeholder in &file_name::PLACEHOLDERS {
+                if ui
+                    .button(RichText::new(placeholder.token).size(theme::TEXT_SMALL))
+                    .on_hover_text(format!("{}: add it to the end", placeholder.meaning))
+                    .clicked()
+                    && format.chars().count() + placeholder.token.chars().count()
+                        <= file_name::MAX_FORMAT_CHARS
+                {
+                    format.push_str(placeholder.token);
+                }
+            }
+            ui.menu_button(RichText::new("Presets…").size(theme::TEXT_SMALL), |ui| {
+                for (name, preset) in FILE_NAME_PRESETS {
+                    let example = file_name::render(preset, Some(EXAMPLE_GAME), now);
+                    if ui.button(format!("{name}:  {example}")).clicked() {
+                        *format = preset.to_owned();
+                        ui.close();
+                    }
+                }
+            });
         });
     }
 
@@ -188,6 +265,34 @@ impl SettingsApp {
                     "When a clip is saved and a recording starts or stops: a short sound in games, a small notice on the desktop.",
                 ),
                 |ui| theme::toggle(ui, &mut self.draft.feedback_sounds, "Notifications"),
+            );
+            theme::divider(ui);
+            let sounds = self.draft.feedback_sounds;
+            let volume = &mut self.draft.feedback_volume;
+            theme::row(
+                ui,
+                "Sound volume",
+                Some("The sound plays while a game runs."),
+                |ui| {
+                    ui.add_enabled_ui(sounds, |ui| {
+                        let test = theme::icon_button(
+                            ui,
+                            Icon::Speaker,
+                            "Play the clip saved sound at this volume (without a game \
+                             running, it is also recorded)",
+                            Press::Allowed,
+                        );
+                        if test.clicked() {
+                            sound::play(Cue::ClipSaved, *volume);
+                        }
+                        ui.spacing_mut().slider_width = 140.0;
+                        ui.add(
+                            egui::Slider::new(volume, 0..=config::MAX_FEEDBACK_VOLUME)
+                                .suffix(" %")
+                                .trailing_fill(true),
+                        );
+                    });
+                },
             );
             theme::divider(ui);
             theme::row(ui, "Start with Windows", None, |ui| {

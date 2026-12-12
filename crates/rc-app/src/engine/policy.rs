@@ -94,15 +94,6 @@ pub fn game_folder(game: Option<&str>) -> String {
     }
 }
 
-/// `<game name or "Desktop"> <yyyy-MM-dd HH-mm-ss>`, without extension.
-pub fn file_stem(game: Option<&str>, time: LocalTime) -> String {
-    let name = game_folder(game);
-    format!(
-        "{name} {:04}-{:02}-{:02} {:02}-{:02}-{:02}",
-        time.year, time.month, time.day, time.hour, time.minute, time.second
-    )
-}
-
 /// `dir\<stem>.mp4`, or `dir\<stem> (2).mp4` and so on: the first name for which `taken` is
 /// false. `taken` must cover both files on disk and names promised to jobs still running.
 pub fn unique_path(dir: &Path, stem: &str, taken: impl Fn(&Path) -> bool) -> PathBuf {
@@ -371,17 +362,6 @@ pub fn audio_capture(status: Option<AudioStatus>) -> AudioCapture {
 mod tests {
     use super::*;
 
-    fn time() -> LocalTime {
-        LocalTime {
-            year: 2026,
-            month: 3,
-            day: 7,
-            hour: 9,
-            minute: 5,
-            second: 1,
-        }
-    }
-
     #[test]
     fn names_are_sanitised() {
         assert_eq!(sanitize_name("Half-Life 2"), "Half-Life 2");
@@ -400,20 +380,6 @@ mod tests {
         // Truncation must not leave a trailing space or dot behind.
         let awkward = format!("{} .tail", "y".repeat(59));
         assert_eq!(sanitize_name(&awkward), "y".repeat(59));
-    }
-
-    #[test]
-    fn stems_follow_the_pattern() {
-        assert_eq!(file_stem(None, time()), "Desktop 2026-03-07 09-05-01");
-        assert_eq!(
-            file_stem(Some("Elden Ring"), time()),
-            "Elden Ring 2026-03-07 09-05-01"
-        );
-        assert_eq!(file_stem(Some("???"), time()), "Game 2026-03-07 09-05-01");
-        assert_eq!(
-            file_stem(Some("con"), time()),
-            "con (Game) 2026-03-07 09-05-01"
-        );
     }
 
     #[test]

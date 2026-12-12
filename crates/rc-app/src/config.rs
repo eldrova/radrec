@@ -11,12 +11,18 @@ use std::path::{Path, PathBuf};
 use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
 
+use crate::file_name;
 use crate::hotkey::{self, Hotkey, Verdict};
 
 /// Replay lengths the settings window offers as one-click presets, in seconds.
 pub const REPLAY_PRESETS: [u32; 5] = [15, 30, 60, 120, 300];
 pub const REPLAY_MIN_SECONDS: u32 = 5;
 pub const REPLAY_MAX_SECONDS: u32 = 600;
+
+/// Loudness of the confirmation sounds, in percent. 50 is the level they always had; 100 is
+/// twice that amplitude and still far from clipping (see [`crate::sound`]).
+pub const DEFAULT_FEEDBACK_VOLUME: u8 = 50;
+pub const MAX_FEEDBACK_VOLUME: u8 = 100;
 
 pub const CLIPS_SUBFOLDER: &str = "Clips";
 pub const RECORDINGS_SUBFOLDER: &str = "Recordings";
@@ -61,8 +67,12 @@ pub struct Config {
     pub output_folder: PathBuf,
     pub start_with_windows: bool,
     pub feedback_sounds: bool,
+    /// Percent, 0..=[`MAX_FEEDBACK_VOLUME`].
+    pub feedback_volume: u8,
     pub capture_cursor: bool,
     pub quality: Quality,
+    /// File names of clips and recordings; see [`crate::file_name`].
+    pub file_name_format: String,
     /// Executable names (e.g. `game.exe`) always treated as games.
     pub always_game: Vec<String>,
     /// Executable names never treated as games.
@@ -79,8 +89,10 @@ impl Config {
             output_folder: default_output,
             start_with_windows: true,
             feedback_sounds: true,
+            feedback_volume: DEFAULT_FEEDBACK_VOLUME,
             capture_cursor: true,
             quality: Quality::Medium,
+            file_name_format: file_name::DEFAULT_FORMAT.to_owned(),
             always_game: Vec::new(),
             never_game: Vec::new(),
         }
@@ -111,6 +123,14 @@ impl Config {
             hotkey::check_pair(self.hotkey_save_clip, self.hotkey_toggle_recording)
         {
             problems.push(msg);
+        }
+        if self.feedback_volume > MAX_FEEDBACK_VOLUME {
+            problems.push(format!(
+                "The sound volume must be between 0 and {MAX_FEEDBACK_VOLUME} %."
+            ));
+        }
+        if let Err(problem) = file_name::check(&self.file_name_format) {
+            problems.push(problem);
         }
         if !self.output_folder.is_absolute() {
             problems.push("The output folder must be a full path (e.g. D:\\Videos).".to_owned());
@@ -210,8 +230,10 @@ pub fn parse_lenient(text: &str, defaults: &Config) -> (Config, Vec<String>) {
     field!(output_folder);
     field!(start_with_windows);
     field!(feedback_sounds);
+    field!(feedback_volume);
     field!(capture_cursor);
     field!(quality);
+    field!(file_name_format);
     field!(always_game);
     field!(never_game);
 
@@ -269,6 +291,19 @@ fn repair(cfg: &mut Config, defaults: &Config, issues: &mut Vec<String>) {
             issues.push("The output folder was not a full path; using the default.".to_owned());
         }
         cfg.output_folder.clone_from(&defaults.output_folder);
+    }
+    if cfg.feedback_volume > MAX_FEEDBACK_VOLUME {
+        issues.push(format!(
+            "The sound volume of {} % is out of range; it was set to {MAX_FEEDBACK_VOLUME} %.",
+            cfg.feedback_volume
+        ));
+        cfg.feedback_volume = MAX_FEEDBACK_VOLUME;
+    }
+    if let Err(problem) = file_name::check(&cfg.file_name_format) {
+        issues.push(format!(
+            "The file name format could not be used ({problem}); it was reset to the default."
+        ));
+        cfg.file_name_format.clone_from(&defaults.file_name_format);
     }
     for list in [&mut cfg.always_game, &mut cfg.never_game] {
         let original = std::mem::take(list);
@@ -398,6 +433,32 @@ mod tests {
         assert_eq!(d.quality, Quality::Medium);
         assert!(d.validate().is_empty());
         assert!(d.clips_folder().ends_with("Clips"));
+        assert_eq!(d.feedback_volume, 50);
+        assert_eq!(d.file_name_format, "%GAME %CCYY-%MM-%DD %hh-%mm-%ss");
+    }
+
+    #[test]
+    fn a_file_from_before_volume_and_name_format_loads_cleanly() {
+        let text = "replay_seconds = 30\nfeedback_sounds = true\nquality = \"high\"\n";
+        let (c, issues) = parse_lenient(text, &defaults());
+        assert!(issues.is_empty(), "{issues:?}");
+        assert_eq!(c.feedback_volume, DEFAULT_FEEDBACK_VOLUME);
+        assert_eq!(c.file_name_format, file_name::DEFAULT_FORMAT);
+    }
+
+    #[test]
+    fn bad_volume_and_name_format_are_repaired() {
+        let text = "feedback_volume = 250\nfile_name_format = \"clip %Q\"\n";
+        let (c, issues) = parse_lenient(text, &defaults());
+        assert_eq!(c.feedback_volume, MAX_FEEDBACK_VOLUME);
+        assert_eq!(c.file_name_format, file_name::DEFAULT_FORMAT);
+        assert_eq!(issues.len(), 2, "{issues:?}");
+        let (c, issues) = parse_lenient("feedback_volume = -3\n", &defaults());
+        assert_eq!(c.feedback_volume, DEFAULT_FEEDBACK_VOLUME);
+        assert_eq!(issues.len(), 1, "{issues:?}");
+        let mut c = defaults();
+        c.file_name_format = "a/b".to_owned();
+        assert_eq!(c.validate().len(), 1);
     }
 
     #[test]
@@ -406,6 +467,8 @@ mod tests {
         c.replay_seconds = 120;
         c.hotkey_save_clip = "Ctrl+Alt+F11".parse().unwrap();
         c.quality = Quality::High;
+        c.feedback_volume = 15;
+        c.file_name_format = "%DD.%MM.%CCYY %hh-%mm %GAME".to_owned();
         c.always_game = vec!["game.exe".into()];
         c.never_game = vec!["obs64.exe".into(), "chrome.exe".into()];
         let text = c.to_toml().unwrap();

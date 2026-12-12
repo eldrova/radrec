@@ -127,7 +127,7 @@ impl App {
                             RecordingState::Recording => Cue::RecordingStarted,
                             RecordingState::Idle => Cue::RecordingStopped,
                         };
-                        feedback::give(cue, state.audio);
+                        feedback::give(cue, state.audio, self.config.feedback_volume);
                     }
                     if !super::engine_present() {
                         // Shutting down: the engine's last report ("stopped") is not a
@@ -153,7 +153,7 @@ impl App {
                         } else {
                             Cue::ClipSaved
                         };
-                        feedback::give(cue, self.status.engine.audio);
+                        feedback::give(cue, self.status.engine.audio, self.config.feedback_volume);
                     }
                     if missing {
                         self.tray.notify(paths::PRODUCT_NAME, CLIP_WITHOUT_PICTURE);

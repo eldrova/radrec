@@ -410,6 +410,130 @@ pub fn button(ui: &mut egui::Ui, text: &str, press: Press) -> egui::Response {
     .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+/// A drawn icon (no icon font: nothing can turn into an empty box).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Icon {
+    /// A clockwise circular arrow: back to the default.
+    Reset,
+    /// A speaker with two sound waves: play a test sound.
+    Speaker,
+}
+
+fn paint_icon(painter: &egui::Painter, center: egui::Pos2, icon: Icon, color: Color32) {
+    let stroke = Stroke::new(1.6, color);
+    match icon {
+        Icon::Reset => {
+            let radius = 6.5;
+            let start = -std::f32::consts::FRAC_PI_2 + 0.55;
+            let end = -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU - 0.35;
+            let at = |angle: f32| center + radius * Vec2::angled(angle);
+            let points: Vec<egui::Pos2> = (0..=24)
+                .map(|i| {
+                    #[expect(
+                        clippy::cast_precision_loss,
+                        reason = "i counts 0..=24 arc segments; exact in f32"
+                    )]
+                    let f = i as f32 / 24.0;
+                    at(egui::lerp(start..=end, f))
+                })
+                .collect();
+            painter.add(egui::Shape::line(points, stroke));
+            // Arrowhead at the end, pointing on round (clockwise on screen).
+            let tip_base = at(end);
+            let along = Vec2::angled(end + std::f32::consts::FRAC_PI_2);
+            let out = Vec2::angled(end);
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    tip_base + along * 3.5,
+                    tip_base - along * 1.0 + out * 3.2,
+                    tip_base - along * 1.0 - out * 3.2,
+                ],
+                color,
+                Stroke::NONE,
+            ));
+        }
+        Icon::Speaker => {
+            let x = center.x - 1.5;
+            let y = center.y;
+            painter.rect_filled(
+                egui::Rect::from_min_max(
+                    egui::pos2(x - 6.5, y - 2.8),
+                    egui::pos2(x - 3.5, y + 2.8),
+                ),
+                0.5,
+                color,
+            );
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    egui::pos2(x - 3.5, y - 2.8),
+                    egui::pos2(x + 0.5, y - 6.5),
+                    egui::pos2(x + 0.5, y + 6.5),
+                    egui::pos2(x - 3.5, y + 2.8),
+                ],
+                color,
+                Stroke::NONE,
+            ));
+            for radius in [3.5_f32, 6.5] {
+                let points: Vec<egui::Pos2> = (0..=12)
+                    .map(|i| {
+                        #[expect(
+                            clippy::cast_precision_loss,
+                            reason = "i counts 0..=12 arc segments; exact in f32"
+                        )]
+                        let f = i as f32 / 12.0;
+                        egui::pos2(x + 1.5, y) + radius * Vec2::angled(egui::lerp(-0.8..=0.8, f))
+                    })
+                    .collect();
+                painter.add(egui::Shape::line(points, stroke));
+            }
+        }
+    }
+}
+
+/// A square button with a drawn icon, as tall as [`button`]. `label` is its tooltip and its
+/// name for screen readers.
+pub fn icon_button(ui: &mut egui::Ui, icon: Icon, label: &str, press: Press) -> egui::Response {
+    let enabled = press == Press::Allowed && ui.is_enabled();
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(32.0), sense);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
+    if ui.is_rect_visible(rect) {
+        let visuals = if enabled {
+            *ui.style().interact(&response)
+        } else {
+            ui.visuals().widgets.noninteractive
+        };
+        let painter = ui.painter();
+        painter.rect(
+            rect,
+            visuals.corner_radius,
+            if enabled {
+                visuals.weak_bg_fill
+            } else {
+                CONTROL.gamma_multiply(0.5)
+            },
+            visuals.bg_stroke,
+            egui::StrokeKind::Inside,
+        );
+        let color = if enabled {
+            TEXT
+        } else {
+            TEXT_MUTED.gamma_multiply(0.5)
+        };
+        paint_icon(painter, rect.center(), icon, color);
+    }
+    let response = response.on_hover_text(label);
+    if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    }
+}
+
 /// A small round badge with ✓ or ! in the tone's colour, before a status text.
 fn badge(ui: &mut egui::Ui, tone: Tone) {
     let size = 16.0;

@@ -17,6 +17,7 @@ mod config;
 mod crash;
 mod engine;
 mod feedback;
+mod file_name;
 #[cfg(feature = "diagnostics")]
 mod headless;
 mod hotkey;
