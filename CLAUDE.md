@@ -1,5 +1,7 @@
 # Record and Clip
 
+Start here: `HANDOFF.md` (local, not in git) for the current state and next steps.
+
 A minimal Windows 11 screen recorder with an always-on replay buffer, written in Rust for one specific machine. It is not a general-purpose tool and must not grow into one.
 
 ## Fixed target
