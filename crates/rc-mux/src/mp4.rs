@@ -139,7 +139,7 @@ pub(crate) struct Edit {
     pub media_time: i64,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) enum SampleEntry<'a> {
     Av1 {
         config: &'a VideoTrackConfig,
@@ -150,6 +150,24 @@ pub(crate) enum SampleEntry<'a> {
         asc: &'a [u8],
         rates: AacRates,
     },
+    /// The sample description of another file, copied byte for byte.
+    Copied {
+        track: Track,
+        /// Body of its `stsd` box.
+        stsd: &'a [u8],
+        /// Width and height fields of its `tkhd` (16.16).
+        tkhd_size: [u32; 2],
+    },
+}
+
+impl SampleEntry<'_> {
+    fn track(&self) -> Track {
+        match self {
+            Self::Av1 { .. } => Track::Video,
+            Self::Aac { .. } => Track::Audio,
+            Self::Copied { track, .. } => *track,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -266,7 +284,7 @@ fn write_times(
 }
 
 fn write_trak(b: &mut BoxBuf, t: &TrackDesc<'_>, now: u64, kind: MoovKind) -> Result<(), Error> {
-    let is_video = matches!(t.entry, SampleEntry::Av1 { .. });
+    let is_video = t.entry.track() == Track::Video;
     let duration = t.presentation_duration();
     b.begin(b"trak");
 
@@ -302,6 +320,11 @@ fn write_trak(b: &mut BoxBuf, t: &TrackDesc<'_>, now: u64, kind: MoovKind) -> Re
         SampleEntry::Aac { .. } => {
             b.u32(0);
             b.u32(0);
+        }
+        SampleEntry::Copied { tkhd_size, .. } => {
+            for v in tkhd_size {
+                b.u32(*v);
+            }
         }
     }
     b.end()?;
@@ -372,8 +395,7 @@ fn write_trak(b: &mut BoxBuf, t: &TrackDesc<'_>, now: u64, kind: MoovKind) -> Re
 
     b.begin(b"stbl");
     write_stsd(b, &t.entry)?;
-    let track = if is_video { Track::Video } else { Track::Audio };
-    write_sample_tables(b, t.index, track, kind)?;
+    write_sample_tables(b, t.index, t.entry.track(), kind)?;
     b.end()?; // stbl
     b.end()?; // minf
     b.end()?; // mdia
@@ -386,6 +408,11 @@ fn fixed_16_16(v: u32) -> Result<u32, Error> {
 }
 
 fn write_stsd(b: &mut BoxBuf, entry: &SampleEntry<'_>) -> Result<(), Error> {
+    if let SampleEntry::Copied { stsd, .. } = entry {
+        b.begin(b"stsd");
+        b.bytes(stsd);
+        return b.end();
+    }
     b.begin_full(b"stsd", 0, 0);
     b.u32(1);
     match entry {
@@ -446,6 +473,8 @@ fn write_stsd(b: &mut BoxBuf, entry: &SampleEntry<'_>) -> Result<(), Error> {
             aac::write_esds(b, asc, *rates)?;
             b.end()?;
         }
+        // Written whole above.
+        SampleEntry::Copied { .. } => {}
     }
     b.end()
 }

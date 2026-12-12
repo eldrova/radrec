@@ -29,9 +29,9 @@
 //! file is unmistakably a recording of this crate with at least one complete
 //! fragment.
 
-mod reader;
+pub(crate) mod reader;
 mod scan;
-mod setup;
+pub(crate) mod setup;
 
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};

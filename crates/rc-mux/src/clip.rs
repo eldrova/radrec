@@ -224,69 +224,44 @@ pub fn write_clip<W: Write>(
         .map(|s| u64::from(s.size))
         .sum();
 
-    let mut ftyp = BoxBuf::new();
-    mp4::write_ftyp(&mut ftyp, &mp4::CLIP_BRANDS)?;
-    let mut mdat_header = BoxBuf::new();
-    let header_len = mdat_header.mdat_header(payload);
-
-    let rates = audio_track.as_ref().map(|a| {
-        AacRates::measured(
-            a.config,
-            &a.samples.iter().map(|s| s.size).collect::<Vec<_>>(),
-        )
-    });
-    let asc = match &audio_track {
-        Some(a) => Some(aac::checked_asc(a.config)?),
+    let video_spec = TrackSpec {
+        track_id: mp4::VIDEO_TRACK_ID,
+        timescale: video.timescale,
+        entry: SampleEntry::Av1 {
+            config: video,
+            sequence_header: &sequence_header,
+        },
+        edits: vec![Edit {
+            duration: video_duration,
+            media_time: 0,
+        }],
+    };
+    let audio_spec = match &audio_track {
+        Some(a) => Some(TrackSpec {
+            track_id: mp4::AUDIO_TRACK_ID,
+            timescale: a.config.sample_rate,
+            entry: SampleEntry::Aac {
+                config: a.config,
+                asc: aac::checked_asc(a.config)?,
+                rates: AacRates::measured(
+                    a.config,
+                    &a.samples.iter().map(|s| s.size).collect::<Vec<_>>(),
+                ),
+            },
+            edits: a.edits.clone(),
+        }),
         None => None,
     };
+    let head = fast_start_head(
+        video.timescale,
+        &video_spec,
+        audio_spec.as_ref(),
+        &plan,
+        &v_samples,
+        a_samples,
+    )?;
 
-    // The moov size depends on whether 64-bit offsets are needed, which
-    // depends on the moov size: iterate until stable (at most twice).
-    let mut moov = BoxBuf::new();
-    let mut moov_len = 0u64;
-    for _ in 0..4 {
-        let data_start = len64(ftyp.len()) + moov_len + header_len;
-        let (v_index, a_index) = build_indexes(&plan, &v_samples, a_samples, data_start)?;
-        let mut tracks = vec![TrackDesc {
-            track_id: mp4::VIDEO_TRACK_ID,
-            timescale: video.timescale,
-            entry: SampleEntry::Av1 {
-                config: video,
-                sequence_header: &sequence_header,
-            },
-            edits: vec![Edit {
-                duration: video_duration,
-                media_time: 0,
-            }],
-            index: &v_index,
-        }];
-        if let (Some(a), Some(asc), Some(rates)) = (&audio_track, asc, rates) {
-            tracks.push(TrackDesc {
-                track_id: mp4::AUDIO_TRACK_ID,
-                timescale: a.config.sample_rate,
-                entry: SampleEntry::Aac {
-                    config: a.config,
-                    asc,
-                    rates,
-                },
-                edits: a.edits.clone(),
-                index: &a_index,
-            });
-        }
-        moov.clear();
-        mp4::write_moov(&mut moov, video.timescale, &tracks, MoovKind::Regular)?;
-        if len64(moov.len()) == moov_len {
-            break;
-        }
-        moov_len = len64(moov.len());
-    }
-    if len64(moov.len()) != moov_len {
-        return Err(Error::Internal("moov size did not converge"));
-    }
-
-    out.write_all(ftyp.as_slice())?;
-    out.write_all(moov.as_slice())?;
-    out.write_all(mdat_header.as_slice())?;
+    out.write_all(&head)?;
     for chunk in &plan {
         match chunk.track {
             Track::Video => {
@@ -318,7 +293,7 @@ pub fn write_clip<W: Write>(
         duration: ticks_to_duration(video_duration, video.timescale),
         video_frames: v_samples.len(),
         audio_frames: a_samples.len(),
-        bytes: len64(ftyp.len()) + moov_len + header_len + payload,
+        bytes: len64(head.len()) + payload,
         audio_duration: audio_track.as_ref().map_or(Duration::ZERO, |a| {
             ticks_to_duration(timing::presentation_duration(&a.edits), video.timescale)
         }),
@@ -327,12 +302,82 @@ pub fn write_clip<W: Write>(
     })
 }
 
+/// One sample of a fast-start file.
 #[derive(Debug, Clone, Copy)]
-struct Sample {
-    size: u32,
-    duration: u32,
-    sync: SyncPoint,
-    chunk: u64,
+pub(crate) struct Sample {
+    pub size: u32,
+    pub duration: u32,
+    pub sync: SyncPoint,
+    /// Half-second chunk it belongs to, see [`chunk_index`].
+    pub chunk: u64,
+}
+
+/// One track of a fast-start file, without its sample index.
+#[derive(Debug)]
+pub(crate) struct TrackSpec<'a> {
+    pub track_id: u32,
+    pub timescale: u32,
+    pub entry: SampleEntry<'a>,
+    pub edits: Vec<Edit>,
+}
+
+impl<'a> TrackSpec<'a> {
+    fn describe<'b>(&self, index: &'b TrackIndex) -> TrackDesc<'b>
+    where
+        'a: 'b,
+    {
+        TrackDesc {
+            track_id: self.track_id,
+            timescale: self.timescale,
+            entry: self.entry,
+            edits: self.edits.clone(),
+            index,
+        }
+    }
+}
+
+/// Everything a fast-start file has in front of its sample data: `ftyp`,
+/// `moov` and the `mdat` header. The data must follow in the order of `plan`.
+pub(crate) fn fast_start_head(
+    movie_timescale: u32,
+    video: &TrackSpec<'_>,
+    audio: Option<&TrackSpec<'_>>,
+    plan: &[PlanChunk],
+    v_samples: &[Sample],
+    a_samples: &[Sample],
+) -> Result<Vec<u8>, Error> {
+    let payload: u64 = v_samples
+        .iter()
+        .chain(a_samples)
+        .map(|s| u64::from(s.size))
+        .sum();
+    let mut ftyp = BoxBuf::new();
+    mp4::write_ftyp(&mut ftyp, &mp4::CLIP_BRANDS)?;
+    let mut mdat_header = BoxBuf::new();
+    let header_len = mdat_header.mdat_header(payload);
+
+    // The moov size depends on whether 64-bit offsets are needed, which
+    // depends on the moov size: iterate until stable (at most twice).
+    let mut moov = BoxBuf::new();
+    let mut moov_len = 0u64;
+    for _ in 0..4 {
+        let data_start = len64(ftyp.len()) + moov_len + header_len;
+        let (v_index, a_index) = build_indexes(plan, v_samples, a_samples, data_start)?;
+        let mut tracks = vec![video.describe(&v_index)];
+        if let Some(a) = audio {
+            tracks.push(a.describe(&a_index));
+        }
+        moov.clear();
+        mp4::write_moov(&mut moov, movie_timescale, &tracks, MoovKind::Regular)?;
+        if len64(moov.len()) == moov_len {
+            break;
+        }
+        moov_len = len64(moov.len());
+    }
+    if len64(moov.len()) != moov_len {
+        return Err(Error::Internal("moov size did not converge"));
+    }
+    Ok([ftyp.as_slice(), moov.as_slice(), mdat_header.as_slice()].concat())
 }
 
 /// Where the bytes of one stored audio frame come from.
@@ -361,7 +406,7 @@ fn positive_delta(delta: i64, track: Track) -> Result<u32, Error> {
 }
 
 /// Half-second chunk number of a time `ticks` after the first video frame.
-fn chunk_index(ticks: i64, timescale: u32) -> u64 {
+pub(crate) fn chunk_index(ticks: i64, timescale: u32) -> u64 {
     let chunk = (i64::from(timescale) / CHUNKS_PER_SECOND).max(1);
     u64::try_from(ticks.max(0) / chunk).unwrap_or(0)
 }
@@ -517,15 +562,15 @@ impl<'a> AudioTrack<'a> {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct PlanChunk {
-    track: Track,
-    first: usize,
-    count: usize,
+pub(crate) struct PlanChunk {
+    pub track: Track,
+    pub first: usize,
+    pub count: usize,
 }
 
 /// Orders the chunks of both tracks by time: for each half second, the
 /// video chunk then the audio chunk.
-fn chunk_plan(video: &[Sample], audio: &[Sample]) -> Vec<PlanChunk> {
+pub(crate) fn chunk_plan(video: &[Sample], audio: &[Sample]) -> Vec<PlanChunk> {
     let mut plan = Vec::new();
     let (mut vi, mut ai) = (0usize, 0usize);
     loop {

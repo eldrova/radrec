@@ -15,23 +15,23 @@ pub(super) struct Setup {
 }
 
 #[derive(Debug)]
-pub(super) struct VideoSetup {
-    pub(super) width: u32,
-    pub(super) height: u32,
-    pub(super) timescale: u32,
-    pub(super) sequence_header: Arc<[u8]>,
-    pub(super) color: ColorInfo,
+pub(crate) struct VideoSetup {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) timescale: u32,
+    pub(crate) sequence_header: Arc<[u8]>,
+    pub(crate) color: ColorInfo,
 }
 
 #[derive(Debug)]
-pub(super) struct AudioSetup {
-    pub(super) sample_rate: u32,
-    pub(super) channels: u16,
-    pub(super) bitrate: u32,
-    pub(super) asc: Arc<[u8]>,
+pub(crate) struct AudioSetup {
+    pub(crate) sample_rate: u32,
+    pub(crate) channels: u16,
+    pub(crate) bitrate: u32,
+    pub(crate) asc: Arc<[u8]>,
     /// Where the sound of the first video frame is, in samples from media
     /// time zero of the fragments.
-    pub(super) media_time: i64,
+    pub(crate) media_time: i64,
 }
 
 impl Setup {
@@ -127,7 +127,7 @@ pub(super) fn parse_init(moov: &[u8]) -> Result<Setup, Error> {
 }
 
 /// Timescale from an `mdhd` body.
-pub(super) fn media_timescale(mdhd: &[u8]) -> Option<u32> {
+pub(crate) fn media_timescale(mdhd: &[u8]) -> Option<u32> {
     match mdhd.first()? {
         0 => be32(mdhd, 12),
         1 => be32(mdhd, 20),
@@ -147,7 +147,7 @@ pub(super) fn first_edit_media_time(elst: &[u8]) -> Option<i64> {
     (media_time >= 0).then_some(media_time)
 }
 
-pub(super) fn parse_av01(entry: &[u8], timescale: u32) -> Option<VideoSetup> {
+pub(crate) fn parse_av01(entry: &[u8], timescale: u32) -> Option<VideoSetup> {
     /// Bytes of a visual sample entry before its child boxes.
     const VISUAL_ENTRY: usize = 78;
     let width = u32::from(be16(entry, 24)?);
@@ -182,7 +182,7 @@ pub(super) fn parse_av01(entry: &[u8], timescale: u32) -> Option<VideoSetup> {
     })
 }
 
-pub(super) fn parse_mp4a(entry: &[u8], sample_rate: u32, media_time: i64) -> Option<AudioSetup> {
+pub(crate) fn parse_mp4a(entry: &[u8], sample_rate: u32, media_time: i64) -> Option<AudioSetup> {
     /// Bytes of an audio sample entry before its child boxes.
     const AUDIO_ENTRY: usize = 28;
     let channels = be16(entry, 16)?;

@@ -24,7 +24,7 @@ pub(super) fn open_exclusive(path: &Path) -> std::io::Result<File> {
 
 /// Reads into `buf` from `pos`; returns how much was there (less than the
 /// buffer only at the end of the file).
-pub(super) fn read_at(file: &mut File, pos: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+pub(crate) fn read_at(file: &mut File, pos: u64, buf: &mut [u8]) -> std::io::Result<usize> {
     file.seek(SeekFrom::Start(pos))?;
     let mut filled = 0usize;
     while let Some(rest) = buf.get_mut(filled..).filter(|rest| !rest.is_empty()) {
@@ -43,37 +43,37 @@ pub(super) fn be16(data: &[u8], at: usize) -> Option<u16> {
     Some(u16::from_be_bytes(bytes.try_into().ok()?))
 }
 
-pub(super) fn be32(data: &[u8], at: usize) -> Option<u32> {
+pub(crate) fn be32(data: &[u8], at: usize) -> Option<u32> {
     let bytes = data.get(at..at.checked_add(4)?)?;
     Some(u32::from_be_bytes(bytes.try_into().ok()?))
 }
 
-pub(super) fn be64(data: &[u8], at: usize) -> Option<u64> {
+pub(crate) fn be64(data: &[u8], at: usize) -> Option<u64> {
     let bytes = data.get(at..at.checked_add(8)?)?;
     Some(u64::from_be_bytes(bytes.try_into().ok()?))
 }
 
-pub(super) fn fourcc(data: &[u8], at: usize) -> Option<[u8; 4]> {
+pub(crate) fn fourcc(data: &[u8], at: usize) -> Option<[u8; 4]> {
     data.get(at..at.checked_add(4)?)?.try_into().ok()
 }
 
-pub(super) fn usize_of(v: u64) -> Option<usize> {
+pub(crate) fn usize_of(v: u64) -> Option<usize> {
     usize::try_from(v).ok()
 }
 
 /// A box header read from the file.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct BoxHeader {
-    pub(super) kind: [u8; 4],
+pub(crate) struct BoxHeader {
+    pub(crate) kind: [u8; 4],
     /// Size of the whole box.
-    pub(super) size: u64,
+    pub(crate) size: u64,
     /// Length of the header: 8, or 16 with a 64-bit size.
-    pub(super) header: u64,
+    pub(crate) header: u64,
 }
 
 /// The header of the box at `pos`, or `None` if there is no whole, sane
 /// header there (end of file, zeros, a size smaller than the header).
-pub(super) fn box_header_at(
+pub(crate) fn box_header_at(
     file: &mut File,
     pos: u64,
     len: u64,
@@ -103,7 +103,7 @@ pub(super) fn box_header_at(
 
 /// The boxes directly inside `data` as `(type, body)`. Stops at the first
 /// box that does not fit.
-pub(super) fn boxes(data: &[u8]) -> impl Iterator<Item = ([u8; 4], &[u8])> {
+pub(crate) fn boxes(data: &[u8]) -> impl Iterator<Item = ([u8; 4], &[u8])> {
     let mut pos = 0usize;
     std::iter::from_fn(move || {
         let size = usize_of(u64::from(be32(data, pos)?))?;
@@ -117,7 +117,7 @@ pub(super) fn boxes(data: &[u8]) -> impl Iterator<Item = ([u8; 4], &[u8])> {
     })
 }
 
-pub(super) fn child<'a>(data: &'a [u8], kind: &[u8; 4]) -> Option<&'a [u8]> {
+pub(crate) fn child<'a>(data: &'a [u8], kind: &[u8; 4]) -> Option<&'a [u8]> {
     boxes(data).find(|(k, _)| k == kind).map(|(_, body)| body)
 }
 
@@ -126,13 +126,13 @@ pub(super) fn child<'a>(data: &'a [u8], kind: &[u8; 4]) -> Option<&'a [u8]> {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Header {
+pub(crate) enum Header {
     Finished,
     Unfinished { slot_pos: u64 },
     Foreign(&'static str),
 }
 
-pub(super) fn read_header(file: &mut File, len: u64) -> Result<Header, Error> {
+pub(crate) fn read_header(file: &mut File, len: u64) -> Result<Header, Error> {
     let ftyp = mp4::ftyp_bytes(&mp4::RECORDING_BRANDS)?;
     let mut head = vec![0u8; ftyp.len() + SLOT_LEN];
     let got = read_at(file, 0, &mut head)?;

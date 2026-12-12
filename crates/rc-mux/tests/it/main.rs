@@ -40,3 +40,5 @@ mod real;
 mod recording;
 #[cfg(test)]
 mod recovery;
+#[cfg(test)]
+mod trim;

@@ -11,6 +11,8 @@
 //!   cut, full disk) into a regular MP4, and [`inspect_recording`] tells such
 //!   a file from a finished one. [`sweep_partial_clips`] deals with clips a
 //!   killed process left half written.
+//! * [`read_index`] / [`trim_file`]: cut the start and the end off a finished
+//!   clip or recording without re-encoding, into a new fast-start file.
 //!
 //! # Tracks
 //!
@@ -55,6 +57,7 @@ mod aac;
 mod av1;
 mod boxes;
 mod clip;
+mod edit;
 mod mp4;
 mod recording;
 mod recovery;
@@ -66,6 +69,7 @@ use std::time::Duration;
 use rc_core::{Track, VideoCodec, VideoTrackConfig};
 
 pub use clip::{ClipAudio, ClipSummary, clip_part_path, write_clip, write_clip_file};
+pub use edit::{Flow, FrameInfo, MediaIndex, TrimRange, TrimSummary, read_index, trim_file};
 pub use recording::{
     FinishOptions, MAX_GAP, RecordingEnd, RecordingOptions, RecordingState, RecordingStats,
     RecordingSummary, RecordingWriter,
@@ -136,6 +140,27 @@ pub enum Error {
     /// write, or one too damaged to tell. The file was not changed.
     #[error("not a recording written by this application: {0}")]
     NotARecording(&'static str),
+    /// [`read_index`] / [`trim_file`]: the recording is fragmented: it is
+    /// still being written or was never finished (see [`recover`]).
+    #[error("the recording is not finished yet")]
+    Unfinished,
+    /// [`read_index`] / [`trim_file`]: not a file of the kind this crate
+    /// writes (one AV1 video track and an optional AAC-LC track).
+    #[error("this file cannot be edited: {0}")]
+    Unsupported(&'static str),
+    /// [`read_index`] / [`trim_file`]: the file is cut short or its index is
+    /// inconsistent.
+    #[error("the file is damaged: {0}")]
+    Damaged(&'static str),
+    #[error("invalid trim range: {0}")]
+    InvalidRange(&'static str),
+    /// [`trim_file`]: the destination (or its `.part` file) is already there.
+    /// Nothing was overwritten.
+    #[error("{} already exists", .0.display())]
+    Exists(PathBuf),
+    /// [`trim_file`]: the progress callback asked to stop.
+    #[error("cancelled")]
+    Cancelled,
 }
 
 /// Validates the video config and parses its sequence header.

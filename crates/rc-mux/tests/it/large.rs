@@ -40,7 +40,7 @@ pub fn padded_gop(stream: &Stream) -> Vec<Arc<[u8]>> {
         .collect()
 }
 
-fn packets(stream: &Stream) -> (Vec<Packet>, Vec<Packet>) {
+pub fn packets(stream: &Stream) -> (Vec<Packet>, Vec<Packet>) {
     let gop = padded_gop(stream);
     let video: Vec<Packet> = (0..FRAMES)
         .map(|f| {
