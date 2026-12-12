@@ -1,4 +1,4 @@
-# RadREC (repository: Record and Clip)
+# RadREC (repository: radrec)
 
 Start here: `HANDOFF.md` (local, not in git) for the current state and next steps.
 
