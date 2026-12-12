@@ -4,6 +4,7 @@ use std::sync::Arc;
 use rc_core::{AudioCodec, ColorInfo, SyncPoint, Track, VideoCodec};
 use rc_mux::RecordingOptions;
 
+use super::feed::FEED_CAPACITY;
 use super::*;
 
 fn video_track(header: &[u8]) -> VideoTrackConfig {

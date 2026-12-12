@@ -1,3 +1,4 @@
+// ohmyrust:allow CLONE_DENSITY reason="each clone hands an owned sender, path or state to another thread, a few times per user command; none is on a per-frame path"
 //! The controller: owns the stages of one engine run (video thread, audio pipeline, game
 //! detector, packet router) and turns the shell's commands into work for them.
 //!
@@ -133,8 +134,9 @@ pub struct Controller<'a> {
     audio: AudioStage,
     detector: DetectorStage,
     detected: rc_detect::State,
+    /// The state the shell was last sent (once `sent`).
     state: EngineState,
-    sent_state: Option<EngineState>,
+    sent: bool,
     recording: Option<Current>,
     pending_clips: Vec<PendingClip>,
     last_tick: Instant,
@@ -191,7 +193,7 @@ impl<'a> Controller<'a> {
             detector,
             detected: rc_detect::State::Desktop,
             state: EngineState::initial(),
-            sent_state: None,
+            sent: false,
             recording: None,
             pending_clips: Vec::with_capacity(clips::QUEUE),
             last_tick: now,
@@ -281,7 +283,16 @@ impl<'a> Controller<'a> {
     /// Sends the state if it differs from what the shell last saw.
     fn publish(&mut self) {
         let view = self.video_view;
-        self.state.replay = if view.stalled {
+        let mut state = EngineState {
+            source: match &self.detected {
+                rc_detect::State::Desktop => AudioSource::Desktop,
+                rc_detect::State::Game(game) => AudioSource::Game {
+                    name: game.name.clone(),
+                },
+            },
+            ..self.state
+        };
+        state.replay = if view.stalled {
             ReplayState::Stopped
         } else if view.up {
             ReplayState::Running
@@ -296,23 +307,18 @@ impl<'a> Controller<'a> {
             .recording
             .as_ref()
             .is_some_and(|current| current.ready.is_some() || current.continuation);
-        self.state.recording = if recording {
+        state.recording = if recording {
             RecordingState::Recording
         } else {
             RecordingState::Idle
         };
-        self.state.source = match &self.detected {
-            rc_detect::State::Desktop => AudioSource::Desktop,
-            rc_detect::State::Game(game) => AudioSource::Game {
-                name: game.name.clone(),
-            },
-        };
-        self.state.audio = policy::audio_capture(self.audio.status());
-        if self.sent_state.as_ref() != Some(&self.state) {
-            self.sent_state = Some(self.state.clone());
-            self.host
-                .events
-                .send(EngineEvent::StateChanged(self.state.clone()));
+        if let Some(capture) = self.audio.capture() {
+            state.audio = capture;
+        }
+        if !self.sent || state != self.state {
+            self.sent = true;
+            self.state = state.clone();
+            self.host.events.send(EngineEvent::StateChanged(state));
         }
     }
 
@@ -690,17 +696,11 @@ impl<'a> Controller<'a> {
         if !self.video.stop(VIDEO_STOP_WAIT) {
             tracing::error!("the video thread did not stop in time; leaving it behind");
         }
-        let (done, stopped) = mpsc::sync_channel::<()>(2);
-        if let Some(pipeline) = self.audio.stop() {
-            let done = done.clone();
-            reap_then("rc-audio-reaper", pipeline, move || drop(done));
-        }
-        if let Some(detector) = self.detector.take() {
-            let done = done.clone();
-            reap_then("rc-detect-reaper", detector, move || drop(done));
-        }
-        drop(done);
-        // Every sender is dropped when its stage is gone: "disconnected" is the good outcome.
+        // Dropping either joins its thread, so one reaper thread does both; the sender is
+        // dropped when they are gone, and "disconnected" is the good outcome.
+        let (done, stopped) = mpsc::sync_channel::<()>(1);
+        let stages = (self.audio.stop(), self.detector.take());
+        reap_then("rc-stage-reaper", stages, move || drop(done));
         if stopped.recv_timeout(STAGES_STOP_WAIT) == Err(RecvTimeoutError::Timeout) {
             tracing::error!("the audio or detector thread did not stop in time; leaving it behind");
         }

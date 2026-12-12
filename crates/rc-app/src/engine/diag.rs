@@ -1,11 +1,13 @@
 //! Fault injection for the diagnostics build (`--features diagnostics`): the switches the
 //! headless mode uses to provoke the failures the engine claims to survive. None of this is
 //! compiled into the build the user runs.
+#![expect(unsafe_code, reason = "the injected access violation")]
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use rc_mux::RecordingOptions;
+use windows::Win32::System::Diagnostics::Debug::{SEM_NOGPFAULTERRORBOX, SetErrorMode};
 
 use super::video::VideoFault;
 
@@ -107,11 +109,24 @@ impl Faults {
     }
 }
 
+/// Ends the process with an access violation, as a bug in a driver would: no unwinding, no
+/// panic hook, only the crash filter ([`crate::crash`]).
+pub fn injected_crash() {
+    tracing::warn!("injecting an access violation; the process will die");
+    // SAFETY: not sound, on purpose: the write to address 0 is the fault being injected. The
+    // error mode only keeps Windows from showing a dialog about it.
+    unsafe {
+        SetErrorMode(SEM_NOGPFAULTERRORBOX);
+        std::ptr::null_mut::<u32>().write_volatile(0xDEAD);
+    }
+}
+
 #[expect(
     clippy::panic,
     reason = "fault injection for the diagnostics mode: proves a panicking thread is noticed and replaced"
 )]
 pub fn injected_panic(thread: &str) -> ! {
+    // ohmyrust:allow PROD_PANIC_MACRO reason="fault injection; this module is only compiled with the diagnostics feature"
     panic!("injected panic on {thread}");
 }
 

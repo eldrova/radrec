@@ -19,7 +19,8 @@
 //! `fault suspend SECONDS` (video thread, audio thread and controller stand still together, as
 //! around a sleep), `fault video-freeze SECONDS`, `fault audio-hang SECONDS` (the audio thread
 //! blocks), `fault audio-start-delay SECONDS` (the next audio pipeline start takes that long),
-//! `fault hold-router SECONDS` (a normal-priority thread keeps the router's lock).
+//! `fault hold-router SECONDS` (a normal-priority thread keeps the router's lock), `fault crash`
+//! (the process dies of an access violation on the video thread).
 //!
 //! Every line carries `t=` (seconds since start) and `qpc=` (the clock of the recording's
 //! timeline, 100 ns ticks), so measurements can relate what was pressed to what was recorded.
@@ -194,6 +195,7 @@ fn parse_command(line: &str) -> anyhow::Result<Command> {
             "item-closed" => DebugCommand::Video(VideoFault::Capture(Fault::ItemClosed)),
             "encoder" => DebugCommand::Video(VideoFault::Encoder),
             "video-panic" => DebugCommand::Video(VideoFault::Panic),
+            "crash" => DebugCommand::Video(VideoFault::Crash),
             "audio-panic" => DebugCommand::AudioPanic,
             "controller-panic" => DebugCommand::ControllerPanic,
             "disk-low" => DebugCommand::PretendFreeSpace(Some(0)),

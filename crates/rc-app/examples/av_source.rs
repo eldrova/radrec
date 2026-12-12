@@ -230,6 +230,8 @@ fn flash_loop(hwnd: HWND, clicks: &Receiver<(u64, tone::Click)>, o: &Options) {
     }
 }
 
+// SAFETY: only Windows calls this, as the window procedure of the window this example creates,
+// on the thread that created it and with that window's handle.
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_PAINT => {

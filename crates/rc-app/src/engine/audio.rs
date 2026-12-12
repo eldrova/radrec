@@ -35,6 +35,7 @@ use rc_audio::{AudioFault, AudioPipeline, AudioStats, AudioStatus, PipelineOptio
 use rc_capture::qpc_ticks;
 use rc_core::AUDIO_SAMPLE_RATE;
 
+use super::AudioCapture;
 #[cfg(feature = "diagnostics")]
 use super::diag::Faults;
 use super::filter::AudioFlow;
@@ -121,6 +122,16 @@ impl AudioStage {
     /// What the pipeline reports, `None` while none is running.
     pub fn status(&self) -> Option<AudioStatus> {
         self.last_status
+    }
+
+    /// What the user is shown. `None` while the engine's first pipeline is still starting,
+    /// which takes a few milliseconds and is nothing to report.
+    pub fn capture(&self) -> Option<AudioCapture> {
+        let first_start = self.starts == 0 && self.abandoned == 0 && self.backoff.failures() == 0;
+        if first_start && self.running.is_none() {
+            return None;
+        }
+        Some(policy::audio_capture(self.last_status))
     }
 
     pub fn starts(&self) -> u64 {

@@ -139,6 +139,8 @@ fn crash_line(
     line
 }
 
+// SAFETY: only Windows calls this, as the unhandled-exception filter, with a pointer that is
+// valid for the duration of the call; the body checks it for null before reading through it.
 unsafe extern "system" fn on_unhandled_exception(info: *const EXCEPTION_POINTERS) -> i32 {
     // SAFETY: Windows passes a valid EXCEPTION_POINTERS whose record pointer is valid for the
     // duration of the call; both are checked for null before being read.
