@@ -1,6 +1,7 @@
 //! Input frames as NV12 textures: either preloaded and cycled (no per-frame
 //! work besides the encode, for throughput measurements) or streamed from a
-//! raw file through a texture pool (for encoding real footage).
+//! raw file or standard input through a texture pool (for encoding real
+//! footage).
 
 use std::error::Error;
 use std::fs::File;
@@ -236,7 +237,7 @@ enum Mode {
     Preloaded { textures: Vec<ID3D11Texture2D> },
     /// Frames read one by one from a raw NV12 file into pooled textures.
     Streaming {
-        reader: BufReader<File>,
+        reader: Box<dyn Read>,
         uploader: Uploader,
         pool: Vec<ID3D11Texture2D>,
         free: Arc<Mutex<Vec<usize>>>,
@@ -259,13 +260,27 @@ pub struct Source {
 pub struct SourceOptions<'a> {
     pub width: u32,
     pub height: u32,
-    /// Raw NV12 file, or `None` for the synthetic pattern.
+    /// Raw NV12 file, `-` for standard input, or `None` for the synthetic
+    /// pattern.
     pub input: Option<&'a Path>,
     /// Load this many frames up front and cycle them. `None` streams the
     /// file (the synthetic pattern is always preloaded).
     pub preload: Option<usize>,
     pub repeat: u64,
     pub shader_resource: ShaderResource,
+}
+
+/// Opens the raw input: the file, or standard input for `-` (a decoder's
+/// output piped in, so footage need not be stored raw).
+fn open_input(path: &Path, frame_len: usize) -> Result<Box<dyn Read>, Box<dyn Error>> {
+    if path.as_os_str() == "-" {
+        Ok(Box::new(std::io::stdin().lock()))
+    } else {
+        Ok(Box::new(BufReader::with_capacity(
+            frame_len,
+            File::open(path)?,
+        )))
+    }
 }
 
 impl Source {
@@ -304,7 +319,7 @@ impl Source {
                 Mode::Preloaded { textures }
             }
             (Some(path), Some(count)) => {
-                let mut reader = BufReader::with_capacity(frame_len, File::open(path)?);
+                let mut reader = open_input(path, frame_len)?;
                 let mut textures = Vec::new();
                 while textures.len() < count.max(1) && reader.read_exact(&mut buffer).is_ok() {
                     let texture = create_texture(
@@ -322,7 +337,7 @@ impl Source {
                 Mode::Preloaded { textures }
             }
             (Some(path), None) => Mode::Streaming {
-                reader: BufReader::with_capacity(frame_len, File::open(path)?),
+                reader: open_input(path, frame_len)?,
                 uploader,
                 pool: Vec::new(),
                 free: Arc::default(),

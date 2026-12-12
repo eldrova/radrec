@@ -42,7 +42,8 @@ const HELP: &str = "\
 amf_encode: encode NV12 frames to AV1 on the AMD hardware encoder.
 
 Input
-  --input <file.nv12>     raw NV12 frames of the configured size (default: synthetic pattern)
+  --input <file.nv12|->   raw NV12 frames of the configured size, - for standard input
+                          (default: synthetic pattern)
   --frames <n>            frames to encode (default 600; whole file when streaming)
   --preload <n>           load n frames into GPU textures first and cycle them
                           (always done for the synthetic pattern, default 120)
