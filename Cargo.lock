@@ -2027,6 +2027,7 @@ dependencies = [
  "eframe",
  "embed-resource",
  "png",
+ "raw-window-handle",
  "rc-amf",
  "rc-audio",
  "rc-capture",

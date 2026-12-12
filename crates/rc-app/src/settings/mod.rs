@@ -5,7 +5,7 @@
 mod capture;
 mod programs;
 mod sections;
-mod theme;
+pub mod theme;
 mod win;
 
 use std::path::PathBuf;
@@ -42,7 +42,7 @@ fn test_position() -> Option<[f32; 2]> {
 }
 
 /// The RadREC logo at 64 x 64, straight-alpha RGBA, made by `build.rs`.
-const WINDOW_ICON: &[u8; 64 * 64 * 4] =
+pub const WINDOW_ICON: &[u8; 64 * 64 * 4] =
     include_bytes!(concat!(env!("OUT_DIR"), "/window_icon.rgba"));
 
 /// Runs the settings window until it is closed. The caller holds the single-instance mutex.

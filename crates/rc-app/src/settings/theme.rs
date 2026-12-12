@@ -62,7 +62,8 @@ pub fn semibold(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name(SEMIBOLD.into()))
 }
 
-/// What a status message is about. The badge's glyph differs, not only its colour.
+/// What a status message is about. The badge's mark differs (a check or `!`), not only its
+/// colour.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tone {
     Good,
@@ -76,13 +77,6 @@ impl Tone {
             Self::Good => GOOD,
             Self::Warn => WARN,
             Self::Bad => BAD,
-        }
-    }
-
-    fn glyph(self) -> &'static str {
-        match self {
-            Self::Good => "✓",
-            Self::Warn | Self::Bad => "!",
         }
     }
 }
@@ -539,14 +533,24 @@ fn badge(ui: &mut egui::Ui, tone: Tone) {
     let size = 16.0;
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::hover());
     let painter = ui.painter();
-    painter.circle_filled(rect.center(), size / 2.0, tone.color());
-    painter.text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        tone.glyph(),
-        semibold(11.5),
-        BG,
-    );
+    let c = rect.center();
+    painter.circle_filled(c, size / 2.0, tone.color());
+    match tone {
+        // Drawn: none of the window's fonts has a check mark (it showed as an empty box).
+        Tone::Good => {
+            painter.add(egui::Shape::line(
+                vec![
+                    c + Vec2::new(-3.8, 0.2),
+                    c + Vec2::new(-1.0, 3.0),
+                    c + Vec2::new(4.0, -2.8),
+                ],
+                Stroke::new(2.0, BG),
+            ));
+        }
+        Tone::Warn | Tone::Bad => {
+            painter.text(c, egui::Align2::CENTER_CENTER, "!", semibold(11.5), BG);
+        }
+    }
 }
 
 /// One status line: badge and text.

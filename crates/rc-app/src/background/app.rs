@@ -243,6 +243,7 @@ impl App {
         match id {
             menu::SAVE_CLIP => Self::perform(Action::SaveClip),
             menu::TOGGLE_RECORDING => Self::perform(Action::ToggleRecording),
+            menu::EDIT_LAST_CLIP => self.open_editor(),
             menu::OPEN_FOLDER => self.open_output_folder(),
             menu::SETTINGS => self.open_settings(),
             menu::QUIT => {
@@ -354,6 +355,26 @@ impl App {
                     paths::PRODUCT_NAME,
                     "The settings window could not be opened.",
                 );
+            }
+        }
+    }
+
+    /// Starts an editor process on the newest clip. It finds the clip itself (the folder walk
+    /// stays off this thread), runs on its own and is not tracked: several may be open, and
+    /// quitting the recorder leaves them open.
+    fn open_editor(&mut self) {
+        // SAFETY: AllowSetForegroundWindow takes only a process id (here "any"); it passes our
+        // foreground right, if we have it, to the process started below.
+        let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
+        match std::process::Command::new(&self.exe)
+            .args(["--edit", "--latest-clip"])
+            .spawn()
+        {
+            Ok(child) => tracing::info!(pid = child.id(), "editor process started"),
+            Err(e) => {
+                tracing::error!(error = %e, "cannot start editor process");
+                self.tray
+                    .notify(paths::PRODUCT_NAME, "The editor could not be opened.");
             }
         }
     }

@@ -39,6 +39,13 @@ pub fn settings() -> anyhow::Result<()> {
     crate::settings::run()
 }
 
+/// No single-instance lock: several editors may be open at once, and none of them touches the
+/// recorder's state.
+pub fn editor(open: crate::editor::Open) -> anyhow::Result<()> {
+    init_logging("editor");
+    crate::editor::run(open)
+}
+
 pub fn quit() -> anyhow::Result<()> {
     init_logging("control");
     crate::background::request_quit()

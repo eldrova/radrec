@@ -18,6 +18,9 @@ rc-detect = { workspace = true }
 rc-replay = { workspace = true }
 rc-mux = { workspace = true }
 anyhow = "1"
+# The editor's own window handle (owner of its file picker); already used by eframe.
+raw-window-handle = "0.6"
+png = { version = "0.18", optional = true }
 thiserror = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 toml = "1"
@@ -28,14 +31,17 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 eframe = { version = "0.38", default-features = false, features = ["accesskit", "default_fonts", "glow"] }
 windows = { workspace = true, features = [
     "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Gdi",
     "Win32_Media_Audio",
+    "Win32_Media_MediaFoundation",
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
     "Win32_System_Diagnostics_Debug",
     "Win32_System_IO",
     "Win32_System_Kernel",
@@ -47,6 +53,7 @@ windows = { workspace = true, features = [
     "Win32_System_Shutdown",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
+    "Win32_System_Variant",
     "Win32_UI_Accessibility",
     "Win32_UI_HiDpi",
     "Win32_UI_Input",
@@ -60,7 +67,8 @@ windows = { workspace = true, features = [
 # Test and measurement switches read from the environment (RC_DATA_DIR, RC_FEEDBACK, ...), the
 # `--headless` mode with its fault injection, the stub engine (`RC_ENGINE=stub`, `RC_STUB_*`)
 # and `RC_CAPTURE_MONITOR`. Never enabled in the build the user runs.
-diagnostics = ["rc-capture/diagnostics"]
+# Also the editor's test script (`RC_EDITOR_SCRIPT`), which saves window screenshots as PNG.
+diagnostics = ["rc-capture/diagnostics", "dep:png"]
 
 [build-dependencies]
 embed-resource = "3"
