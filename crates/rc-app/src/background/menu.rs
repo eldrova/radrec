@@ -67,10 +67,10 @@ fn fill_and_track(
             &HSTRING::from(model.toggle_recording.as_str()),
         )?;
         AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null())?;
-        AppendMenuW(menu, MF_STRING, OPEN_FOLDER, w!("Kayıt klasörünü aç"))?;
-        AppendMenuW(menu, MF_STRING, SETTINGS, w!("Ayarlar…"))?;
+        AppendMenuW(menu, MF_STRING, OPEN_FOLDER, w!("Open output folder"))?;
+        AppendMenuW(menu, MF_STRING, SETTINGS, w!("Settings…"))?;
         AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null())?;
-        AppendMenuW(menu, MF_STRING, QUIT, w!("Çıkış"))?;
+        AppendMenuW(menu, MF_STRING, QUIT, w!("Quit"))?;
         SetMenuDefaultItem(menu, u32::try_from(SETTINGS)?, 0)?;
         // Required so the menu closes when the user clicks elsewhere.
         let _ = SetForegroundWindow(hwnd);

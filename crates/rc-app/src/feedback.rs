@@ -49,10 +49,10 @@ fn forced() -> Option<Signal> {
 
 fn notice_text(cue: Cue) -> &'static str {
     match cue {
-        Cue::ClipSaved => "Klip kaydedildi",
-        Cue::ClipSavedWithoutPicture => "Klip kaydedildi, oyun görüntüsü yok",
-        Cue::RecordingStarted => "Kayıt başladı",
-        Cue::RecordingStopped => "Kayıt durdu",
+        Cue::ClipSaved => "Clip saved",
+        Cue::ClipSavedWithoutPicture => "Clip saved, without the game's picture",
+        Cue::RecordingStarted => "Recording started",
+        Cue::RecordingStopped => "Recording stopped",
     }
 }
 

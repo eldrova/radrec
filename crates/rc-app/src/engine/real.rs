@@ -276,10 +276,10 @@ impl Host {
     fn while_down(&mut self, msg: Msg, settings: &mut EngineSettings) {
         match msg {
             Msg::SaveClip { .. } => {
-                self.operation_error("Klip kaydedilemedi: kayıt motoru yeniden başlatılıyor.");
+                self.operation_error("Clip not saved: the recording engine is restarting.");
             }
             Msg::ToggleRecording { .. } => {
-                self.operation_error("Kayıt başlatılamadı: kayıt motoru yeniden başlatılıyor.");
+                self.operation_error("Recording not started: the recording engine is restarting.");
             }
             Msg::Apply(new) => *settings = new,
             Msg::ClipDone(done) => self.clip_done(done),
@@ -519,7 +519,7 @@ fn supervise(rx: &Receiver<Msg>, mut host: Host, mut settings: EngineSettings) {
         if !announced {
             announced = true;
             host.events.send(EngineEvent::Error {
-                message: "Kayıt motoru beklenmedik biçimde durdu; yeniden başlatılıyor.".into(),
+                message: "The recording engine stopped unexpectedly; restarting it.".into(),
                 severity: ErrorSeverity::Engine,
             });
         }

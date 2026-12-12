@@ -179,7 +179,7 @@ impl SettingsApp {
 
     fn start_capture(&mut self, field: HotkeyField) {
         if !capture::begin() {
-            self.status = Some(("Kısayol şu anda okunamıyor.".to_owned(), Tone::Bad));
+            self.status = Some(("The hotkey cannot be read right now.".to_owned(), Tone::Bad));
             return;
         }
         self.capturing = Some(field);
@@ -215,7 +215,7 @@ impl SettingsApp {
             }
             Press::Unsupported => {
                 // Stay in capture mode, let the user try again.
-                self.set_note(field, "Bu tuş kısayol olarak kullanılamaz.".to_owned());
+                self.set_note(field, "This key cannot be used as a hotkey.".to_owned());
                 return;
             }
             Press::Hotkey(hk) => hk,
@@ -227,10 +227,7 @@ impl SettingsApp {
         }
         if win::probe_hotkey(hk) == win::Availability::TakenByAnotherProgram {
             tracing::info!(?field, hotkey = %hk, "pressed combination is taken");
-            self.set_note(
-                field,
-                format!("{hk} başka bir program tarafından kullanılıyor."),
-            );
+            self.set_note(field, format!("{hk} is used by another program."));
             return;
         }
         tracing::info!(?field, hotkey = %hk, vk = hk.key.vk(), "hotkey captured");
@@ -250,9 +247,9 @@ impl SettingsApp {
         // Found out now, next to the field, instead of later when a clip cannot be written.
         if let Err(e) = self.draft.probe_output() {
             tracing::warn!(folder = %self.draft.output_folder.display(), error = %e, "output folder is not usable");
-            self.folder_error = Some(format!("Bu klasöre yazılamıyor: {e}"));
+            self.folder_error = Some(format!("Cannot write to this folder: {e}"));
             self.status = Some((
-                "Kaydedilmedi: kayıt klasörü kullanılamıyor.".to_owned(),
+                "Not saved: the output folder cannot be used.".to_owned(),
                 Tone::Bad,
             ));
             return;
@@ -260,7 +257,7 @@ impl SettingsApp {
         self.folder_error = None;
         if let Err(e) = config::save(&self.config_path, &self.draft) {
             tracing::error!(error = %e, "saving config failed");
-            self.status = Some((format!("Kaydedilemedi: {e}"), Tone::Bad));
+            self.status = Some((format!("Could not save: {e}"), Tone::Bad));
             return;
         }
         self.saved.clone_from(&self.draft);
@@ -276,16 +273,16 @@ impl SettingsApp {
         }
         self.status = Some(match (autostart, ipc::send(Command::ReloadConfig)) {
             (Err(_), _) => (
-                "Kaydedildi, ancak Windows ile başlatma ayarı uygulanamadı.".to_owned(),
+                "Saved, but the start with Windows setting could not be applied.".to_owned(),
                 Tone::Warn,
             ),
-            (Ok(()), Ok(Delivery::Sent)) => ("Kaydedildi ve uygulandı.".to_owned(), Tone::Good),
+            (Ok(()), Ok(Delivery::Sent)) => ("Saved and applied.".to_owned(), Tone::Good),
             (Ok(()), Ok(Delivery::NoBackground)) => (
-                "Kaydedildi. Arka plan uygulaması çalışmıyor; açıldığında uygulanacak.".to_owned(),
+                "Saved. The background app is not running; it will apply the settings when it starts.".to_owned(),
                 Tone::Warn,
             ),
             (Ok(()), Err(e)) => (
-                format!("Kaydedildi, ancak uygulamaya iletilemedi: {e}"),
+                format!("Saved, but the settings could not be sent to the app: {e}"),
                 Tone::Warn,
             ),
         });
@@ -298,29 +295,29 @@ impl SettingsApp {
     }
 
     fn replay_section(&mut self, ui: &mut egui::Ui) {
-        Self::section(ui, "Anlık kayıt");
-        ui.label("Klip olarak kaydedilecek süre:");
+        Self::section(ui, "Replay buffer");
+        ui.label("Length of a saved clip:");
         ui.horizontal_wrapped(|ui| {
             for s in REPLAY_PRESETS {
                 let selected = !self.custom_replay && self.draft.replay_seconds == s;
                 let text = if s >= 60 {
-                    format!("{} dk", s / 60)
+                    format!("{} min", s / 60)
                 } else {
-                    format!("{s} sn")
+                    format!("{s} s")
                 };
                 if ui.selectable_label(selected, text).clicked() {
                     self.custom_replay = false;
                     self.draft.replay_seconds = s;
                 }
             }
-            if ui.selectable_label(self.custom_replay, "Özel").clicked() {
+            if ui.selectable_label(self.custom_replay, "Custom").clicked() {
                 self.custom_replay = true;
             }
             if self.custom_replay {
                 ui.add(
                     egui::DragValue::new(&mut self.draft.replay_seconds)
                         .range(REPLAY_MIN_SECONDS..=REPLAY_MAX_SECONDS)
-                        .suffix(" sn"),
+                        .suffix(" s"),
                 );
             }
         });
@@ -334,7 +331,7 @@ impl SettingsApp {
         ui.label(label);
         let capturing = self.capturing == Some(field);
         let text = if capturing {
-            RichText::new("Tuşlara basın…  (Esc: iptal)").color(WARN)
+            RichText::new("Press the keys…  (Esc: cancel)").color(WARN)
         } else {
             RichText::new(current.to_string()).monospace()
         };
@@ -365,13 +362,13 @@ impl SettingsApp {
     }
 
     fn hotkey_section(&mut self, ui: &mut egui::Ui) {
-        Self::section(ui, "Kısayollar");
+        Self::section(ui, "Hotkeys");
         egui::Grid::new("hotkeys")
             .num_columns(2)
             .spacing([12.0, 6.0])
             .show(ui, |ui| {
-                self.hotkey_row(ui, HotkeyField::SaveClip, "Klibi kaydet");
-                self.hotkey_row(ui, HotkeyField::ToggleRecording, "Kaydı başlat / durdur");
+                self.hotkey_row(ui, HotkeyField::SaveClip, "Save clip");
+                self.hotkey_row(ui, HotkeyField::ToggleRecording, "Start / stop recording");
             });
         if let Verdict::Rejected(msg) = hotkey::check_pair(
             self.draft.hotkey_save_clip,
@@ -382,7 +379,7 @@ impl SettingsApp {
     }
 
     fn output_section(&mut self, ui: &mut egui::Ui) {
-        Self::section(ui, "Kayıt klasörü");
+        Self::section(ui, "Output folder");
         ui.horizontal(|ui| {
             let mut text = self.draft.output_folder.display().to_string();
             let edit = ui.add(egui::TextEdit::singleline(&mut text).desired_width(290.0));
@@ -390,14 +387,16 @@ impl SettingsApp {
                 self.draft.output_folder = PathBuf::from(text);
                 self.folder_error = None;
             }
-            if ui.button("Gözat…").clicked() {
+            if ui.button("Browse…").clicked() {
                 match win::pick_folder(&self.draft.output_folder) {
                     Ok(Some(p)) => {
                         self.draft.output_folder = p;
                         self.folder_error = None;
                     }
                     Ok(None) => {}
-                    Err(e) => self.status = Some((format!("Klasör seçilemedi: {e}"), Tone::Bad)),
+                    Err(e) => {
+                        self.status = Some((format!("Could not choose the folder: {e}"), Tone::Bad))
+                    }
                 }
             }
         });
@@ -406,7 +405,7 @@ impl SettingsApp {
         }
         ui.label(
             RichText::new(format!(
-                "Klipler: {}\\   Kayıtlar: {}\\",
+                "Clips: {}\\<game>\\   Recordings: {}\\<game>\\",
                 config::CLIPS_SUBFOLDER,
                 config::RECORDINGS_SUBFOLDER
             ))
@@ -416,12 +415,12 @@ impl SettingsApp {
     }
 
     fn general_section(&mut self, ui: &mut egui::Ui) {
-        Self::section(ui, "Genel");
+        Self::section(ui, "General");
         egui::Grid::new("quality")
             .num_columns(2)
             .spacing([12.0, 6.0])
             .show(ui, |ui| {
-                ui.label("Kalite");
+                ui.label("Quality");
                 egui::ComboBox::from_id_salt("quality_combo")
                     .selected_text(self.draft.quality.label())
                     .width(190.0)
@@ -432,21 +431,18 @@ impl SettingsApp {
                     });
                 ui.end_row();
             });
-        ui.checkbox(&mut self.draft.capture_cursor, "Fare imlecini kayda ekle");
+        ui.checkbox(&mut self.draft.capture_cursor, "Include the mouse cursor");
         ui.checkbox(
             &mut self.draft.feedback_sounds,
-            "Klip kaydedilince ve kayıt başlayıp durunca bildir (oyunda ses, masaüstünde kısa bildirim)",
+            "Notify when a clip is saved and when a recording starts or stops (a sound in games, a short notice on the desktop)",
         );
-        ui.checkbox(
-            &mut self.draft.start_with_windows,
-            "Windows açılınca başlat",
-        );
+        ui.checkbox(&mut self.draft.start_with_windows, "Start with Windows");
     }
 
     fn game_list(&mut self, ui: &mut egui::Ui, which: GameList) {
         let (title, idx) = match which {
-            GameList::Always => ("Her zaman oyun say", 0),
-            GameList::Never => ("Asla oyun sayma", 1),
+            GameList::Always => ("Always treat as a game", 0),
+            GameList::Never => ("Never treat as a game", 1),
         };
         ui.label(RichText::new(title).strong());
         let list = match which {
@@ -454,14 +450,14 @@ impl SettingsApp {
             GameList::Never => &mut self.draft.never_game,
         };
         if list.is_empty() {
-            ui.label(RichText::new("(boş)").size(12.0).weak());
+            ui.label(RichText::new("(empty)").size(12.0).weak());
         }
         let mut remove = None;
         for (i, name) in list.iter().enumerate() {
             ui.horizontal(|ui| {
                 if ui
                     .small_button("×")
-                    .on_hover_text("Listeden çıkar")
+                    .on_hover_text("Remove from the list")
                     .clicked()
                 {
                     remove = Some(i);
@@ -478,16 +474,16 @@ impl SettingsApp {
             };
             let edit = ui.add(
                 egui::TextEdit::singleline(entry)
-                    .hint_text("oyun.exe")
+                    .hint_text("game.exe")
                     .desired_width(ui.available_width() - 52.0),
             );
             let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if (ui.button("Ekle").clicked() || enter) && !entry.is_empty() {
+            if (ui.button("Add").clicked() || enter) && !entry.is_empty() {
                 if config::add_exe_name(list, entry) {
                     entry.clear();
                 } else {
                     self.status = Some((
-                        "Geçerli bir program adı girin (ör. oyun.exe).".to_owned(),
+                        "Enter a valid program name (e.g. game.exe).".to_owned(),
                         Tone::Bad,
                     ));
                 }
@@ -495,10 +491,10 @@ impl SettingsApp {
         });
         ui.horizontal(|ui| {
             let running = &mut self.running;
-            ui.menu_button("Çalışan programlardan…", |ui| {
+            ui.menu_button("From running programs…", |ui| {
                 let programs = running.get_or_insert_with(running_programs);
                 if programs.is_empty() {
-                    ui.label("Penceresi açık program bulunamadı.");
+                    ui.label("No program with an open window was found.");
                 }
                 egui::ScrollArea::vertical()
                     .max_height(260.0)
@@ -515,10 +511,10 @@ impl SettingsApp {
     }
 
     fn games_section(&mut self, ui: &mut egui::Ui) {
-        Self::section(ui, "Oyun algılama");
+        Self::section(ui, "Game detection");
         ui.label(
             RichText::new(
-                "Oyun algılanınca yalnızca oyunun sesi, algılanmazsa tüm sistem sesi kaydedilir.",
+                "When a game is detected only its audio is recorded; otherwise all system audio is.",
             )
             .size(12.0)
             .weak(),
@@ -537,16 +533,14 @@ impl SettingsApp {
             let changed = self.changed();
             let can_save = self.can_save();
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let save = ui.add_enabled(
-                    can_save,
-                    egui::Button::new(RichText::new("Kaydet").strong()),
-                );
+                let save =
+                    ui.add_enabled(can_save, egui::Button::new(RichText::new("Save").strong()));
                 if save.clicked() {
                     self.end_capture();
                     self.save();
                 }
                 if ui
-                    .add_enabled(changed, egui::Button::new("Vazgeç"))
+                    .add_enabled(changed, egui::Button::new("Cancel"))
                     .clicked()
                 {
                     self.end_capture();
@@ -564,13 +558,13 @@ impl SettingsApp {
                         ui.label(RichText::new(text).size(12.0).color(tone.color()));
                     } else if changed {
                         ui.label(
-                            RichText::new("Kaydedilmemiş değişiklikler var.")
+                            RichText::new("There are unsaved changes.")
                                 .size(12.0)
                                 .weak(),
                         );
                     } else if can_save {
                         ui.label(
-                            RichText::new("Kaydet: ayar dosyasını düzeltilmiş haliyle yazar.")
+                            RichText::new("Save writes the corrected settings file.")
                                 .size(12.0)
                                 .weak(),
                         );
@@ -611,16 +605,16 @@ impl SettingsApp {
         }
         let mut choice = None;
         egui::Modal::new(egui::Id::unique("confirm_close")).show(ctx, |ui| {
-            ui.label("Kaydedilmemiş değişiklikler var.");
+            ui.label("There are unsaved changes.");
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if ui.button("Kaydet ve kapat").clicked() {
+                if ui.button("Save and close").clicked() {
                     choice = Some(0);
                 }
-                if ui.button("Kaydetmeden kapat").clicked() {
+                if ui.button("Close without saving").clicked() {
                     choice = Some(1);
                 }
-                if ui.button("Vazgeç").clicked() {
+                if ui.button("Cancel").clicked() {
                     choice = Some(2);
                 }
             });
@@ -668,7 +662,7 @@ impl eframe::App for SettingsApp {
                         .inner_margin(6.0)
                         .corner_radius(4.0)
                         .show(ui, |ui| {
-                            ui.label(RichText::new("Ayar dosyasında sorun bulundu; şu ayarlar varsayılana döndü:").color(WARN));
+                            ui.label(RichText::new("The settings file had problems; these settings were reset to their defaults:").color(WARN));
                             for issue in &self.load_issues {
                                 ui.label(RichText::new(format!("• {issue}")).size(12.0));
                             }

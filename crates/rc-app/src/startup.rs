@@ -45,9 +45,9 @@ pub fn quit() -> anyhow::Result<()> {
 }
 
 fn fatal_error_text(error: &anyhow::Error, log_dir: Option<&Path>) -> String {
-    let mut text = format!("{} başlatılamadı.\n\n{error:#}", paths::PRODUCT_NAME);
+    let mut text = format!("{} could not start.\n\n{error:#}", paths::PRODUCT_NAME);
     if let Some(dir) = log_dir {
-        text.push_str("\n\nAyrıntılar günlük klasöründe:\n");
+        text.push_str("\n\nDetails are in the log folder:\n");
         text.push_str(&dir.display().to_string());
     }
     text
@@ -80,11 +80,11 @@ mod tests {
 
     #[test]
     fn the_error_text_names_the_cause_and_the_log_folder() {
-        let error = anyhow::anyhow!("AMF yüklenemedi").context("starting engine");
+        let error = anyhow::anyhow!("AMF could not be loaded").context("starting engine");
         let text = fatal_error_text(&error, Some(Path::new(r"C:\Logs\RecordAndClip")));
-        assert!(text.starts_with("Record and Clip başlatılamadı."));
-        assert!(text.contains("starting engine: AMF yüklenemedi"));
+        assert!(text.starts_with("Record and Clip could not start."));
+        assert!(text.contains("starting engine: AMF could not be loaded"));
         assert!(text.ends_with(r"C:\Logs\RecordAndClip"));
-        assert!(!fatal_error_text(&error, None).contains("günlük"));
+        assert!(!fatal_error_text(&error, None).contains("log folder"));
     }
 }

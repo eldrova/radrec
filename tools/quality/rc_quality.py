@@ -15,7 +15,7 @@ frames. They are chosen from a table this tool produces from one minute of real 
       recording writer; this tool has no capture path of its own) but with one very low q
       index for all frame types: the reference ("mezzanine"). Waits --delay seconds first, so
       there is time to get back into the game. Nothing is shown and no sound is made; the
-      result is out\quality\ref-<time>\recordings\*.mp4 and a verdict on the console
+      result is out\quality\ref-<time>\recordings\<game or Desktop>\*.mp4 and a verdict on the console
       (REFERENCE OK, or SUSPECT with the reason: dropped frames, a picture that stood still).
       The application itself must not be running (quit it from the tray first).
 

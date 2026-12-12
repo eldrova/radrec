@@ -12,20 +12,20 @@ use super::tray::TrayState;
 
 /// Tooltip and menu line while the game's picture does not reach the recording. Short: the
 /// tooltip is cut at 127 characters.
-pub const PICTURE_HIDDEN_LINE: &str = "Oyun görüntüsü kaydedilmiyor: oyunu pencere modunda açın";
+pub const PICTURE_HIDDEN_LINE: &str = "Game picture not recorded: use windowed mode";
 /// Notification when that starts (once per game).
-pub const PICTURE_HIDDEN_NOTICE: &str = "Oyunun görüntüsü kaydedilemiyor: oyun bu tam ekran \
-     modunda açıkken kayıtlarda yalnızca donmuş bir görüntü olur, ses normal kaydedilir. \
-     Düzeltmek için oyunun görüntü ayarlarından pencere modunu seçin (pencereli tam \
-     ekranı değil).";
+pub const PICTURE_HIDDEN_NOTICE: &str = "The game's picture cannot be recorded: while the game runs in \
+     this fullscreen mode, recordings show only a frozen picture; audio is recorded normally. \
+     To fix it, choose windowed mode in the game's display settings (not borderless \
+     fullscreen).";
 /// Notification for a clip saved while the picture was missing.
-pub const CLIP_WITHOUT_PICTURE: &str = "Klip kaydedildi, ancak oyunun görüntüsü kaydedilemedi: \
-     klipte donmuş bir görüntü var, ses sorunsuz. Oyunu pencere modunda açın (pencereli tam \
-     ekranda değil).";
+pub const CLIP_WITHOUT_PICTURE: &str = "Clip saved, but the game's picture could not be recorded: \
+     the clip shows a frozen picture, the audio is fine. Run the game in windowed mode (not \
+     borderless fullscreen).";
 /// Notification for a recording that was missing the picture for some of its length.
-pub const RECORDING_WITHOUT_PICTURE: &str = "Kayıt kaydedildi, ancak bir bölümünde oyunun \
-     görüntüsü kaydedilemedi (donmuş görüntü, ses sorunsuz). Oyunu pencere modunda açın \
-     (pencereli tam ekranda değil).";
+pub const RECORDING_WITHOUT_PICTURE: &str = "Recording saved, but part of it is missing the \
+     game's picture (frozen picture, the audio is fine). Run the game in windowed mode \
+     (not borderless fullscreen).";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Status {
@@ -131,24 +131,24 @@ impl Status {
 
     pub fn state_line(&self) -> String {
         match (self.engine.recording, self.engine.replay) {
-            (RecordingState::Recording, _) => "● Kayıt sürüyor".to_owned(),
+            (RecordingState::Recording, _) => "● Recording".to_owned(),
             (_, ReplayState::Running) => format!(
-                "Anlık kayıt açık (son {})",
+                "Replay buffer on (last {})",
                 duration_text(self.replay_seconds)
             ),
-            (_, ReplayState::Starting) => "Başlatılıyor…".to_owned(),
-            (_, ReplayState::Stopped) => "Anlık kayıt durdu".to_owned(),
+            (_, ReplayState::Starting) => "Starting…".to_owned(),
+            (_, ReplayState::Stopped) => "Replay buffer stopped".to_owned(),
         }
     }
 
     pub fn source_line(&self) -> String {
         match (&self.engine.source, self.engine.audio) {
-            (_, AudioCapture::Unavailable) => "Ses kaydedilemiyor: yalnızca görüntü".to_owned(),
+            (_, AudioCapture::Unavailable) => "Audio unavailable: video only".to_owned(),
             (
                 AudioSource::Game { name },
                 AudioCapture::SystemFallback(AudioFallback::CaptureFailed),
             ) => {
-                format!("Oyun: {name} (sesi ayrılamadı: tüm sistem sesi)")
+                format!("Game: {name} (its audio could not be isolated: all system audio)")
             }
             // The game's audio process ended: almost always the game closing, which the game
             // detector notices a few seconds later. Not a failure, so not worded as one.
@@ -156,10 +156,10 @@ impl Status {
                 AudioSource::Game { name },
                 AudioCapture::SystemFallback(AudioFallback::ProcessExited),
             ) => {
-                format!("Oyun: {name} (tüm sistem sesi)")
+                format!("Game: {name} (all system audio)")
             }
-            (AudioSource::Game { name }, _) => format!("Oyun: {name}"),
-            (AudioSource::Desktop, _) => "Oyun yok: tüm sistem sesi".to_owned(),
+            (AudioSource::Game { name }, _) => format!("Game: {name}"),
+            (AudioSource::Desktop, _) => "No game: all system audio".to_owned(),
         }
     }
 
@@ -193,9 +193,9 @@ impl Status {
 
 pub fn duration_text(seconds: u32) -> String {
     if seconds >= 60 && seconds.is_multiple_of(60) {
-        format!("{} dk", seconds / 60)
+        format!("{} min", seconds / 60)
     } else {
-        format!("{seconds} sn")
+        format!("{seconds} s")
     }
 }
 
@@ -222,20 +222,20 @@ mod tests {
         assert_eq!(s.tray_state(), TrayState::Running);
         assert_eq!(
             s.tooltip(),
-            "Record and Clip\nAnlık kayıt açık (son 1 dk)\nOyun yok: tüm sistem sesi"
+            "Record and Clip\nReplay buffer on (last 1 min)\nNo game: all system audio"
         );
         s.engine.recording = RecordingState::Recording;
         s.engine.source = AudioSource::Game {
             name: "Cyberpunk2077.exe".into(),
         };
         assert_eq!(s.tray_state(), TrayState::Recording);
-        assert!(
-            s.tooltip()
-                .contains("● Kayıt sürüyor\nOyun: Cyberpunk2077.exe")
-        );
-        s.last_error = Some(("Kodlayıcı başlatılamadı.".into(), ErrorSeverity::Engine));
+        assert!(s.tooltip().contains("● Recording\nGame: Cyberpunk2077.exe"));
+        s.last_error = Some((
+            "The encoder could not be started.".into(),
+            ErrorSeverity::Engine,
+        ));
         assert_eq!(s.tray_state(), TrayState::Error);
-        assert!(s.tooltip().ends_with("Kodlayıcı başlatılamadı."));
+        assert!(s.tooltip().ends_with("The encoder could not be started."));
         assert!(s.tooltip().chars().count() < 128);
     }
 
@@ -243,25 +243,25 @@ mod tests {
     fn audio_problems_are_shown() {
         let mut s = status();
         s.engine.audio = AudioCapture::Unavailable;
-        assert_eq!(s.source_line(), "Ses kaydedilemiyor: yalnızca görüntü");
+        assert_eq!(s.source_line(), "Audio unavailable: video only");
         s.engine.source = AudioSource::Game {
-            name: "oyun.exe".into(),
+            name: "game.exe".into(),
         };
         s.engine.audio = AudioCapture::SystemFallback(AudioFallback::CaptureFailed);
         assert_eq!(
             s.source_line(),
-            "Oyun: oyun.exe (sesi ayrılamadı: tüm sistem sesi)"
+            "Game: game.exe (its audio could not be isolated: all system audio)"
         );
         s.engine.audio = AudioCapture::Game;
-        assert_eq!(s.source_line(), "Oyun: oyun.exe");
+        assert_eq!(s.source_line(), "Game: game.exe");
     }
 
     #[test]
     fn a_hotkey_problem_is_shown_when_nothing_worse_is() {
         let mut s = status();
-        s.hotkey_problems = vec!["Alt+F10 kısayolu kullanılamıyor.".into()];
+        s.hotkey_problems = vec!["The hotkey Alt+F10 cannot be used.".into()];
         assert_eq!(s.tray_state(), TrayState::Error);
-        assert_eq!(s.problem_line(), Some("Alt+F10 kısayolu kullanılamıyor."));
+        assert_eq!(s.problem_line(), Some("The hotkey Alt+F10 cannot be used."));
         s.last_error = Some(("Disk dolu.".into(), ErrorSeverity::Operation));
         assert_eq!(s.problem_line(), Some("Disk dolu."));
     }
@@ -277,7 +277,7 @@ mod tests {
         assert_eq!(
             s.tooltip(),
             format!(
-                "Record and Clip\nAnlık kayıt açık (son 1 dk)\n{PICTURE_HIDDEN_LINE}\nOyun: \
+                "Record and Clip\nReplay buffer on (last 1 min)\n{PICTURE_HIDDEN_LINE}\nGame: \
                  Cyberpunk2077.exe"
             )
         );
@@ -369,8 +369,8 @@ mod tests {
             name: "Cyberpunk 2077".into(),
         };
         s.engine.audio = AudioCapture::SystemFallback(AudioFallback::ProcessExited);
-        assert_eq!(s.source_line(), "Oyun: Cyberpunk 2077 (tüm sistem sesi)");
-        assert!(!s.tooltip().contains("ayrılamadı"));
+        assert_eq!(s.source_line(), "Game: Cyberpunk 2077 (all system audio)");
+        assert!(!s.tooltip().contains("could not be isolated"));
         assert_eq!(s.tray_state(), TrayState::Running);
         assert_eq!(s.problem_line(), None);
         assert!(s.tooltip().chars().count() < 128);
@@ -378,15 +378,15 @@ mod tests {
         s.engine.audio = AudioCapture::SystemFallback(AudioFallback::CaptureFailed);
         assert_eq!(
             s.source_line(),
-            "Oyun: Cyberpunk 2077 (sesi ayrılamadı: tüm sistem sesi)"
+            "Game: Cyberpunk 2077 (its audio could not be isolated: all system audio)"
         );
         assert!(s.tooltip().chars().count() < 128);
     }
 
     #[test]
     fn durations() {
-        assert_eq!(duration_text(15), "15 sn");
-        assert_eq!(duration_text(120), "2 dk");
-        assert_eq!(duration_text(90), "90 sn");
+        assert_eq!(duration_text(15), "15 s");
+        assert_eq!(duration_text(120), "2 min");
+        assert_eq!(duration_text(90), "90 s");
     }
 }

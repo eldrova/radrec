@@ -92,7 +92,7 @@ fn stub_worker(mut settings: EngineSettings, events: &EventSink, rx: &Receiver<S
         state.replay = ReplayState::Stopped;
         events.send(EngineEvent::StateChanged(state.clone()));
         events.send(EngineEvent::Error {
-            message: "Kodlayıcı başlatılamadı (deneme hatası).".into(),
+            message: "The encoder could not be started (test fault).".into(),
             severity: ErrorSeverity::Engine,
         });
     } else {
@@ -105,14 +105,14 @@ fn stub_worker(mut settings: EngineSettings, events: &EventSink, rx: &Receiver<S
         match cmd {
             StubCommand::SaveClip if fail_clips => {
                 events.send(EngineEvent::Error {
-                    message: "Klip kaydedilemedi: disk dolu (deneme hatası).".into(),
+                    message: "Clip not saved: disk full (test fault).".into(),
                     severity: ErrorSeverity::Operation,
                 });
             }
             StubCommand::SaveClip => {
                 let path = settings
                     .clips_folder
-                    .join(format!("Klip_{}.mp4", unix_seconds()));
+                    .join(format!("Clip_{}.mp4", unix_seconds()));
                 events.send(EngineEvent::ClipSaved {
                     path,
                     duration: settings.replay_length,
@@ -129,7 +129,7 @@ fn stub_worker(mut settings: EngineSettings, events: &EventSink, rx: &Receiver<S
                     events.send(EngineEvent::StateChanged(state.clone()));
                     let path = settings
                         .recordings_folder
-                        .join(format!("Kayit_{}.mp4", unix_seconds()));
+                        .join(format!("Recording_{}.mp4", unix_seconds()));
                     let duration = started.elapsed().unwrap_or_default();
                     events.send(EngineEvent::RecordingFinished { path, duration });
                 }
@@ -141,7 +141,7 @@ fn stub_worker(mut settings: EngineSettings, events: &EventSink, rx: &Receiver<S
     if let Some(started) = recording_started {
         let path = settings
             .recordings_folder
-            .join(format!("Kayit_{}.mp4", unix_seconds()));
+            .join(format!("Recording_{}.mp4", unix_seconds()));
         let duration = started.elapsed().unwrap_or_default();
         events.send(EngineEvent::RecordingFinished { path, duration });
     }
@@ -185,7 +185,7 @@ mod tests {
         );
         assert!(events.iter().any(|e| matches!(e,
             EngineEvent::ClipSaved { path, duration }
-                if path.starts_with(r"C:\Videos\RC\Klipler") && *duration == Duration::from_secs(60))));
+                if path.starts_with(r"C:\Videos\RC\Clips") && *duration == Duration::from_secs(60))));
         assert!(
             events
                 .iter()

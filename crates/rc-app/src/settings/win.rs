@@ -39,7 +39,7 @@ pub fn pick_folder(start: &Path) -> anyhow::Result<Option<PathBuf>> {
             CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
         let options = dialog.GetOptions()?;
         dialog.SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)?;
-        dialog.SetTitle(&HSTRING::from("Kayıt klasörünü seçin"))?;
+        dialog.SetTitle(&HSTRING::from("Choose the output folder"))?;
         if start.is_dir()
             && let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(
                 &HSTRING::from(start.as_os_str()),

@@ -342,7 +342,7 @@ impl<'a> Controller<'a> {
     fn save_clip(&mut self, press_qpc: i64, time: LocalTime) {
         if self.router.newest_video_pts().is_none() {
             self.host
-                .operation_error("Klip kaydedilemedi: görüntü kaydı henüz başlamadı.");
+                .operation_error("Clip not saved: video capture has not started yet.");
             return;
         }
         if self.pending_clips.len() >= clips::QUEUE {
@@ -357,7 +357,10 @@ impl<'a> Controller<'a> {
             cut: Cut::at(self.timeline.stamp(press_qpc)),
             press,
             deadline: press + policy::clip_wait(self.audio.delivery_latency()),
-            dir: self.settings.clips_folder.clone(),
+            dir: self
+                .settings
+                .clips_folder
+                .join(policy::game_folder(self.game_name())),
             stem: policy::file_stem(self.game_name(), time),
             replay_length: self.settings.replay_length,
         });
@@ -430,7 +433,10 @@ impl<'a> Controller<'a> {
         let (stop, stop_requests) = mpsc::sync_channel(1);
         let job = recording::Job {
             id,
-            dir: self.settings.recordings_folder.clone(),
+            dir: self
+                .settings
+                .recordings_folder
+                .join(policy::game_folder(self.game_name())),
             stem: policy::file_stem(self.game_name(), time),
             timeline: self.timeline,
             router: Arc::clone(&self.router),
@@ -455,7 +461,7 @@ impl<'a> Controller<'a> {
             Err(error) => {
                 tracing::error!(%error, "the recording thread could not be started");
                 self.host
-                    .operation_error("Kayıt başlatılamadı: iş parçacığı başlatılamadı.");
+                    .operation_error("Recording not started: its thread could not be started.");
                 false
             }
         }
@@ -539,19 +545,20 @@ impl<'a> Controller<'a> {
         self.video_view = self.video.tick();
         let view = self.video_view;
         if view.stalled {
-            self.host
-                .engine_error("Ekran kaydı yanıt vermiyor. Sürerse uygulamayı yeniden başlatın.");
+            self.host.engine_error(
+                "Screen capture is not responding. If this continues, restart the app.",
+            );
         } else if view.up {
             self.host.engine_recovered();
         } else if view.panics >= FAILURES_SHOWN_AS_STOPPED {
             self.host.engine_error(
-                "Ekran kaydı beklenmedik biçimde duruyor; yeniden deneniyor (ayrıntı günlük \
-                 dosyasında).",
+                "Screen capture keeps stopping unexpectedly; retrying (details in the log \
+                 file).",
             );
         } else if view.failures >= FAILURES_SHOWN_AS_STOPPED {
             self.host.engine_error(
-                "Ekran kaydı başlatılamıyor; yeniden deneniyor. Ekran kartı sürücüsünü denetleyin \
-                 (ayrıntı günlük dosyasında).",
+                "Screen capture cannot be started; retrying. Check the graphics driver (details \
+                 in the log file).",
             );
         }
 

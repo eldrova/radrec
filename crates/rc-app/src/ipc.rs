@@ -19,7 +19,7 @@ use windows::core::{HSTRING, PCWSTR, w};
 /// Window class of the background process's hidden top-level window.
 pub const BACKGROUND_CLASS: PCWSTR = w!("RecordAndClip.Background");
 /// Title of the settings window (used to find and focus an open one).
-pub const SETTINGS_TITLE: &str = "Record and Clip — Ayarlar";
+pub const SETTINGS_TITLE: &str = "Record and Clip — Settings";
 
 /// How long one [`Command::SuspendHotkeys`] keeps the hotkeys off. The settings process repeats
 /// the command every [`SUSPEND_RENEW`] while it captures, so the hotkeys come back by themselves

@@ -197,7 +197,7 @@ pub enum EngineEvent {
         path: PathBuf,
         duration: Duration,
     },
-    /// `message` is user-facing (Turkish); details belong in the log.
+    /// `message` is user-facing; details belong in the log.
     Error {
         message: String,
         severity: ErrorSeverity,

@@ -18,8 +18,8 @@ pub const REPLAY_PRESETS: [u32; 5] = [15, 30, 60, 120, 300];
 pub const REPLAY_MIN_SECONDS: u32 = 5;
 pub const REPLAY_MAX_SECONDS: u32 = 600;
 
-pub const CLIPS_SUBFOLDER: &str = "Klipler";
-pub const RECORDINGS_SUBFOLDER: &str = "Kayıtlar";
+pub const CLIPS_SUBFOLDER: &str = "Clips";
+pub const RECORDINGS_SUBFOLDER: &str = "Recordings";
 
 /// Settings that no longer exist. A file that still has them loads without a complaint; they
 /// disappear the next time the file is saved.
@@ -44,9 +44,9 @@ impl Quality {
     /// User-facing label.
     pub fn label(self) -> &'static str {
         match self {
-            Self::Low => "Düşük (küçük dosya)",
-            Self::Medium => "Dengeli",
-            Self::High => "Yüksek",
+            Self::Low => "Low (small files)",
+            Self::Medium => "Balanced",
+            Self::High => "High",
         }
     }
 }
@@ -94,12 +94,12 @@ impl Config {
         self.output_folder.join(RECORDINGS_SUBFOLDER)
     }
 
-    /// Validates the whole configuration. Returns user-facing (Turkish) messages; empty means valid.
+    /// Validates the whole configuration. Returns user-facing messages; empty means valid.
     pub fn validate(&self) -> Vec<String> {
         let mut problems = Vec::new();
         if !(REPLAY_MIN_SECONDS..=REPLAY_MAX_SECONDS).contains(&self.replay_seconds) {
             problems.push(format!(
-                "Kayıt süresi {REPLAY_MIN_SECONDS} ile {REPLAY_MAX_SECONDS} saniye arasında olmalı."
+                "The replay length must be between {REPLAY_MIN_SECONDS} and {REPLAY_MAX_SECONDS} seconds."
             ));
         }
         for h in [self.hotkey_save_clip, self.hotkey_toggle_recording] {
@@ -113,11 +113,11 @@ impl Config {
             problems.push(msg);
         }
         if !self.output_folder.is_absolute() {
-            problems.push("Kayıt klasörü tam bir yol olmalı (ör. D:\\Videolar).".to_owned());
+            problems.push("The output folder must be a full path (e.g. D:\\Videos).".to_owned());
         }
         for name in self.always_game.iter().chain(&self.never_game) {
             if normalize_exe_name(name).is_none() {
-                problems.push(format!("Geçersiz program adı: {name}"));
+                problems.push(format!("Invalid program name: {name}"));
             }
         }
         problems
@@ -184,7 +184,7 @@ pub fn parse_lenient(text: &str, defaults: &Config) -> (Config, Vec<String>) {
         Err(e) => {
             let first_line = e.to_string().lines().next().unwrap_or_default().to_owned();
             issues.push(format!(
-                "Ayar dosyası okunamadı, varsayılanlar kullanılıyor ({first_line})."
+                "The settings file could not be read; using defaults ({first_line})."
             ));
             return (defaults.clone(), issues);
         }
@@ -199,9 +199,7 @@ pub fn parse_lenient(text: &str, defaults: &Config) -> (Config, Vec<String>) {
             if let Some(value) = table.get(key) {
                 match value.clone().try_into() {
                     Ok(v) => cfg.$name = v,
-                    Err(e) => {
-                        issues.push(format!("`{key}` geçersiz, varsayılan kullanılıyor ({e})."))
-                    }
+                    Err(e) => issues.push(format!("`{key}` is invalid; using the default ({e}).")),
                 }
             }
         }};
@@ -219,7 +217,7 @@ pub fn parse_lenient(text: &str, defaults: &Config) -> (Config, Vec<String>) {
 
     for key in table.keys() {
         if !known.contains(&key.as_str()) && !RETIRED_KEYS.contains(&key.as_str()) {
-            issues.push(format!("Bilinmeyen ayar `{key}` yok sayıldı."));
+            issues.push(format!("Unknown setting `{key}` was ignored."));
         }
     }
 
@@ -234,7 +232,7 @@ fn repair(cfg: &mut Config, defaults: &Config, issues: &mut Vec<String>) {
         .clamp(REPLAY_MIN_SECONDS, REPLAY_MAX_SECONDS);
     if clamped != cfg.replay_seconds {
         issues.push(format!(
-            "Kayıt süresi {} sn izin verilen aralıkta değil, {clamped} sn yapıldı.",
+            "The replay length of {} s is out of range; it was set to {clamped} s.",
             cfg.replay_seconds
         ));
         cfg.replay_seconds = clamped;
@@ -243,17 +241,17 @@ fn repair(cfg: &mut Config, defaults: &Config, issues: &mut Vec<String>) {
         (
             &mut cfg.hotkey_save_clip,
             defaults.hotkey_save_clip,
-            "klip kaydetme",
+            "save clip",
         ),
         (
             &mut cfg.hotkey_toggle_recording,
             defaults.hotkey_toggle_recording,
-            "kayıt",
+            "start/stop recording",
         ),
     ] {
         if let Verdict::Rejected(msg) = hotkey::check(*hk) {
             issues.push(format!(
-                "{label} kısayolu kullanılamaz ({msg}), varsayılana dönüldü."
+                "The {label} hotkey cannot be used ({msg}); it was reset to the default."
             ));
             *hk = default;
         }
@@ -262,13 +260,13 @@ fn repair(cfg: &mut Config, defaults: &Config, issues: &mut Vec<String>) {
         hotkey::check_pair(cfg.hotkey_save_clip, cfg.hotkey_toggle_recording),
         Verdict::Rejected(_)
     ) {
-        issues.push("İki kısayol aynıydı, varsayılanlara dönüldü.".to_owned());
+        issues.push("Both hotkeys were the same; they were reset to their defaults.".to_owned());
         cfg.hotkey_save_clip = defaults.hotkey_save_clip;
         cfg.hotkey_toggle_recording = defaults.hotkey_toggle_recording;
     }
     if cfg.output_folder.as_os_str().is_empty() || !cfg.output_folder.is_absolute() {
         if !cfg.output_folder.as_os_str().is_empty() {
-            issues.push("Kayıt klasörü tam bir yol değildi, varsayılan kullanılıyor.".to_owned());
+            issues.push("The output folder was not a full path; using the default.".to_owned());
         }
         cfg.output_folder.clone_from(&defaults.output_folder);
     }
@@ -276,7 +274,7 @@ fn repair(cfg: &mut Config, defaults: &Config, issues: &mut Vec<String>) {
         let original = std::mem::take(list);
         for name in &original {
             if !add_exe_name(list, name) && normalize_exe_name(name).is_none() {
-                issues.push(format!("Geçersiz program adı `{name}` çıkarıldı."));
+                issues.push(format!("Invalid program name `{name}` was removed."));
             }
         }
     }
@@ -298,7 +296,7 @@ pub fn load(path: &Path, defaults: &Config) -> LoadOutcome {
             return LoadOutcome {
                 config: defaults.clone(),
                 issues: vec![format!(
-                    "Ayar dosyası okunamadı ({e}), varsayılanlar kullanılıyor."
+                    "The settings file could not be read ({e}); using defaults."
                 )],
                 backup: None,
             };
@@ -308,7 +306,7 @@ pub fn load(path: &Path, defaults: &Config) -> LoadOutcome {
         Ok(text) => parse_lenient(text.trim_start_matches('\u{feff}'), defaults),
         Err(_) => (
             defaults.clone(),
-            vec!["Ayar dosyası UTF-8 değil, varsayılanlar kullanılıyor.".to_owned()],
+            vec!["The settings file is not UTF-8; using defaults.".to_owned()],
         ),
     };
     let backup = if issues.is_empty() {
@@ -321,7 +319,7 @@ pub fn load(path: &Path, defaults: &Config) -> LoadOutcome {
             Ok(p) => Some(p),
             Err(e) => {
                 tracing::error!(error = %e, "could not back up damaged config");
-                issues.push("Bozuk ayar dosyasının yedeği alınamadı.".to_owned());
+                issues.push("The damaged settings file could not be backed up.".to_owned());
                 None
             }
         }
@@ -399,7 +397,7 @@ mod tests {
         assert!(d.start_with_windows && d.feedback_sounds && d.capture_cursor);
         assert_eq!(d.quality, Quality::Medium);
         assert!(d.validate().is_empty());
-        assert!(d.clips_folder().ends_with("Klipler"));
+        assert!(d.clips_folder().ends_with("Clips"));
     }
 
     #[test]
@@ -487,7 +485,7 @@ mod tests {
             normalize_exe_name("  Cyberpunk2077.EXE "),
             Some("cyberpunk2077.exe".into())
         );
-        assert_eq!(normalize_exe_name("oyun.exe"), Some("oyun.exe".into()));
+        assert_eq!(normalize_exe_name("game.exe"), Some("game.exe".into()));
         assert_eq!(normalize_exe_name(".exe"), None);
         assert_eq!(normalize_exe_name(r"C:\Games\x.exe"), None);
         assert_eq!(normalize_exe_name("x.bat"), None);

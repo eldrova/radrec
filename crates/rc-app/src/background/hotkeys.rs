@@ -74,8 +74,8 @@ impl Action {
     /// User-facing name.
     pub fn label(self) -> &'static str {
         match self {
-            Self::SaveClip => "klip kaydetme",
-            Self::ToggleRecording => "kayıt başlatma/durdurma",
+            Self::SaveClip => "save clip",
+            Self::ToggleRecording => "start/stop recording",
         }
     }
 }
@@ -314,12 +314,16 @@ impl Hotkeys {
                     b.registered = false;
                     let message = if e.code() == ERROR_HOTKEY_ALREADY_REGISTERED.to_hresult() {
                         format!(
-                            "{} kısayolu başka bir program tarafından kullanılıyor; {} kısayolu çalışmayacak. Ayarlardan başka bir kısayol seçin.",
+                            "{} is used by another program, so the {} hotkey will not work. Choose another hotkey in Settings.",
                             b.hotkey,
                             b.action.label()
                         )
                     } else {
-                        format!("{} kısayolu kaydedilemedi ({}).", b.hotkey, e.message())
+                        format!(
+                            "The hotkey {} could not be registered ({}).",
+                            b.hotkey,
+                            e.message()
+                        )
                     };
                     tracing::warn!(action = ?b.action, hotkey = %b.hotkey, error = %e, "hotkey registration failed");
                     problems.push(message);

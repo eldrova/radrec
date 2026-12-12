@@ -321,7 +321,7 @@ impl<'de> serde::Deserialize<'de> for Hotkey {
     }
 }
 
-/// Result of checking a hotkey for use as a global shortcut. Messages are user-facing (Turkish).
+/// Result of checking a hotkey for use as a global shortcut. Messages are user-facing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
     Ok,
@@ -367,7 +367,7 @@ const KNOWN_CLASHES: &[(&str, &str)] = &[
 pub fn check(hotkey: Hotkey) -> Verdict {
     let text = hotkey.to_string();
     if RESERVED.iter().any(|r| r.eq_ignore_ascii_case(&text)) {
-        return Verdict::Rejected(format!("{text} Windows tarafından ayrılmış bir kısayol."));
+        return Verdict::Rejected(format!("{text} is reserved by Windows."));
     }
     let m = hotkey.modifiers;
     let has_strong =
@@ -379,11 +379,11 @@ pub fn check(hotkey: Hotkey) -> Verdict {
                 return w;
             }
             return Verdict::Warning(format!(
-                "{text} tek başına oyunlarda sık kullanılır; Ctrl veya Alt ile birlikte kullanmanız önerilir."
+                "{text} on its own is often used by games; combining it with Ctrl or Alt is recommended."
             ));
         }
         return Verdict::Rejected(
-            "Kısayol en az bir Ctrl, Alt veya Win tuşu içermeli (F13–F24 hariç).".to_owned(),
+            "A hotkey must include Ctrl, Alt or Win (except F13–F24).".to_owned(),
         );
     }
     if m.contains(Modifiers::CTRL)
@@ -394,13 +394,13 @@ pub fn check(hotkey: Hotkey) -> Verdict {
         // On the Turkish Q layout (and most European ones) AltGr is Ctrl+Alt.
         let key = hotkey.key.name();
         return Verdict::Warning(format!(
-            "{text}: Ctrl+Alt, AltGr tuşuyla aynıdır. Bu kısayol AltGr+{key} ile karakter \
-             yazarken de çalışır (ör. AltGr+Q = @) ve o karakter yazılamaz."
+            "{text}: Ctrl+Alt is the same as AltGr. This hotkey also fires when typing \
+             a character with AltGr+{key} (e.g. AltGr+Q = @), and that character cannot be typed."
         ));
     }
     if m.contains(Modifiers::WIN) && clash(&text).is_none() {
         return Verdict::Warning(format!(
-            "{text}: Win tuşlu kısayolların çoğu Windows tarafından kullanılır."
+            "{text}: most Win key shortcuts are used by Windows."
         ));
     }
     clash(&text).unwrap_or(Verdict::Ok)
@@ -410,17 +410,13 @@ fn clash(text: &str) -> Option<Verdict> {
     KNOWN_CLASHES
         .iter()
         .find(|(combo, _)| combo.eq_ignore_ascii_case(text))
-        .map(|(_, owner)| {
-            Verdict::Warning(format!(
-                "{text} kısayolu {owner} tarafından da kullanılıyor."
-            ))
-        })
+        .map(|(_, owner)| Verdict::Warning(format!("{text} is also used by {owner}.")))
 }
 
 /// Checks the two configured hotkeys against each other.
 pub fn check_pair(save_clip: Hotkey, toggle_recording: Hotkey) -> Verdict {
     if save_clip == toggle_recording {
-        Verdict::Rejected("İki işlem için aynı kısayol kullanılamaz.".to_owned())
+        Verdict::Rejected("The two actions cannot share the same hotkey.".to_owned())
     } else {
         Verdict::Ok
     }

@@ -1,4 +1,4 @@
-//! A small, brief on-screen notice ("Klip kaydedildi") for when a confirmation sound would be
+//! A small, brief on-screen notice ("Clip saved") for when a confirmation sound would be
 //! recorded (see [`crate::feedback`]).
 //!
 //! The window is topmost, never takes focus, lets clicks through and is excluded from screen

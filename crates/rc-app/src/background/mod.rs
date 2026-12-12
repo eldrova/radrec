@@ -198,7 +198,7 @@ fn on_query_end_session(hwnd: HWND) {
     tracing::info!("session end requested");
     // SAFETY: `hwnd` is our own live window (we are in its window procedure) and the reason is
     // a static NUL-terminated string.
-    let blocked = unsafe { ShutdownBlockReasonCreate(hwnd, w!("Kayıt tamamlanıyor")) };
+    let blocked = unsafe { ShutdownBlockReasonCreate(hwnd, w!("Finishing a recording")) };
     if let Err(error) = blocked {
         tracing::warn!(%error, "ShutdownBlockReasonCreate failed");
     }
@@ -356,12 +356,12 @@ pub fn run(exe: PathBuf) -> anyhow::Result<()> {
         let backup = outcome
             .backup
             .as_ref()
-            .map(|b| format!(" Yedek: {}", b.display()))
+            .map(|b| format!(" Backup: {}", b.display()))
             .unwrap_or_default();
         let text = format!(
-            "Ayar dosyasında sorun bulundu, bazı ayarlar varsayılana döndü. {first}{backup}"
+            "The settings file had problems; some settings were reset to their defaults. {first}{backup}"
         );
-        app.tray.notify("Ayar dosyası", &text);
+        app.tray.notify("Settings file", &text);
     }
     APP.with(|queue| {
         if queue.install(app).is_err() {

@@ -93,8 +93,10 @@ impl App {
                 self.tray.refresh();
             }
             Event::FolderNotOpened => {
-                self.tray
-                    .notify(paths::PRODUCT_NAME, "Kayıt klasörü açılamadı.");
+                self.tray.notify(
+                    paths::PRODUCT_NAME,
+                    "The output folder could not be opened.",
+                );
             }
         }
         None
@@ -221,16 +223,16 @@ impl App {
         MenuModel {
             status_lines,
             save_clip: format!(
-                "Klibi kaydet (son {}){}",
+                "Save clip (last {}){}",
                 duration_text(self.config.replay_seconds),
                 hk(Action::SaveClip)
             ),
             toggle_recording: format!(
                 "{}{}",
                 if recording {
-                    "Kaydı durdur"
+                    "Stop recording"
                 } else {
-                    "Kaydı başlat"
+                    "Start recording"
                 },
                 hk(Action::ToggleRecording)
             ),
@@ -294,7 +296,7 @@ impl App {
             self.config.hotkey_toggle_recording,
         );
         if let Some(p) = self.status.hotkey_problems.first() {
-            self.tray.notify("Kısayol sorunu", p);
+            self.tray.notify("Hotkey problem", p);
         }
         if when == ApplyWhen::Reload {
             let settings = EngineSettings::from(&self.config);
@@ -348,8 +350,10 @@ impl App {
             }
             Err(e) => {
                 tracing::error!(error = %e, "cannot start settings process");
-                self.tray
-                    .notify(paths::PRODUCT_NAME, "Ayarlar penceresi açılamadı.");
+                self.tray.notify(
+                    paths::PRODUCT_NAME,
+                    "The settings window could not be opened.",
+                );
             }
         }
     }

@@ -64,24 +64,22 @@ impl ClipError {
     /// What the user is told.
     pub fn user_message(&self) -> String {
         match self {
-            Self::NothingBuffered => "Klip kaydedilemedi: henüz kaydedilmiş görüntü yok.".into(),
+            Self::NothingBuffered => "Clip not saved: nothing has been captured yet.".into(),
             Self::Folder { dir, .. } => format!(
-                "Klip kaydedilemedi: klasör oluşturulamadı ({}).",
+                "Clip not saved: the folder could not be created ({}).",
                 dir.display()
             ),
-            Self::DiskFull { .. } => "Klip kaydedilemedi: diskte yeterli boş yer yok.".into(),
-            Self::Busy => "Klip kaydedilemedi: önceki klipler hâlâ diske yazılıyor.".into(),
-            Self::EngineRestarted => "Klip kaydedilemedi: kayıt motoru yeniden başlatıldı.".into(),
+            Self::DiskFull { .. } => "Clip not saved: not enough free disk space.".into(),
+            Self::Busy => "Clip not saved: earlier clips are still being written to disk.".into(),
+            Self::EngineRestarted => "Clip not saved: the recording engine was restarted.".into(),
             Self::Mux(rc_mux::Error::Io(error)) => {
-                format!("Klip kaydedilemedi: dosya yazılamadı ({error}).")
+                format!("Clip not saved: the file could not be written ({error}).")
             }
             Self::Mux(rc_mux::Error::ClipNotRenamed { part, .. }) => format!(
-                "Klip yazıldı ama son adı verilemedi (başka bir program dosyayı tutuyor): {}",
+                "Clip written but not given its final name (another program is holding the file): {}",
                 part.display()
             ),
-            Self::Mux(_) | Self::Panicked => {
-                "Klip kaydedilemedi (ayrıntı günlük dosyasında).".into()
-            }
+            Self::Mux(_) | Self::Panicked => "Clip not saved (details in the log file).".into(),
         }
     }
 }
@@ -214,9 +212,36 @@ fn is_mp4(path: &Path) -> bool {
         .is_some_and(|extension| extension.eq_ignore_ascii_case("mp4"))
 }
 
-/// Repairs what a run that was killed left behind. Files that are in use (another instance is
-/// writing them) or that this application did not write are left alone.
+/// `dir` itself and the folders directly inside it (one per game, and `Desktop`): files from
+/// before the per-game folders sit at the top, newer ones one level down.
+fn with_subfolders(dir: &Path) -> Vec<PathBuf> {
+    let mut dirs = vec![dir.to_path_buf()];
+    match std::fs::read_dir(dir) {
+        Ok(entries) => dirs.extend(
+            entries
+                .flatten()
+                .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+                .map(|entry| entry.path()),
+        ),
+        // Usually: the folder does not exist yet.
+        Err(error) => tracing::debug!(dir = %dir.display(), %error, "folder not read"),
+    }
+    dirs
+}
+
+/// Repairs what a run that was killed left behind, in the clips and recordings folders and the
+/// per-game folders inside them. Files that are in use (another instance is writing them) or
+/// that this application did not write are left alone.
 fn recover(clips: &Path, recordings: &Path, results: &SyncSender<Msg>) {
+    for dir in with_subfolders(clips) {
+        sweep_clips(&dir);
+    }
+    for dir in with_subfolders(recordings) {
+        repair_recordings(&dir, results);
+    }
+}
+
+fn sweep_clips(clips: &Path) {
     match rc_mux::sweep_partial_clips(clips) {
         Ok(swept) => {
             if !(swept.finished.is_empty() && swept.removed.is_empty() && swept.kept.is_empty()) {
@@ -231,6 +256,9 @@ fn recover(clips: &Path, recordings: &Path, results: &SyncSender<Msg>) {
         // Usually: the folder does not exist yet.
         Err(error) => tracing::debug!(dir = %clips.display(), %error, "clip folder not swept"),
     }
+}
+
+fn repair_recordings(recordings: &Path, results: &SyncSender<Msg>) {
     let entries = match std::fs::read_dir(recordings) {
         Ok(entries) => entries,
         Err(error) => {
@@ -280,38 +308,58 @@ mod tests {
     use super::*;
 
     #[test]
-    fn clip_errors_have_turkish_messages() {
+    fn clip_errors_have_user_messages() {
         assert!(
             ClipError::NothingBuffered
                 .user_message()
-                .starts_with("Klip kaydedilemedi")
+                .starts_with("Clip not saved")
         );
         assert!(
             ClipError::DiskFull { bytes: 1 }
                 .user_message()
-                .contains("boş yer yok")
+                .contains("not enough free disk space")
         );
-        assert!(ClipError::Busy.user_message().contains("hâlâ"));
-        let denied =
-            || std::io::Error::new(std::io::ErrorKind::PermissionDenied, "erişim engellendi");
+        assert!(
+            ClipError::Busy
+                .user_message()
+                .contains("still being written")
+        );
+        let denied = || std::io::Error::new(std::io::ErrorKind::PermissionDenied, "access denied");
         assert!(
             ClipError::Mux(rc_mux::Error::Io(denied()))
                 .user_message()
-                .contains("erişim engellendi")
+                .contains("access denied")
         );
         let folder = ClipError::Folder {
-            dir: PathBuf::from(r"Z:\Klipler"),
+            dir: PathBuf::from(r"Z:\Clips"),
             source: denied(),
         };
-        assert!(folder.user_message().contains(r"Z:\Klipler"));
+        assert!(folder.user_message().contains(r"Z:\Clips"));
         // A clip that is complete but kept its temporary name is not reported as lost.
         let unnamed = ClipError::Mux(rc_mux::Error::ClipNotRenamed {
             part: PathBuf::from(r"D:\K\a.mp4.part"),
             path: PathBuf::from(r"D:\K\a.mp4"),
             source: denied(),
         });
-        assert!(unnamed.user_message().starts_with("Klip yazıldı"));
+        assert!(unnamed.user_message().starts_with("Clip written"));
         assert!(unnamed.user_message().contains("a.mp4.part"));
+    }
+
+    #[test]
+    fn subfolders_are_listed_after_the_folder() {
+        let root = std::env::temp_dir().join(format!("rc-subfolders-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(with_subfolders(&root), vec![root.clone()]);
+        std::fs::create_dir_all(root.join("Desktop")).unwrap();
+        std::fs::create_dir_all(root.join("Icy Tower")).unwrap();
+        std::fs::write(root.join("Desktop 2026-12-12 10-00-00.mp4"), b"").unwrap();
+        let mut found = with_subfolders(&root);
+        found.sort();
+        assert_eq!(
+            found,
+            vec![root.clone(), root.join("Desktop"), root.join("Icy Tower")]
+        );
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

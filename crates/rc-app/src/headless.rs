@@ -12,7 +12,7 @@
 //! is better): a value far below the highest level records the near-lossless reference that
 //! `tools/quality/rc_quality.py` tunes the levels against.
 //!
-//! Clips go to `DIR/clips`, recordings to `DIR/recordings`, the log to `DIR/headless.log` and
+//! Clips go to `DIR/clips/<game or Desktop>`, recordings to `DIR/recordings/<game or Desktop>`, the log to `DIR/headless.log` and
 //! one line per command, event and statistics sample to `DIR/events.txt` (and standard output
 //! when it is redirected). Without `--script`, commands are read from standard input.
 //!

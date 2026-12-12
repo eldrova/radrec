@@ -15,10 +15,10 @@ use super::{AudioCapture, AudioFallback};
 // File names
 // ---------------------------------------------------------------------------------------------
 
-/// Name used in file names when no game is running.
-pub const DESKTOP_NAME: &str = "Masaüstü";
+/// Name used in folder and file names when no game is running.
+pub const DESKTOP_NAME: &str = "Desktop";
 /// Name used when a game's title has no character a file name may contain.
-const UNNAMED_GAME: &str = "Oyun";
+const UNNAMED_GAME: &str = "Game";
 /// Longest game name kept in a file name, in characters.
 const MAX_NAME_CHARS: usize = 60;
 
@@ -69,9 +69,34 @@ pub fn sanitize_name(name: &str) -> String {
     }
 }
 
-/// `<game name or "Masaüstü"> <yyyy-MM-dd HH-mm-ss>`, without extension.
+/// Names Windows reserves for devices: no file or folder may be called that, with or without
+/// an extension.
+const RESERVED_NAMES: [&str; 22] = [
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
+/// The name of the subfolder a clip or recording goes in, and the start of its file name: the
+/// game's name made safe for a folder, or [`DESKTOP_NAME`] when no game is running.
+pub fn game_folder(game: Option<&str>) -> String {
+    let Some(game) = game else {
+        return DESKTOP_NAME.to_owned();
+    };
+    let name = sanitize_name(game);
+    let base = name.split('.').next().unwrap_or_default().trim_end();
+    if RESERVED_NAMES
+        .iter()
+        .any(|reserved| base.eq_ignore_ascii_case(reserved))
+    {
+        format!("{name} ({UNNAMED_GAME})")
+    } else {
+        name
+    }
+}
+
+/// `<game name or "Desktop"> <yyyy-MM-dd HH-mm-ss>`, without extension.
 pub fn file_stem(game: Option<&str>, time: LocalTime) -> String {
-    let name = game.map_or_else(|| DESKTOP_NAME.to_owned(), sanitize_name);
+    let name = game_folder(game);
     format!(
         "{name} {:04}-{:02}-{:02} {:02}-{:02}-{:02}",
         time.year, time.month, time.day, time.hour, time.minute, time.second
@@ -367,8 +392,8 @@ mod tests {
         assert_eq!(sanitize_name("a/b\\c|d?e*f\"g"), "a b c d e f g");
         assert_eq!(sanitize_name("tab\there\nnewline"), "tab here newline");
         assert_eq!(sanitize_name("trailing dots..."), "trailing dots");
-        assert_eq!(sanitize_name("..."), "Oyun");
-        assert_eq!(sanitize_name(""), "Oyun");
+        assert_eq!(sanitize_name("..."), "Game");
+        assert_eq!(sanitize_name(""), "Game");
         assert_eq!(sanitize_name("Çılgın Şöför™"), "Çılgın Şöför™");
         let long = "x".repeat(200);
         assert_eq!(sanitize_name(&long).chars().count(), 60);
@@ -379,12 +404,30 @@ mod tests {
 
     #[test]
     fn stems_follow_the_pattern() {
-        assert_eq!(file_stem(None, time()), "Masaüstü 2026-03-07 09-05-01");
+        assert_eq!(file_stem(None, time()), "Desktop 2026-03-07 09-05-01");
         assert_eq!(
             file_stem(Some("Elden Ring"), time()),
             "Elden Ring 2026-03-07 09-05-01"
         );
-        assert_eq!(file_stem(Some("???"), time()), "Oyun 2026-03-07 09-05-01");
+        assert_eq!(file_stem(Some("???"), time()), "Game 2026-03-07 09-05-01");
+        assert_eq!(
+            file_stem(Some("con"), time()),
+            "con (Game) 2026-03-07 09-05-01"
+        );
+    }
+
+    #[test]
+    fn folders_are_named_after_the_game() {
+        assert_eq!(game_folder(None), "Desktop");
+        assert_eq!(game_folder(Some("Cyberpunk 2077")), "Cyberpunk 2077");
+        assert_eq!(game_folder(Some("Tom: Clancy?")), "Tom Clancy");
+        assert_eq!(game_folder(Some("???")), "Game");
+        // Device names cannot be folders, not even with an extension.
+        assert_eq!(game_folder(Some("CON")), "CON (Game)");
+        assert_eq!(game_folder(Some("nul.txt")), "nul.txt (Game)");
+        assert_eq!(game_folder(Some("Lpt9 ")), "Lpt9 (Game)");
+        assert_eq!(game_folder(Some("Console")), "Console");
+        assert_eq!(game_folder(Some("COM10")), "COM10");
     }
 
     #[test]

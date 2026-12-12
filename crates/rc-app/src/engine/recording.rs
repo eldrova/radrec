@@ -348,7 +348,7 @@ impl Run {
 }
 
 const INTERRUPTED: &str =
-    "Kayıt kesintiye uğradı (bilgisayar uykuya geçti ya da görüntü akışı uzun süre durdu)";
+    "Recording interrupted (the PC went to sleep or the video stream stopped for a long time)";
 
 /// What the user is told about a recording that is done, if anything. Every text names what
 /// really happened; `None` is the ordinary stop.
@@ -356,38 +356,40 @@ pub fn user_message(done: &Done, continued: Continued) -> Option<String> {
     let text = match &done.outcome {
         Outcome::NotStarted(error) => match error {
             StartError::NoVideoStream => {
-                "Kayıt başlatılamadı: görüntü kaydı henüz başlamadı.".to_owned()
+                "Recording not started: video capture has not started yet.".to_owned()
             }
             StartError::Folder(error) => format!(
-                "Kayıt başlatılamadı: klasör oluşturulamadı ({}: {error}).",
+                "Recording not started: the folder could not be created ({}: {error}).",
                 done.dir.display()
             ),
-            StartError::DiskFull => "Kayıt başlatılamadı: diskte yeterli boş yer yok.".to_owned(),
+            StartError::DiskFull => "Recording not started: not enough free disk space.".to_owned(),
             StartError::File(error) => {
-                format!("Kayıt başlatılamadı: dosya oluşturulamadı ({error}).")
+                format!("Recording not started: the file could not be created ({error}).")
             }
             StartError::StreamsChanging => {
-                "Kayıt başlatılamadı: görüntü akışı yeniden kuruluyordu. Yeniden deneyin."
-                    .to_owned()
+                "Recording not started: the video stream was being restarted. Try again.".to_owned()
             }
         },
         Outcome::Panicked => {
-            "Kayıt sırasında beklenmeyen bir hata oluştu (ayrıntı günlük dosyasında).".to_owned()
+            "An unexpected error occurred during the recording (details in the log file)."
+                .to_owned()
         }
         Outcome::Finished(Ok(summary)) => return saved_message(done.cause, summary, continued),
         Outcome::Finished(Err(rc_mux::Error::NoVideo)) => {
             return no_video_message(done.cause, done.ran_for, continued);
         }
         Outcome::Finished(Err(rc_mux::Error::Unfinalized { source, .. })) => format!(
-            "Kayıt dosyası tamamlanamadı ({source}). Yazılan bölüm duruyor; uygulama yeniden \
-             başlatıldığında onarılacak."
+            "The recording file could not be finished ({source}). The part written is kept and \
+             will be repaired when the app restarts."
         ),
         Outcome::Finished(Err(rc_mux::Error::FinishTimeout)) => {
-            "Disk yanıt vermiyor: kayıt dosyası tamamlanamadı. Uygulama yeniden başlatıldığında \
-             onarılacak."
+            "The disk is not responding: the recording file could not be finished. It will be \
+             repaired when the app restarts."
                 .to_owned()
         }
-        Outcome::Finished(Err(error)) => format!("Kayıt düzgün tamamlanamadı ({error})."),
+        Outcome::Finished(Err(error)) => {
+            format!("The recording did not finish properly ({error}).")
+        }
     };
     Some(text)
 }
@@ -403,39 +405,39 @@ fn saved_message(
         (RecordingEnd::WriteFailed, _) | (_, StopCause::Ended(Ended::WriterStopped)) => {
             match &summary.write_error {
                 Some(error) => format!(
-                    "Kayıt dosyasına yazılamadı ({error}): kayıt durduruldu, yazılan bölüm \
-                     kaydedildi."
+                    "Could not write to the recording file ({error}): recording stopped, the \
+                     part written was saved."
                 ),
-                None => "Kayıt dosyasına yazılamadı: kayıt durduruldu, yazılan bölüm kaydedildi."
+                None => "Could not write to the recording file: recording stopped, the part written was saved."
                     .to_owned(),
             }
         }
         (RecordingEnd::QueueFull, _) | (_, StopCause::Ended(Ended::QueueFull)) => {
-            "Disk kayda yetişemedi: kayıt durduruldu, yazılan bölüm kaydedildi.".to_owned()
+            "The disk could not keep up: recording stopped, the part written was saved.".to_owned()
         }
         (RecordingEnd::Discontinuity, _)
         | (_, StopCause::Ended(Ended::Gap | Ended::Discontinuity)) => {
-            format!("{INTERRUPTED}: kesintiden önceki bölüm kaydedildi.")
+            format!("{INTERRUPTED}: the part before the interruption was saved.")
         }
         (_, StopCause::Ended(Ended::PacketsLost)) => {
-            "Kayıt motoru görüntüyü zamanında aktaramadı: kayıt durduruldu, o ana kadarki bölüm \
-             kaydedildi."
+            "The recording engine did not deliver the video in time: recording stopped, the part \
+             up to that point was saved."
                 .to_owned()
         }
         (_, StopCause::Ended(Ended::StreamReplaced)) => match continued {
             Continued::InNewFile => {
-                "Görüntü kodlayıcı yeniden başlatıldı: kayıt yeni bir dosyada sürüyor.".to_owned()
+                "The video encoder was restarted: recording continues in a new file.".to_owned()
             }
             Continued::No => {
-                "Görüntü kodlayıcı yeniden başlatıldı: kayıt durduruldu ve kaydedildi.".to_owned()
+                "The video encoder was restarted: recording stopped and saved.".to_owned()
             }
         },
         (_, StopCause::AudioArrived) => {
-            "Ses kaydı başladı: kayıt, sesi de içeren yeni bir dosyada sürüyor.".to_owned()
+            "Audio capture started: recording continues in a new file with audio.".to_owned()
         }
-        (_, StopCause::DiskLow) => "Diskte yer azaldı: kayıt durduruldu ve kaydedildi.".to_owned(),
+        (_, StopCause::DiskLow) => "Disk space is running low: recording stopped and saved.".to_owned(),
         (_, StopCause::EngineRestarted) => {
-            "Kayıt motoru yeniden başlatıldı: kayıt durduruldu ve kaydedildi.".to_owned()
+            "The recording engine was restarted: recording stopped and saved.".to_owned()
         }
         (RecordingEnd::Finished, StopCause::User | StopCause::Shutdown) => return None,
     };
@@ -452,20 +454,20 @@ fn no_video_message(cause: StopCause, ran_for: Duration, continued: Continued) -
             return None;
         }
         StopCause::Ended(Ended::QueueFull) => {
-            "Disk kayda yetişemedi: kayıt durduruldu, dosya kaydedilmedi.".to_owned()
+            "The disk could not keep up: recording stopped, no file was saved.".to_owned()
         }
         StopCause::Ended(Ended::WriterStopped) => {
-            "Kayıt dosyasına yazılamadı: kayıt durduruldu, dosya kaydedilmedi.".to_owned()
+            "Could not write to the recording file: recording stopped, no file was saved.".to_owned()
         }
         StopCause::Ended(Ended::Gap | Ended::Discontinuity) => {
-            format!("{INTERRUPTED}: dosya kaydedilmedi.")
+            format!("{INTERRUPTED}: no file was saved.")
         }
-        StopCause::DiskLow => "Diskte yer azaldı: kayıt durduruldu, dosya kaydedilmedi.".to_owned(),
+        StopCause::DiskLow => "Disk space is running low: recording stopped, no file was saved.".to_owned(),
         _ if ran_for > NO_VIDEO_IS_A_FAILURE_AFTER => {
-            "Kayıt boyunca görüntü alınamadı: dosya kaydedilmedi (ayrıntı günlük dosyasında)."
+            "No video was received during the recording: no file was saved (details in the log file)."
                 .to_owned()
         }
-        _ => "Kayıt çok kısa sürdü: görüntü gelmeden durduruldu, dosya kaydedilmedi.".to_owned(),
+        _ => "The recording was too short: it stopped before any video arrived, no file was saved.".to_owned(),
     };
     Some(text)
 }
@@ -530,7 +532,10 @@ mod tests {
             text(ended(Ended::QueueFull), RecordingEnd::Finished),
             text(StopCause::User, RecordingEnd::QueueFull),
         ] {
-            assert!(message.starts_with("Disk kayda yetişemedi"), "{message}");
+            assert!(
+                message.starts_with("The disk could not keep up"),
+                "{message}"
+            );
         }
         // A hole in the timeline is not a disk problem, whichever side saw it.
         for message in [
@@ -538,21 +543,24 @@ mod tests {
             text(ended(Ended::Discontinuity), RecordingEnd::Discontinuity),
             text(StopCause::User, RecordingEnd::Discontinuity),
         ] {
-            assert!(message.starts_with("Kayıt kesintiye uğradı"), "{message}");
+            assert!(message.starts_with("Recording interrupted"), "{message}");
             assert!(!message.contains("isk"), "{message}");
         }
         assert!(
             text(ended(Ended::PacketsLost), RecordingEnd::Finished)
-                .contains("zamanında aktaramadı")
+                .contains("did not deliver the video in time")
         );
-        assert!(text(StopCause::DiskLow, RecordingEnd::Finished).starts_with("Diskte yer azaldı"));
+        assert!(
+            text(StopCause::DiskLow, RecordingEnd::Finished)
+                .starts_with("Disk space is running low")
+        );
         assert!(
             text(StopCause::EngineRestarted, RecordingEnd::Finished)
-                .starts_with("Kayıt motoru yeniden başlatıldı")
+                .starts_with("The recording engine was restarted")
         );
         assert!(
             text(ended(Ended::StreamReplaced), RecordingEnd::Finished)
-                .ends_with("kayıt durduruldu ve kaydedildi.")
+                .ends_with("recording stopped and saved.")
         );
     }
 
@@ -560,7 +568,7 @@ mod tests {
     fn a_write_error_is_quoted() {
         let outcome = Outcome::Finished(Ok(summary(
             RecordingEnd::WriteFailed,
-            Some("Diskte yeterli alan yok. (os error 112)"),
+            Some("There is not enough space on the disk. (os error 112)"),
         )));
         let message = user_message(
             &done(
@@ -572,12 +580,12 @@ mod tests {
         )
         .unwrap();
         assert!(message.contains("os error 112"), "{message}");
-        assert!(message.starts_with("Kayıt dosyasına yazılamadı"));
+        assert!(message.starts_with("Could not write to the recording file"));
         // The writer's reason wins over a stop that came at the same time.
         assert!(
             saved(StopCause::User, RecordingEnd::WriteFailed)
                 .unwrap()
-                .starts_with("Kayıt dosyasına yazılamadı")
+                .starts_with("Could not write to the recording file")
         );
     }
 
@@ -592,7 +600,7 @@ mod tests {
         assert!(
             user_message(&replaced, Continued::InNewFile)
                 .unwrap()
-                .ends_with("yeni bir dosyada sürüyor.")
+                .ends_with("continues in a new file.")
         );
         // Nothing had reached the old file yet: the new one simply carries on.
         assert_eq!(
@@ -613,23 +621,23 @@ mod tests {
         let overflow = empty(StopCause::Ended(Ended::QueueFull), short, Continued::No).unwrap();
         assert_eq!(
             overflow,
-            "Disk kayda yetişemedi: kayıt durduruldu, dosya kaydedilmedi."
+            "The disk could not keep up: recording stopped, no file was saved."
         );
         assert!(
             empty(StopCause::User, short, Continued::No)
                 .unwrap()
-                .starts_with("Kayıt çok kısa sürdü")
+                .starts_with("The recording was too short")
         );
         // Hours of "recording" without a picture are a failure, not a short recording.
         assert!(
             empty(StopCause::User, long, Continued::No)
                 .unwrap()
-                .starts_with("Kayıt boyunca görüntü alınamadı")
+                .starts_with("No video was received during the recording")
         );
         assert!(
             empty(StopCause::Ended(Ended::Gap), long, Continued::No)
                 .unwrap()
-                .starts_with("Kayıt kesintiye uğradı")
+                .starts_with("Recording interrupted")
         );
     }
 
@@ -642,12 +650,13 @@ mod tests {
             )
             .unwrap()
         };
-        assert!(not_started(StartError::DiskFull).contains("boş yer yok"));
-        assert!(not_started(StartError::NoVideoStream).contains("henüz başlamadı"));
+        assert!(not_started(StartError::DiskFull).contains("not enough free disk space"));
+        assert!(not_started(StartError::NoVideoStream).contains("has not started yet"));
         let denied = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "x");
         assert!(not_started(StartError::Folder(denied)).contains(r"D:\V"));
         assert!(
-            not_started(StartError::File(rc_mux::Error::Stopped)).contains("dosya oluşturulamadı")
+            not_started(StartError::File(rc_mux::Error::Stopped))
+                .contains("the file could not be created")
         );
     }
 
@@ -655,7 +664,7 @@ mod tests {
     fn a_file_that_could_not_be_finished_is_promised_a_repair() {
         let unfinalized = rc_mux::Error::Unfinalized {
             path: PathBuf::from(r"D:\V\a.mp4"),
-            source: std::io::Error::other("disk dolu"),
+            source: std::io::Error::other("disk full"),
         };
         for error in [unfinalized, rc_mux::Error::FinishTimeout] {
             let message = user_message(
@@ -667,7 +676,7 @@ mod tests {
                 Continued::No,
             )
             .unwrap();
-            assert!(message.contains("onarılacak"), "{message}");
+            assert!(message.contains("will be repaired"), "{message}");
         }
     }
 }
