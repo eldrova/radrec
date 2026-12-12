@@ -37,8 +37,10 @@ windows = { workspace = true, features = [
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_Diagnostics_Debug",
+    "Win32_System_IO",
     "Win32_System_Kernel",
     "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
     "Win32_System_ProcessStatus",
     "Win32_System_Registry",
     "Win32_System_Shutdown",
@@ -54,9 +56,10 @@ windows = { workspace = true, features = [
 ] }
 
 [features]
-# Test and measurement switches read from the environment (RC_DATA_DIR, RC_FEEDBACK, ...).
-# Never enabled in the build the user runs.
-diagnostics = []
+# Test and measurement switches read from the environment (RC_DATA_DIR, RC_FEEDBACK, ...), the
+# `--headless` mode with its fault injection, the stub engine (`RC_ENGINE=stub`, `RC_STUB_*`)
+# and `RC_CAPTURE_MONITOR`. Never enabled in the build the user runs.
+diagnostics = ["rc-capture/diagnostics"]
 
 [build-dependencies]
 embed-resource = "3"

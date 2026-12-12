@@ -136,7 +136,7 @@ pub fn init(dir: &Path, name: &str) -> anyhow::Result<()> {
         .try_init()
         .map_err(|e| anyhow::anyhow!("installing tracing subscriber: {e}"))?;
     install_panic_hook();
-    crate::crash::install();
+    crate::crash::install(dir);
     Ok(())
 }
 

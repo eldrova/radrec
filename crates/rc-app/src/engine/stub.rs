@@ -1,8 +1,9 @@
 //! Engine stand-in for tests of the shell: no capture, no encoder, fabricated events.
 //!
-//! Selected with `RC_ENGINE=stub` (see [`super::start`]).
+//! Selected with `RC_ENGINE=stub` (see [`super::start`]); only part of a build with the
+//! `diagnostics` feature.
 
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -26,13 +27,13 @@ enum StubCommand {
 /// `RC_STUB_ENGINE_ERROR=1` reports an engine start failure.
 #[derive(Debug)]
 pub struct StubEngine {
-    tx: Sender<StubCommand>,
+    tx: SyncSender<StubCommand>,
     worker: Option<thread::JoinHandle<()>>,
 }
 
 impl StubEngine {
     pub fn spawn(settings: EngineSettings, events: EventSink) -> anyhow::Result<Self> {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(64);
         let worker = thread::Builder::new()
             .name("stub-engine".into())
             .spawn(move || stub_worker(settings, &events, &rx))?;
@@ -43,8 +44,8 @@ impl StubEngine {
     }
 
     fn send(&self, cmd: StubCommand) {
-        if self.tx.send(cmd).is_err() {
-            tracing::error!("stub engine worker has exited");
+        if self.tx.try_send(cmd).is_err() {
+            tracing::error!("stub engine worker has exited or is not taking commands");
         }
     }
 }

@@ -206,7 +206,7 @@ def parse_log(path):
                     files[os.path.basename(m.group(3))] = dict(
                         timeline=timeline, first=int(m.group(1)), cut=int(m.group(2)), kind="clip")
             elif "recording started" in line:
-                m = re.search(r"id=(\d+) path=(.*)$", line)
+                m = re.search(r"id=(\d+)(?: \w+=\S+)* path=(.*)$", line)
                 if m:
                     recordings[int(m.group(1))] = os.path.basename(m.group(2))
             elif "recording: first frame written" in line:

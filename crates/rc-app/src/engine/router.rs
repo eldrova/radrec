@@ -1,40 +1,156 @@
 //! Where encoded packets go: always into the replay buffer, and into every recording that
 //! wants them.
 //!
-//! This is the only state the real-time threads (video, audio) share with the rest of the
-//! engine. Everything they do here is bounded and never touches the disk: the replay buffer
-//! copies a reference under a short lock, and [`RecordingWriter::push`] hands the packet to the
-//! writer's own thread through a bounded queue without blocking. The controller and the worker
-//! threads take the same locks only to copy references or to move a writer in or out; they
-//! never hold one across file I/O.
+//! # One lock, and the real-time threads never wait for it
+//!
+//! The replay buffer, the stream descriptions and the recording writers live behind a single
+//! mutex (the `Sink`). The controller and the worker threads take it the ordinary way, for
+//! work that is bounded but not always short: copying the references of a ten-minute clip, or
+//! shrinking the replay buffer, which frees gigabytes.
+//!
+//! The video and audio threads run at raised priority and must never wait behind a
+//! normal-priority thread that the scheduler may have taken off its processor while it holds
+//! the lock. They do not lock at all: each owns a [`Feed`], which *tries* the lock. When the
+//! lock is free (nearly always) the packet goes straight in. When it is not, the packet waits
+//! in the feed's own queue and goes in, in order, with the next one. The queue is bounded; if
+//! the lock stays taken for seconds (which would be a bug elsewhere) the queued packets are
+//! dropped and counted, and the stream is restarted cleanly at the next key frame instead of
+//! being handed on with a hole in it.
+//!
+//! Nothing on the packet path touches the disk: [`RecordingWriter::push`] hands the packet to
+//! the writer's own thread through a bounded queue without blocking.
+//!
+//! # How a recording's thread hears about its recording
+//!
+//! Through a [`RecordingLink`], a handful of atomics: the first frame, "everything up to the
+//! cut has been handed over", and "the recording cannot go on, and why". No channel leads out
+//! of the packet path, so nothing there can block or allocate to report.
+//!
+//! # Holes in the timeline
+//!
+//! When video stops for longer than [`policy::TIMELINE_GAP`] (the machine slept, the process
+//! was frozen) the router ends every recording at the last frame before the hole and empties
+//! the replay buffer, before the first packet from after the hole is stored anywhere. The
+//! video thread says so itself when it wakes up ([`Router::gap`]); the same is done when a
+//! video packet arrives whose timestamp shows the hole.
 
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+mod feed;
+
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use rc_core::{AUDIO_SAMPLE_RATE, AudioTrackConfig, Packet, VideoTrackConfig};
+use rc_core::{AUDIO_SAMPLE_RATE, AudioTrackConfig, Packet, Track, VideoTrackConfig};
 use rc_mux::{RecordingStats, RecordingWriter};
 use rc_replay::{ReplayBuffer, ReplayClip, ReplayConfig, ReplayStats};
 
-use super::policy::{self, AudioFlow, Cut, RecordingFilter, Verdict};
-use super::timeline::VIDEO_TIMESCALE;
+use super::filter::{AudioFlow, RecordingFilter, Verdict};
+use super::policy::{self, Cut};
+use super::timeline::{VIDEO_TIMESCALE, video_to_audio};
 
-/// What the router tells the controller. Sent from real-time threads, so the receiver must
-/// only queue it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RouterEvent {
-    /// A recording's first frame was accepted (the forced key frame arrived).
-    RecordingStarted { id: u64, first_video_pts: i64 },
-    /// A recording can take no more packets; it must be taken out and finished.
-    RecordingFailed { id: u64, failure: RecordingFailure },
-}
+pub use feed::Feed;
+use feed::Item;
 
+/// Why the packet path stopped feeding a recording before the user stopped it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RecordingFailure {
+pub enum Ended {
     /// The writer's queue is full: the disk is slower than the stream.
     QueueFull,
-    /// The writer stopped by itself (a write failed, for example the disk is full).
+    /// The writer stopped by itself: a write failed.
     WriterStopped,
+    /// The writer refused a packet because the video timeline broke.
+    Discontinuity,
+    /// The stream description changed (a different encoder output): a file holds one stream.
+    StreamReplaced,
+    /// The timeline has a hole longer than [`policy::TIMELINE_GAP`].
+    Gap,
+    /// Packets were dropped before they reached the router (see [`Feed`]).
+    PacketsLost,
+}
+
+impl Ended {
+    const ALL: [Self; 6] = [
+        Self::QueueFull,
+        Self::WriterStopped,
+        Self::Discontinuity,
+        Self::StreamReplaced,
+        Self::Gap,
+        Self::PacketsLost,
+    ];
+
+    const fn code(self) -> u8 {
+        match self {
+            Self::QueueFull => 1,
+            Self::WriterStopped => 2,
+            Self::Discontinuity => 3,
+            Self::StreamReplaced => 4,
+            Self::Gap => 5,
+            Self::PacketsLost => 6,
+        }
+    }
+
+    fn from_code(code: u8) -> Option<Self> {
+        Self::ALL.into_iter().find(|ended| ended.code() == code)
+    }
+
+    /// Whether the writer itself can take no more packets. Otherwise the recording was ended
+    /// at its last frame and still takes the audio that belongs to that frame.
+    pub const fn writer_is_done(self) -> bool {
+        matches!(
+            self,
+            Self::QueueFull | Self::WriterStopped | Self::Discontinuity
+        )
+    }
+}
+
+const NO_PTS: i64 = i64::MIN;
+
+/// What a recording's own thread and the packet path share. See the module documentation.
+#[derive(Debug)]
+pub struct RecordingLink {
+    first_video_pts: AtomicI64,
+    drained: AtomicBool,
+    ended: AtomicU8,
+    end_pts: AtomicI64,
+}
+
+impl RecordingLink {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            first_video_pts: AtomicI64::new(NO_PTS),
+            drained: AtomicBool::new(false),
+            ended: AtomicU8::new(0),
+            end_pts: AtomicI64::new(NO_PTS),
+        })
+    }
+
+    /// `pts` of the key frame the file starts with, once it has been handed to the writer.
+    pub fn first_video_pts(&self) -> Option<i64> {
+        Some(self.first_video_pts.load(Ordering::Acquire)).filter(|&pts| pts != NO_PTS)
+    }
+
+    /// Whether the writer has been handed everything up to the recording's cut.
+    pub fn drained(&self) -> bool {
+        self.drained.load(Ordering::Acquire)
+    }
+
+    /// Why the packet path ended the recording, if it did.
+    pub fn ended(&self) -> Option<Ended> {
+        Ended::from_code(self.ended.load(Ordering::Acquire))
+    }
+
+    /// Where the packet path ended the recording (video timescale), when it chose the end.
+    pub fn end_pts(&self) -> Option<i64> {
+        Some(self.end_pts.load(Ordering::Acquire)).filter(|&pts| pts != NO_PTS)
+    }
+
+    /// Records the first reason only: what happens to a recording after it has ended is a
+    /// consequence, not a cause.
+    fn end(&self, why: Ended) {
+        let _first =
+            self.ended
+                .compare_exchange(0, why.code(), Ordering::AcqRel, Ordering::Acquire);
+    }
 }
 
 /// What changed when the video stage announced its track.
@@ -44,7 +160,7 @@ pub enum TrackChange {
     /// video and running recordings continue.
     Continues,
     /// A different sequence header. The replay buffer was emptied and the recordings were
-    /// closed: packets of two different streams cannot share a file.
+    /// ended: packets of two different streams cannot share a file.
     Replaced,
 }
 
@@ -71,11 +187,16 @@ pub enum SnapshotError {
     Replay(#[from] rc_replay::Error),
 }
 
+/// A recording the router would not take: the streams it was created for are no longer the
+/// ones being produced. The writer comes back so its (empty) file can be dealt with.
+#[derive(Debug)]
+pub struct StaleTracks(pub Box<RecordingWriter>);
+
 struct ActiveRecording {
     id: u64,
     writer: RecordingWriter,
     filter: RecordingFilter,
-    failed: bool,
+    link: Arc<RecordingLink>,
 }
 
 /// Totals since the engine started.
@@ -87,18 +208,33 @@ pub struct RouterStats {
     pub audio_packets: u64,
     pub audio_bytes: u64,
     pub recordings: usize,
+    /// Times a real-time thread found the lock taken and queued its packet instead.
+    pub deferred: u64,
+    /// Packets dropped because a feed's queue overflowed.
+    pub lost_packets: u64,
+    /// Audio packets from a pipeline that is no longer the current one.
+    pub stale_audio: u64,
+    /// Holes in the timeline (see the module documentation).
+    pub gaps: u64,
 }
 
-const NO_PTS: i64 = i64::MIN;
-
-type EventFn = Box<dyn Fn(RouterEvent) + Send + Sync>;
+/// Everything behind the lock.
+struct Sink {
+    replay: ReplayBuffer,
+    tracks: Tracks,
+    /// The audio pipeline whose packets are accepted; 0 is none.
+    audio_source: u64,
+    recordings: Vec<ActiveRecording>,
+    /// `pts` of the newest video packet of the current stream.
+    last_video_pts: Option<i64>,
+}
 
 pub struct Router {
-    replay: ReplayBuffer,
-    tracks: Mutex<Tracks>,
-    recordings: Mutex<Vec<ActiveRecording>>,
-    /// Number of entries in `recordings`, so the packet path skips the lock when there are none.
+    sink: Mutex<Sink>,
+    /// Number of entries in `Sink::recordings`, for the statistics.
     recording_count: AtomicUsize,
+    /// Incremented whenever something needs a key frame; see [`Router::key_requests`].
+    key_requests: AtomicU64,
     newest_video_pts: AtomicI64,
     newest_audio_end: AtomicI64,
     audio_running: AtomicBool,
@@ -107,7 +243,10 @@ pub struct Router {
     key_frames: AtomicU64,
     audio_packets: AtomicU64,
     audio_bytes: AtomicU64,
-    on_event: EventFn,
+    deferred: AtomicU64,
+    lost_packets: AtomicU64,
+    stale_audio: AtomicU64,
+    gaps: AtomicU64,
 }
 
 impl std::fmt::Debug for Router {
@@ -131,26 +270,22 @@ fn replay_config(replay_length: Duration) -> ReplayConfig {
     }
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    // Every critical section below leaves the data consistent before anything that could
-    // panic, so a poisoned lock still guards valid data.
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 fn len_u64(len: usize) -> u64 {
     u64::try_from(len).unwrap_or(u64::MAX)
 }
 
 impl Router {
-    pub fn new(
-        replay_length: Duration,
-        on_event: impl Fn(RouterEvent) + Send + Sync + 'static,
-    ) -> Result<Self, rc_replay::Error> {
+    pub fn new(replay_length: Duration) -> Result<Self, rc_replay::Error> {
         Ok(Self {
-            replay: ReplayBuffer::new(&replay_config(replay_length))?,
-            tracks: Mutex::new(Tracks::default()),
-            recordings: Mutex::new(Vec::with_capacity(4)),
+            sink: Mutex::new(Sink {
+                replay: ReplayBuffer::new(&replay_config(replay_length))?,
+                tracks: Tracks::default(),
+                audio_source: 0,
+                recordings: Vec::with_capacity(4),
+                last_video_pts: None,
+            }),
             recording_count: AtomicUsize::new(0),
+            key_requests: AtomicU64::new(0),
             newest_video_pts: AtomicI64::new(NO_PTS),
             newest_audio_end: AtomicI64::new(NO_PTS),
             audio_running: AtomicBool::new(false),
@@ -159,122 +294,193 @@ impl Router {
             key_frames: AtomicU64::new(0),
             audio_packets: AtomicU64::new(0),
             audio_bytes: AtomicU64::new(0),
-            on_event: Box::new(on_event),
+            deferred: AtomicU64::new(0),
+            lost_packets: AtomicU64::new(0),
+            stale_audio: AtomicU64::new(0),
+            gaps: AtomicU64::new(0),
         })
     }
 
-    // ----- the packet path (real-time threads) ------------------------------------------------
+    /// The ordinary lock, for every thread but the video and audio threads (they use a
+    /// [`Feed`]).
+    fn lock(&self) -> MutexGuard<'_, Sink> {
+        // Every critical section leaves the data consistent before anything that could panic,
+        // so a poisoned lock still guards valid data.
+        self.sink.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 
-    /// Takes one video packet. Called on the video thread.
-    pub fn video(&self, packet: Packet) {
+    // ----- the packet path (under the lock, reached through a `Feed`) --------------------------
+
+    fn apply(&self, sink: &mut Sink, source: u64, item: Item) {
+        match item {
+            Item::Packet(packet) if packet.track == Track::Video => self.video(sink, packet),
+            Item::Packet(packet) if source == sink.audio_source => self.audio(sink, packet),
+            Item::Packet(_) => {
+                self.stale_audio.fetch_add(1, Ordering::Relaxed);
+            }
+            Item::KeyRequested(pts) => {
+                for recording in &mut sink.recordings {
+                    recording.filter.key_requested(pts);
+                }
+            }
+        }
+    }
+
+    fn video(&self, sink: &mut Sink, packet: Packet) {
         self.video_packets.fetch_add(1, Ordering::Relaxed);
         self.video_bytes
             .fetch_add(len_u64(packet.data.len()), Ordering::Relaxed);
         if packet.is_sync() {
             self.key_frames.fetch_add(1, Ordering::Relaxed);
         }
-        if self.recording_count.load(Ordering::Acquire) > 0 {
-            let mut recordings = lock(&self.recordings);
-            for recording in recordings.iter_mut().filter(|r| !r.failed) {
-                let was_started = recording.filter.first_video_pts().is_some();
-                if recording.filter.video(packet.pts, packet.sync) == Verdict::Push {
-                    if !was_started {
-                        (self.on_event)(RouterEvent::RecordingStarted {
-                            id: recording.id,
-                            first_video_pts: packet.pts,
-                        });
-                    }
-                    self.push(recording, packet.clone());
+        if sink
+            .last_video_pts
+            .is_some_and(|last| packet.pts.saturating_sub(last) > policy::TIMELINE_GAP_PTS)
+        {
+            self.end_for_gap(sink);
+        }
+        sink.last_video_pts = Some(packet.pts);
+        let flow = self.audio_flow();
+        for recording in &mut sink.recordings {
+            let was_started = recording.filter.first_video_pts().is_some();
+            if recording.filter.video(packet.pts, packet.sync) == Verdict::Push {
+                if !was_started {
+                    recording
+                        .link
+                        .first_video_pts
+                        .store(packet.pts, Ordering::Release);
                 }
+                push(recording, packet.clone());
             }
+            note_drained(recording, flow);
         }
         self.newest_video_pts
             .fetch_max(packet.pts, Ordering::AcqRel);
-        self.replay.push(packet);
+        sink.replay.push(packet);
     }
 
-    /// Takes one audio packet. Called on the audio thread.
-    pub fn audio(&self, packet: Packet) {
+    fn audio(&self, sink: &mut Sink, packet: Packet) {
         self.audio_packets.fetch_add(1, Ordering::Relaxed);
         self.audio_bytes
             .fetch_add(len_u64(packet.data.len()), Ordering::Relaxed);
-        if self.recording_count.load(Ordering::Acquire) > 0 {
-            let mut recordings = lock(&self.recordings);
-            for recording in recordings.iter_mut().filter(|r| !r.failed) {
-                if recording.filter.audio(packet.pts, packet.end_pts()) == Verdict::Push {
-                    self.push(recording, packet.clone());
-                }
+        let flow = self.audio_flow();
+        for recording in &mut sink.recordings {
+            if recording.filter.audio(packet.pts, packet.end_pts()) == Verdict::Push {
+                push(recording, packet.clone());
             }
+            note_drained(recording, flow);
         }
         self.newest_audio_end
             .fetch_max(packet.end_pts(), Ordering::AcqRel);
-        self.replay.push(packet);
+        sink.replay.push(packet);
     }
 
-    fn push(&self, recording: &mut ActiveRecording, packet: Packet) {
-        let failure = match recording.writer.push(packet) {
-            Ok(()) => return,
-            Err(rc_mux::Error::QueueFull) => RecordingFailure::QueueFull,
-            Err(_) => RecordingFailure::WriterStopped,
-        };
-        recording.failed = true;
-        (self.on_event)(RouterEvent::RecordingFailed {
-            id: recording.id,
-            failure,
-        });
-    }
-
-    /// The encoder took a forced key frame on the frame with this `pts`: recordings waiting to
-    /// start begin there. Called on the video thread.
-    pub fn key_frame_requested(&self, pts: i64) {
-        if self.recording_count.load(Ordering::Acquire) == 0 {
-            return;
-        }
-        for recording in lock(&self.recordings).iter_mut() {
-            recording.filter.key_requested(pts);
+    /// A feed dropped packets of `track`. Video cannot continue across a missing packet, so
+    /// that stream starts again at the next key frame; a hole in the audio is something the
+    /// muxers fill with silence.
+    fn packets_lost(&self, sink: &mut Sink, track: Track) {
+        if track == Track::Video {
+            self.end_recordings(sink, Ended::PacketsLost);
+            sink.replay.clear();
+            sink.last_video_pts = None;
+            self.key_requests.fetch_add(1, Ordering::AcqRel);
         }
     }
 
-    /// Whether any recording still waits for its forced key frame to be requested.
-    pub fn wants_key_frame(&self) -> bool {
-        self.recording_count.load(Ordering::Acquire) > 0
-            && lock(&self.recordings)
-                .iter()
-                .any(|r| r.filter == RecordingFilter::new())
+    fn end_for_gap(&self, sink: &mut Sink) {
+        self.end_recordings(sink, Ended::Gap);
+        sink.replay.clear();
+        sink.last_video_pts = None;
+        self.gaps.fetch_add(1, Ordering::Relaxed);
+        // The buffer starts again on a key frame: ask for one rather than wait for the
+        // encoder's next scheduled one.
+        self.key_requests.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Ends every recording at the newest video frame: it takes no more video, and audio only
+    /// up to the end of that frame. A recording without any video is simply closed.
+    fn end_recordings(&self, sink: &mut Sink, why: Ended) {
+        let flow = self.audio_flow();
+        let last = sink.last_video_pts;
+        for recording in &mut sink.recordings {
+            if recording.link.ended().is_some() {
+                continue;
+            }
+            match last {
+                Some(last_video_pts) if recording.filter.first_video_pts().is_some() => {
+                    let cut = Cut {
+                        last_video_pts,
+                        audio_end: video_to_audio(last_video_pts + super::timeline::FRAME_PTS),
+                    };
+                    recording.filter.end_at_last_frame(cut);
+                    recording
+                        .link
+                        .end_pts
+                        .store(cut.end_pts(), Ordering::Release);
+                }
+                _ => recording.filter.close(),
+            }
+            recording.link.end(why);
+            note_drained(recording, flow);
+        }
+    }
+
+    // ----- key frames -------------------------------------------------------------------------
+
+    /// A counter that goes up whenever something needs a key frame: a recording was added, the
+    /// replay buffer was emptied, a writer lost its place in the stream.
+    ///
+    /// The video thread compares it with the value it last served and forces a key frame on
+    /// the next frame the encoder accepts when they differ. A request is therefore never lost:
+    /// it stays visible, to this video thread or to the one that replaces it, until a forced
+    /// frame has really been submitted.
+    pub fn key_requests(&self) -> u64 {
+        self.key_requests.load(Ordering::Acquire)
+    }
+
+    pub fn request_key_frame(&self) {
+        self.key_requests.fetch_add(1, Ordering::AcqRel);
     }
 
     // ----- stream descriptions ----------------------------------------------------------------
 
     /// Announces the video stream that follows. Called on the video thread before the first
-    /// packet of a new encoder.
+    /// packet of a new encoder, after its feed has been flushed.
     pub fn set_video_track(&self, track: VideoTrackConfig) -> TrackChange {
-        let mut tracks = lock(&self.tracks);
-        let change = match &tracks.video {
+        let mut sink = self.lock();
+        let change = match &sink.tracks.video {
             Some(current) if *current != track => TrackChange::Replaced,
             _ => TrackChange::Continues,
         };
         if change == TrackChange::Replaced {
-            // Under the `tracks` lock, so a clip snapshot sees either the old stream with the
-            // old description or the new one with the new description.
-            self.replay.clear();
-            self.close_recordings();
+            self.end_recordings(&mut sink, Ended::StreamReplaced);
+            sink.replay.clear();
+            sink.last_video_pts = None;
         }
-        tracks.video = Some(track);
+        sink.tracks.video = Some(track);
         change
     }
 
-    /// Announces the audio stream of a (re)started audio pipeline. A restart leaves a hole in
-    /// the audio timeline that a recording cannot represent, so running recordings are closed
-    /// when `continuity` says the stream does not continue the previous one.
-    pub fn set_audio_track(&self, track: AudioTrackConfig, continuity: AudioContinuity) {
-        let mut tracks = lock(&self.tracks);
-        if tracks
+    /// Announces the audio stream of a (re)started audio pipeline. From now on only packets
+    /// fed with this `source` number are accepted, so a pipeline that was given up on and
+    /// wakes up later cannot mix its packets into the stream.
+    ///
+    /// A restart leaves a hole in the audio, which the replay buffer keeps and the muxers
+    /// fill with silence: recordings continue. Only a different stream description (which the
+    /// fixed output format rules out) ends them.
+    pub fn set_audio_track(&self, track: AudioTrackConfig, source: u64) {
+        let mut sink = self.lock();
+        if sink
+            .tracks
             .audio
             .as_ref()
             .is_some_and(|current| *current != track)
         {
             tracing::error!("the audio stream description changed; emptying the replay buffer");
-            self.replay.clear();
+            self.end_recordings(&mut sink, Ended::StreamReplaced);
+            sink.replay.clear();
+            sink.last_video_pts = None;
+            self.key_requests.fetch_add(1, Ordering::AcqRel);
         }
         if track.encoder_delay != 0 || track.samples_per_frame != 1024 {
             tracing::warn!(
@@ -283,15 +489,22 @@ impl Router {
                 "audio framing differs from what the replay buffer assumes"
             );
         }
-        tracks.audio = Some(track);
-        if continuity == AudioContinuity::Restarted {
-            self.close_recordings();
-        }
+        sink.tracks.audio = Some(track);
+        sink.audio_source = source;
     }
 
+    /// Says whether the audio stage is delivering packets. When it is not, nothing waits for
+    /// audio, and no pipeline's packets are accepted.
     pub fn set_audio_flow(&self, flow: AudioFlow) {
+        let mut sink = self.lock();
         self.audio_running
             .store(flow == AudioFlow::Running, Ordering::Release);
+        if flow == AudioFlow::Stopped {
+            sink.audio_source = 0;
+        }
+        for recording in &mut sink.recordings {
+            note_drained(recording, flow);
+        }
     }
 
     pub fn audio_flow(&self) -> AudioFlow {
@@ -303,37 +516,48 @@ impl Router {
     }
 
     pub fn tracks(&self) -> Tracks {
-        lock(&self.tracks).clone()
+        self.lock().tracks.clone()
     }
 
-    fn close_recordings(&self) {
-        for recording in lock(&self.recordings).iter_mut() {
-            recording.filter.close();
-        }
+    // ----- holes ------------------------------------------------------------------------------
+
+    /// The video stage stood still for longer than [`policy::TIMELINE_GAP`] and is about to
+    /// continue at the present. Called on the video thread while it restarts its capture, after
+    /// its feed has been flushed.
+    pub fn gap(&self) {
+        let mut sink = self.lock();
+        self.end_for_gap(&mut sink);
     }
 
     // ----- replay buffer ----------------------------------------------------------------------
 
     pub fn set_replay_length(&self, replay_length: Duration) {
         let config = replay_config(replay_length);
-        self.replay.set_max_bytes(config.max_bytes);
-        self.replay.set_duration(config.duration);
+        let sink = self.lock();
+        sink.replay.set_max_bytes(config.max_bytes);
+        // Shrinking frees what no longer fits, here, on the caller's thread. The real-time
+        // threads queue their packets meanwhile (see `Feed`).
+        sink.replay.set_duration(config.duration);
     }
 
-    /// Copies the references of the last `last` of video and its audio. Cheap; no I/O.
-    pub fn snapshot(&self, last: Duration) -> Result<Snapshot, SnapshotError> {
-        let tracks = lock(&self.tracks);
-        let video = tracks.video.clone().ok_or(SnapshotError::NoVideoTrack)?;
-        let clip = self.replay.snapshot_last(last)?;
+    /// Copies the references of the `last` of video that ends at `cut`, and its audio. No I/O.
+    pub fn snapshot(&self, last: Duration, cut: Cut) -> Result<Snapshot, SnapshotError> {
+        let sink = self.lock();
+        let video = sink
+            .tracks
+            .video
+            .clone()
+            .ok_or(SnapshotError::NoVideoTrack)?;
+        let clip = sink.replay.snapshot_until(last, cut.end_pts())?;
         Ok(Snapshot {
             clip,
             video,
-            audio: tracks.audio.clone(),
+            audio: sink.tracks.audio.clone(),
         })
     }
 
     pub fn replay_stats(&self) -> ReplayStats {
-        self.replay.stats()
+        self.lock().replay.stats()
     }
 
     /// `pts` of the newest video packet received.
@@ -346,7 +570,8 @@ impl Router {
         Some(self.newest_audio_end.load(Ordering::Acquire)).filter(|&pts| pts != NO_PTS)
     }
 
-    /// Whether both tracks have reached `cut` (audio only counts while it is running).
+    /// Whether both tracks have reached `cut` (audio only counts while it is running). Reads
+    /// atomics only, so it can be polled.
     pub fn reached(&self, cut: Cut) -> bool {
         let audio = match self.audio_flow() {
             AudioFlow::Running => Some(self.newest_audio_end().unwrap_or(NO_PTS)),
@@ -357,59 +582,72 @@ impl Router {
 
     // ----- recordings -------------------------------------------------------------------------
 
-    /// Adds a recording. It takes audio at once and video from the next forced key frame.
-    pub fn add_recording(&self, id: u64, writer: RecordingWriter) {
-        let mut recordings = lock(&self.recordings);
-        recordings.push(ActiveRecording {
+    /// Adds a recording whose writer was created for the streams `video` and `audio`. It takes
+    /// audio at once and video from the next forced key frame, which this asks for.
+    ///
+    /// # Errors
+    /// [`StaleTracks`], with the writer, when the streams have changed since the caller read
+    /// [`Router::tracks`].
+    pub fn add_recording(
+        &self,
+        id: u64,
+        writer: RecordingWriter,
+        link: &Arc<RecordingLink>,
+        video: &VideoTrackConfig,
+        audio: Option<&AudioTrackConfig>,
+    ) -> Result<(), StaleTracks> {
+        let mut sink = self.lock();
+        let same_video = sink.tracks.video.as_ref() == Some(video);
+        let same_audio = audio.is_none_or(|audio| sink.tracks.audio.as_ref() == Some(audio));
+        if !same_video || !same_audio {
+            return Err(StaleTracks(Box::new(writer)));
+        }
+        sink.recordings.push(ActiveRecording {
             id,
             writer,
             filter: RecordingFilter::new(),
-            failed: false,
+            link: Arc::clone(link),
         });
         self.recording_count
-            .store(recordings.len(), Ordering::Release);
+            .store(sink.recordings.len(), Ordering::Release);
+        self.key_requests.fetch_add(1, Ordering::AcqRel);
+        Ok(())
     }
 
     /// Ends a recording at `cut`. Packets up to the cut are still accepted as they arrive.
     pub fn stop_recording(&self, id: u64, cut: Cut) {
-        if let Some(recording) = lock(&self.recordings).iter_mut().find(|r| r.id == id) {
+        let flow = self.audio_flow();
+        let mut sink = self.lock();
+        if let Some(recording) = sink.recordings.iter_mut().find(|r| r.id == id) {
             recording.filter.stop(cut);
+            note_drained(recording, flow);
         }
     }
 
-    /// Whether a stopped (or closed, or failed) recording has received everything it will get.
-    pub fn recording_drained(&self, id: u64) -> bool {
-        let flow = self.audio_flow();
-        lock(&self.recordings)
-            .iter()
-            .find(|r| r.id == id)
-            .is_none_or(|r| r.failed || r.filter.drained(flow))
-    }
-
-    /// Ids of recordings whose stream ended under them (see [`TrackChange::Replaced`]).
-    pub fn closed_recordings(&self) -> Vec<u64> {
-        lock(&self.recordings)
-            .iter()
-            .filter(|r| r.filter.is_closed())
-            .map(|r| r.id)
-            .collect()
-    }
-
-    /// Removes a recording and returns its writer, to be finished on a worker thread.
+    /// Removes a recording and returns its writer, to be finished on the caller's thread.
     pub fn take_recording(&self, id: u64) -> Option<RecordingWriter> {
-        let mut recordings = lock(&self.recordings);
-        let index = recordings.iter().position(|r| r.id == id)?;
-        let recording = recordings.swap_remove(index);
+        let mut sink = self.lock();
+        let index = sink.recordings.iter().position(|r| r.id == id)?;
+        let recording = sink.recordings.swap_remove(index);
         self.recording_count
-            .store(recordings.len(), Ordering::Release);
+            .store(sink.recordings.len(), Ordering::Release);
         Some(recording.writer)
     }
 
     pub fn recording_stats(&self, id: u64) -> Option<RecordingStats> {
-        lock(&self.recordings)
+        self.lock()
+            .recordings
             .iter()
             .find(|r| r.id == id)
             .map(|r| r.writer.stats())
+    }
+
+    /// Holds the lock for `length`, as a thread would that the scheduler took off its
+    /// processor in the middle of a snapshot. For the diagnostics mode.
+    #[cfg(feature = "diagnostics")]
+    pub fn hold(&self, length: Duration) {
+        let _sink = self.lock();
+        std::thread::sleep(length);
     }
 
     pub fn stats(&self) -> RouterStats {
@@ -420,295 +658,32 @@ impl Router {
             audio_packets: self.audio_packets.load(Ordering::Relaxed),
             audio_bytes: self.audio_bytes.load(Ordering::Relaxed),
             recordings: self.recording_count.load(Ordering::Relaxed),
+            deferred: self.deferred.load(Ordering::Relaxed),
+            lost_packets: self.lost_packets.load(Ordering::Relaxed),
+            stale_audio: self.stale_audio.load(Ordering::Relaxed),
+            gaps: self.gaps.load(Ordering::Relaxed),
         }
     }
 }
 
-/// Whether an announced audio stream continues the previous one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AudioContinuity {
-    /// The first pipeline of this engine, started while nothing was being recorded.
-    First,
-    /// A pipeline that running recordings cannot take: it follows one that died (there is a
-    /// hole before its first packet), or they were started without an audio track.
-    Restarted,
+/// Hands a packet to a recording's writer; a writer that cannot take it ends the recording,
+/// with the reason the writer gave.
+fn push(recording: &mut ActiveRecording, packet: Packet) {
+    let why = match recording.writer.push(packet) {
+        Ok(()) => return,
+        Err(rc_mux::Error::QueueFull) => Ended::QueueFull,
+        Err(rc_mux::Error::Discontinuity) => Ended::Discontinuity,
+        Err(_) => Ended::WriterStopped,
+    };
+    recording.filter.close();
+    recording.link.end(why);
+}
+
+fn note_drained(recording: &ActiveRecording, flow: AudioFlow) {
+    if recording.filter.drained(flow) {
+        recording.link.drained.store(true, Ordering::Release);
+    }
 }
 
 #[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-    use std::sync::mpsc;
-
-    use rc_core::{AudioCodec, ColorInfo, SyncPoint, Track, VideoCodec};
-
-    use super::*;
-
-    fn video_track(header: &[u8]) -> VideoTrackConfig {
-        VideoTrackConfig {
-            width: 2560,
-            height: 1440,
-            timescale: VIDEO_TIMESCALE,
-            frame_duration: 1000,
-            codec: VideoCodec::Av1 {
-                sequence_header: Arc::from(header),
-            },
-            color: ColorInfo::BT709_LIMITED,
-        }
-    }
-
-    fn audio_track() -> AudioTrackConfig {
-        AudioTrackConfig {
-            sample_rate: 48_000,
-            channels: 2,
-            samples_per_frame: 1024,
-            encoder_delay: 0,
-            bitrate: 192_000,
-            codec: AudioCodec::AacLc {
-                audio_specific_config: Arc::from(&[0x11u8, 0x90][..]),
-            },
-        }
-    }
-
-    fn video(frame: i64, sync: SyncPoint) -> Packet {
-        Packet {
-            track: Track::Video,
-            pts: frame * 1000,
-            dts: frame * 1000,
-            duration: 1000,
-            sync,
-            data: Arc::from(&[1u8; 10][..]),
-        }
-    }
-
-    fn audio(index: i64) -> Packet {
-        Packet {
-            track: Track::Audio,
-            pts: index * 1024,
-            dts: index * 1024,
-            duration: 1024,
-            sync: SyncPoint::Yes,
-            data: Arc::from(&[2u8; 5][..]),
-        }
-    }
-
-    fn router() -> (Router, mpsc::Receiver<RouterEvent>) {
-        let (tx, rx) = mpsc::channel();
-        let router = Router::new(Duration::from_secs(10), move |event| {
-            let _ = tx.send(event);
-        })
-        .unwrap();
-        (router, rx)
-    }
-
-    #[test]
-    fn packets_reach_the_replay_buffer_and_the_counters() {
-        let (router, _events) = router();
-        assert!(matches!(
-            router.snapshot(Duration::from_secs(5)),
-            Err(SnapshotError::NoVideoTrack)
-        ));
-        assert_eq!(
-            router.set_video_track(video_track(&[1, 2, 3])),
-            TrackChange::Continues
-        );
-        router.set_audio_track(audio_track(), AudioContinuity::First);
-        assert!(matches!(
-            router.snapshot(Duration::from_secs(5)),
-            Err(SnapshotError::Replay(rc_replay::Error::Empty))
-        ));
-        assert_eq!(router.newest_video_pts(), None);
-        router.video(video(0, SyncPoint::Yes));
-        router.video(video(1, SyncPoint::No));
-        router.audio(audio(0));
-        assert_eq!(router.newest_video_pts(), Some(1000));
-        assert_eq!(router.newest_audio_end(), Some(1024));
-        let stats = router.stats();
-        assert_eq!((stats.video_packets, stats.key_frames), (2, 1));
-        assert_eq!((stats.video_bytes, stats.audio_bytes), (20, 5));
-        let snapshot = router.snapshot(Duration::from_secs(5)).unwrap();
-        assert_eq!(snapshot.clip.video.len(), 2);
-        assert_eq!(snapshot.clip.audio.len(), 1);
-        assert!(snapshot.audio.is_some());
-    }
-
-    #[test]
-    fn a_new_sequence_header_empties_the_buffer() {
-        let (router, _events) = router();
-        router.set_video_track(video_track(&[1, 2, 3]));
-        router.video(video(0, SyncPoint::Yes));
-        // The same description again (encoder rebuilt with identical output): keep going.
-        assert_eq!(
-            router.set_video_track(video_track(&[1, 2, 3])),
-            TrackChange::Continues
-        );
-        assert_eq!(router.replay_stats().video_packets, 1);
-        assert_eq!(
-            router.set_video_track(video_track(&[9, 9, 9])),
-            TrackChange::Replaced
-        );
-        assert_eq!(router.replay_stats().video_packets, 0);
-        // The buffer restarts on the next key frame and snapshots carry the new description.
-        router.video(video(5, SyncPoint::No));
-        router.video(video(6, SyncPoint::Yes));
-        let snapshot = router.snapshot(Duration::from_secs(5)).unwrap();
-        assert_eq!(snapshot.clip.video.len(), 1);
-        assert_eq!(snapshot.video, video_track(&[9, 9, 9]));
-    }
-
-    #[test]
-    fn reaching_a_cut_depends_on_whether_audio_runs() {
-        let (router, _events) = router();
-        let cut = Cut {
-            last_video_pts: 2000,
-            audio_end: 2400,
-        };
-        router.video(video(0, SyncPoint::Yes));
-        router.video(video(2, SyncPoint::No));
-        assert!(router.reached(cut), "audio is not running: video decides");
-        router.set_audio_flow(AudioFlow::Running);
-        assert!(!router.reached(cut));
-        router.audio(audio(0));
-        router.audio(audio(1));
-        assert!(!router.reached(cut));
-        router.audio(audio(2));
-        assert!(router.reached(cut));
-    }
-
-    /// The sequence header the RX 9070 XT's encoder writes for 2560x1440 at 60 fps (27 bytes).
-    const AMF_SEQUENCE_HEADER: [u8; 27] = [
-        0x0a, 0x98, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0xf3, 0x00, 0x00, 0x0e,
-        0x5d, 0x4f, 0xfd, 0x9f, 0xe8, 0x01, 0x3e, 0x88, 0x08, 0x08, 0x08, 0x20,
-    ];
-
-    /// A temporal unit the muxer accepts: temporal delimiter plus one frame OBU. The muxer
-    /// does not decode frames, so the payload is arbitrary.
-    fn muxable(mut packet: Packet) -> Packet {
-        packet.data = Arc::from(&[0x12u8, 0x00, 0x32, 0x02, 0xaa, 0xbb][..]);
-        packet
-    }
-
-    #[test]
-    fn unknown_recordings_are_harmless() {
-        let (router, events) = router();
-        assert!(!router.wants_key_frame());
-        assert!(router.recording_drained(42), "unknown ids are drained");
-        assert!(router.take_recording(42).is_none());
-        assert!(router.closed_recordings().is_empty());
-        assert!(router.recording_stats(42).is_none());
-        router.key_frame_requested(0);
-        router.stop_recording(42, Cut::at(0));
-        assert!(events.try_recv().is_err());
-    }
-
-    #[test]
-    fn a_recording_takes_exactly_its_span() {
-        let dir = std::env::temp_dir().join(format!("rc-router-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("span.mp4");
-        let (router, events) = router();
-        let track = video_track(&AMF_SEQUENCE_HEADER);
-        router.set_video_track(track.clone());
-        router.set_audio_track(audio_track(), AudioContinuity::First);
-        router.set_audio_flow(AudioFlow::Running);
-
-        let writer = RecordingWriter::create(
-            &path,
-            track,
-            Some(audio_track()),
-            rc_mux::RecordingOptions::default(),
-        )
-        .unwrap();
-        router.add_recording(7, writer);
-        assert!(router.wants_key_frame());
-        assert_eq!(router.stats().recordings, 1);
-
-        // Frames 0..=9 were already inside the encoder: not part of the file.
-        for frame in 0..10 {
-            router.video(muxable(video(frame, SyncPoint::No)));
-        }
-        router.key_frame_requested(10_000);
-        assert!(!router.wants_key_frame());
-        // The file starts on the forced key frame; audio runs alongside.
-        let frame = |n: i64| {
-            let sync = if n == 10 {
-                SyncPoint::Yes
-            } else {
-                SyncPoint::No
-            };
-            muxable(video(n, sync))
-        };
-        for n in 10..36 {
-            router.video(frame(n));
-        }
-        for index in 0..30 {
-            router.audio(audio(index));
-        }
-        assert_eq!(
-            events.try_recv().ok(),
-            Some(RouterEvent::RecordingStarted {
-                id: 7,
-                first_video_pts: 10_000
-            })
-        );
-
-        // Stop on frame 39 while frames 36.. are still inside the encoder: 10..=39 is 30 frames,
-        // and frame 39 ends at sample 32 000.
-        let cut = Cut {
-            last_video_pts: 39_000,
-            audio_end: 32_000,
-        };
-        router.stop_recording(7, cut);
-        assert!(!router.recording_drained(7));
-        for n in 36..46 {
-            router.video(frame(n));
-        }
-        assert!(
-            !router.recording_drained(7),
-            "audio has not reached the cut"
-        );
-        for index in 30..40 {
-            router.audio(audio(index));
-        }
-        assert!(router.recording_drained(7));
-        assert!(router.recording_stats(7).is_some());
-
-        let writer = router.take_recording(7).unwrap();
-        assert_eq!(router.stats().recordings, 0);
-        let summary = writer.finish().unwrap();
-        assert_eq!(summary.video_frames, 30);
-        assert_eq!(summary.duration, Duration::from_millis(500));
-        assert!(!summary.stopped_early);
-        assert!(events.try_recv().is_err());
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn a_replaced_stream_closes_recordings() {
-        let dir = std::env::temp_dir().join(format!("rc-router-close-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let (router, _events) = router();
-        let track = video_track(&AMF_SEQUENCE_HEADER);
-        router.set_video_track(track.clone());
-        let writer = RecordingWriter::create(
-            &dir.join("closed.mp4"),
-            track,
-            None,
-            rc_mux::RecordingOptions::default(),
-        )
-        .unwrap();
-        router.add_recording(1, writer);
-        assert!(router.closed_recordings().is_empty());
-        let mut other = AMF_SEQUENCE_HEADER;
-        other[26] = 0x21;
-        assert_eq!(
-            router.set_video_track(video_track(&other)),
-            TrackChange::Replaced
-        );
-        assert_eq!(router.closed_recordings(), [1]);
-        assert!(router.recording_drained(1));
-        // It never received a frame, so finishing reports that there is no video.
-        let writer = router.take_recording(1).unwrap();
-        assert!(matches!(writer.finish(), Err(rc_mux::Error::NoVideo)));
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-}
+mod tests;

@@ -2,8 +2,21 @@
 //! turns one captured frame per 60 Hz slot into packets for the [`Router`].
 //!
 //! ```text
-//! loop:  next_frame ─▶ submit(texture, slot, keep-alive) ─▶ poll… ─▶ router.video(packet)
+//! loop:  next_frame ─▶ submit(texture, slot, keep-alive) ─▶ poll… ─▶ feed.packet(packet)
 //! ```
+//!
+//! The thread runs at raised priority and waits for nothing but the slot timer and the
+//! encoder: packets go to the router through a [`Feed`], which never blocks; settings and the
+//! key-frame request are read from atomics; statistics are published with a `try_lock`.
+//! Where each pass of the loop spends its time is measured ([`super::phases`]).
+//!
+//! # Slots
+//!
+//! Slot `n` is due `n / 60` s after the engine's epoch and becomes the frame with
+//! `pts = n * 1000`. A capture that starts at any time after the epoch (the first one, one
+//! rebuilt after a failure, one started by a new video thread after a panic) begins with the
+//! slot that is due next, never with slot 0: the slots that passed are simply not part of the
+//! stream.
 //!
 //! # Failure handling
 //!
@@ -12,30 +25,35 @@
 //!   replay buffer honour timestamps rather than counting frames.
 //! * **Any other encoder error, or the capture reporting a lost device**: the encoder is
 //!   dropped, a new device and encoder are built and the capture is moved to the new device,
-//!   with back-off, for as long as it takes. The slot clock is never reset; slots whose time
-//!   has passed are skipped, not encoded.
+//!   with back-off, for as long as it takes. Slots whose time has passed are skipped, not
+//!   encoded.
+//! * **The loop stood still for longer than [`policy::TIMELINE_GAP`]** (the machine slept, the
+//!   process was frozen): the router is told ([`Router::gap`]), the capture is started again
+//!   at the present and the stage is rebuilt. Nothing is encoded for the slots in between.
 //! * **A different sequence header after a rebuild**: the router empties the replay buffer and
-//!   closes running recordings (see [`TrackChange::Replaced`]); the controller is told.
+//!   ends running recordings (see [`TrackChange::Replaced`]).
+//! * **A key frame was asked for and the encoder broke before taking it**: the request is a
+//!   counter in the router that this thread compares with what it has served, so it is still
+//!   there for the next encoder, or the next video thread.
 //! * **A panic**: caught at the thread boundary and reported; the controller starts a new
-//!   video thread.
+//!   video thread, which continues at the present slot.
+
+mod worker;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use anyhow::Context as _;
-use rc_amf::{AmfRuntime, Av1Encoder, EncoderStats, FrameType};
-use rc_capture::{CaptureConfig, CursorCapture, Fault, GraphicsDevice, MonitorCapture, qpc_ticks};
-use rc_core::OutputFormat;
+use rc_amf::EncoderStats;
+use rc_capture::{CursorCapture, qpc_ticks};
 
+use self::worker::Worker;
 use super::gpu_priority;
-use super::policy::{self, Backoff, FrameAction};
-use super::quality;
-use super::router::{Router, TrackChange};
-use super::timeline::{FRAME_PTS, Timeline};
+use super::phases::{PhaseClock, PhaseStats};
+use super::router::{Feed, Router};
+use super::timeline::Timeline;
 use crate::config::Quality;
 
 /// The settings the video stage is built from.
@@ -45,36 +63,59 @@ pub struct VideoSettings {
     pub quality: Quality,
 }
 
+impl VideoSettings {
+    /// One number for an atomic: the quality level's position, and a bit for the cursor.
+    fn pack(self) -> u32 {
+        let quality = Quality::ALL
+            .iter()
+            .position(|quality| *quality == self.quality)
+            .and_then(|index| u32::try_from(index).ok())
+            .unwrap_or(0);
+        let cursor = u32::from(self.cursor == CursorCapture::Shown);
+        quality << 1 | cursor
+    }
+
+    fn unpack(packed: u32) -> Self {
+        let quality = usize::try_from(packed >> 1)
+            .ok()
+            .and_then(|index| Quality::ALL.get(index).copied())
+            .unwrap_or_default();
+        Self {
+            cursor: if packed & 1 == 1 {
+                CursorCapture::Shown
+            } else {
+                CursorCapture::Hidden
+            },
+            quality,
+        }
+    }
+}
+
 /// Failures the diagnostics mode can inject to exercise the recovery paths.
+#[cfg(feature = "diagnostics")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VideoFault {
     /// Passed to the capture stage (`DeviceLost`, `ItemClosed`, `SessionFailure`).
-    Capture(Fault),
+    Capture(rc_capture::Fault),
     /// Behave as if the encoder returned a fatal error.
     Encoder,
     /// Panic on the video thread.
     Panic,
+    /// Stand still for this long, as the thread does while the machine sleeps.
+    Freeze(Duration),
+    /// Die of an access violation on the video thread.
+    Crash,
 }
 
+/// What the controller reads to know how the video stage is doing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VideoCommand {
-    /// Restart the capture session with this cursor setting (the encoder keeps running).
-    SetCursor(CursorCapture),
-    /// Replace the encoder with one for this quality level (device and capture keep running).
-    SetQuality(Quality),
-    Fault(VideoFault),
-}
-
-/// What the video thread tells the controller.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum VideoEvent {
-    /// Frames are being encoded. `stream` says whether what follows continues what was
-    /// buffered and recorded before.
-    Up { stream: TrackChange },
-    /// The stage broke and is being rebuilt; `failures` counts consecutive failed attempts.
-    Down { reason: String, failures: u32 },
-    /// The thread has ended.
-    Exited(VideoExit),
+pub struct VideoStatus {
+    /// Frames are being encoded.
+    pub up: bool,
+    /// Consecutive failed attempts to (re)build the stage.
+    pub failures: u32,
+    /// Set when the thread has ended.
+    pub exit: Option<VideoExit>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,32 +133,43 @@ pub struct VideoStats {
     pub submitted: u64,
     /// Frames dropped because the encoder could not take them in time.
     pub overloaded: u64,
-    /// Slots not encoded because they were delivered too late (see `policy::frame_action`) or
-    /// a second time by a restarted capture.
+    /// Slots not encoded because they were delivered too late (see `policy::frame_action`).
     pub skipped_late: u64,
     /// Times the device and encoder were rebuilt after a failure.
     pub rebuilds: u64,
-    /// Worst lateness of an encoded slot, in microseconds, not counting the first two seconds
-    /// after each (re)start.
+    /// Times the stage was restarted after standing still for longer than the timeline
+    /// tolerates.
+    pub gaps: u64,
+    /// Worst lateness of an encoded slot, in microseconds.
     pub max_lateness_us: u64,
     /// Input textures the encoder holds right now.
     pub encoder_holds: u64,
     pub pool_textures: usize,
+    pub phases: PhaseStats,
     pub capture: rc_capture::Stats,
     pub encoder: EncoderStats,
     pub gpu: Option<gpu_priority::Outcome>,
 }
 
+const EXIT_STOPPED: u8 = 1;
+const EXIT_PANICKED: u8 = 2;
+
 #[derive(Debug)]
 struct Shared {
     stop: AtomicBool,
-    force_key: AtomicBool,
+    /// The settings the controller wants, packed ([`VideoSettings::pack`]).
+    wanted: AtomicU32,
     /// QPC time of the thread's last sign of life.
     alive_at: AtomicI64,
+    up: AtomicBool,
+    failures: AtomicU32,
+    /// 0 while the thread runs.
+    exit: AtomicU8,
     submitted: AtomicU64,
     overloaded: AtomicU64,
     skipped_late: AtomicU64,
     rebuilds: AtomicU64,
+    gaps: AtomicU64,
     stats: Mutex<VideoStats>,
 }
 
@@ -129,69 +181,108 @@ impl Shared {
     fn stopping(&self) -> bool {
         self.stop.load(Ordering::Acquire)
     }
+
+    fn wanted(&self) -> VideoSettings {
+        VideoSettings::unpack(self.wanted.load(Ordering::Acquire))
+    }
 }
 
-/// The running video thread.
+/// The running video thread. Dropping the handle asks the thread to stop and does not wait
+/// for it: a thread that is stuck in a driver call must not take its owner with it.
 #[derive(Debug)]
 pub struct VideoHandle {
     shared: Arc<Shared>,
-    commands: Sender<VideoCommand>,
     thread: Option<JoinHandle<()>>,
+    #[cfg(feature = "diagnostics")]
+    faults: std::sync::mpsc::SyncSender<VideoFault>,
 }
 
 impl VideoHandle {
-    /// Starts the video thread. `on_event` is called on that thread and must only queue.
+    /// Starts the video thread.
+    ///
+    /// `next_slot` is the first slot index this timeline has not encoded yet; it is shared
+    /// with every video thread of the engine so a new one never repeats a slot. `on_change`
+    /// is called on the video thread whenever [`VideoHandle::status`] changes and must only
+    /// wake somebody up.
     pub fn spawn(
         timeline: Timeline,
         settings: VideoSettings,
         router: Arc<Router>,
-        on_event: impl Fn(VideoEvent) + Send + 'static,
+        next_slot: Arc<AtomicU64>,
+        on_change: impl Fn() + Send + 'static,
     ) -> std::io::Result<Self> {
         let shared = Arc::new(Shared {
             stop: AtomicBool::new(false),
-            force_key: AtomicBool::new(false),
+            wanted: AtomicU32::new(settings.pack()),
             alive_at: AtomicI64::new(qpc_ticks()),
+            up: AtomicBool::new(false),
+            failures: AtomicU32::new(0),
+            exit: AtomicU8::new(0),
             submitted: AtomicU64::new(0),
             overloaded: AtomicU64::new(0),
             skipped_late: AtomicU64::new(0),
             rebuilds: AtomicU64::new(0),
+            gaps: AtomicU64::new(0),
             stats: Mutex::new(VideoStats::default()),
         });
-        let (commands, receiver) = mpsc::channel();
+        #[cfg(feature = "diagnostics")]
+        let (faults, fault_receiver) = std::sync::mpsc::sync_channel(8);
         let thread_shared = Arc::clone(&shared);
         let thread = thread::Builder::new()
             .name("rc-video".into())
             .spawn(move || {
-                let worker = Worker {
+                let mut worker = Worker {
                     timeline,
-                    settings,
+                    feed: Feed::video(Arc::clone(&router)),
                     router,
                     shared: thread_shared,
-                    commands: receiver,
-                    on_event: Box::new(on_event),
+                    next_slot,
+                    on_change: Box::new(on_change),
+                    key_served: 0,
+                    phases: PhaseClock::default(),
+                    #[cfg(feature = "diagnostics")]
+                    faults: fault_receiver,
                 };
                 // The panic hook logs the panic itself; here it only must not vanish.
                 let exit = match catch_unwind(AssertUnwindSafe(|| worker.run())) {
-                    Ok(()) => VideoExit::Stopped,
-                    Err(_) => VideoExit::Panicked,
+                    Ok(()) => EXIT_STOPPED,
+                    Err(_) => EXIT_PANICKED,
                 };
-                (worker.on_event)(VideoEvent::Exited(exit));
+                worker.shared.up.store(false, Ordering::Release);
+                worker.shared.exit.store(exit, Ordering::Release);
+                (worker.on_change)();
             })?;
         Ok(Self {
             shared,
-            commands,
             thread: Some(thread),
+            #[cfg(feature = "diagnostics")]
+            faults,
         })
     }
 
-    /// Asks for a key frame on the next frame the encoder accepts.
-    pub fn force_key_frame(&self) {
-        self.shared.force_key.store(true, Ordering::Release);
+    /// Changes the cursor setting (the capture session is restarted, the encoder keeps
+    /// running) or the quality level (the encoder is replaced, device and capture keep
+    /// running). Takes effect on the next frame, or when the stage is next up.
+    pub fn set(&self, settings: VideoSettings) {
+        self.shared.wanted.store(settings.pack(), Ordering::Release);
     }
 
-    pub fn send(&self, command: VideoCommand) {
-        if self.commands.send(command).is_err() {
-            tracing::warn!(?command, "the video thread has ended; command dropped");
+    #[cfg(feature = "diagnostics")]
+    pub fn inject(&self, fault: VideoFault) {
+        if self.faults.try_send(fault).is_err() {
+            tracing::warn!(?fault, "the video thread takes no faults right now");
+        }
+    }
+
+    pub fn status(&self) -> VideoStatus {
+        VideoStatus {
+            up: self.shared.up.load(Ordering::Acquire),
+            failures: self.shared.failures.load(Ordering::Acquire),
+            exit: match self.shared.exit.load(Ordering::Acquire) {
+                0 => None,
+                EXIT_PANICKED => Some(VideoExit::Panicked),
+                _ => Some(VideoExit::Stopped),
+            },
         }
     }
 
@@ -210,17 +301,32 @@ impl VideoHandle {
         stats.overloaded = self.shared.overloaded.load(Ordering::Relaxed);
         stats.skipped_late = self.shared.skipped_late.load(Ordering::Relaxed);
         stats.rebuilds = self.shared.rebuilds.load(Ordering::Relaxed);
+        stats.gaps = self.shared.gaps.load(Ordering::Relaxed);
         stats
     }
 
-    /// Stops the thread and waits for it. The encoder is drained into the router first.
-    pub fn stop(&mut self) {
+    /// Asks the thread to stop; it drains the encoder into the router first.
+    pub fn stop(&self) {
         self.shared.stop.store(true, Ordering::Release);
+    }
+
+    /// Waits up to `timeout` for the thread to end after [`VideoHandle::stop`]. Returns
+    /// whether it did.
+    pub fn wait(&mut self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while self.shared.exit.load(Ordering::Acquire) == 0 {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        // The thread has passed its last statement that matters; joining is immediate.
         if let Some(thread) = self.thread.take()
             && thread.join().is_err()
         {
             tracing::error!("the video thread could not be joined");
         }
+        true
     }
 }
 
@@ -230,352 +336,19 @@ impl Drop for VideoHandle {
     }
 }
 
-struct Worker {
-    timeline: Timeline,
-    settings: VideoSettings,
-    router: Arc<Router>,
-    shared: Arc<Shared>,
-    commands: Receiver<VideoCommand>,
-    on_event: Box<dyn Fn(VideoEvent) + Send>,
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// Why the frame loop ended.
-enum LoopEnd {
-    Stop,
-    /// The stage must be rebuilt from the device up.
-    Broken(anyhow::Error),
-}
-
-/// Slots after a (re)start whose lateness is not counted (two seconds).
-const SETTLING_SLOTS: u32 = 120;
-
-/// A stage that has run this long without breaking is considered healthy again.
-const HEALTHY_AFTER: Duration = Duration::from_secs(10);
-
-impl Worker {
-    fn run(&self) {
-        let mut settings = self.settings;
-        let mut backoff = Backoff::new();
-        let mut capture: Option<MonitorCapture> = None;
-        let mut runtime: Option<AmfRuntime> = None;
-        let mut first = true;
-        // The newest slot handed to an encoder. A capture that is started again serves a few
-        // slots the previous one already served; time must not run backwards for the stream.
-        let mut newest_slot: Option<u64> = None;
-        while !self.shared.stopping() {
-            self.shared.touch();
-            let built = self.build(&mut runtime, &mut capture, settings);
-            let (graphics, encoder) = match built {
-                Ok(stage) => stage,
-                Err(error) => {
-                    tracing::error!(error = format!("{error:#}"), "video stage could not start");
-                    let delay = backoff.fail();
-                    self.event(VideoEvent::Down {
-                        reason: format!("{error:#}"),
-                        failures: backoff.failures(),
-                    });
-                    self.pause(delay);
-                    continue;
-                }
-            };
-            if !first {
-                self.shared.rebuilds.fetch_add(1, Ordering::Relaxed);
-            }
-            first = false;
-            let (Some(capture_ref), Some(runtime_ref)) = (capture.as_mut(), runtime.as_ref())
-            else {
-                continue;
-            };
-            let stream = self.router.set_video_track(encoder.video_track_config());
-            if stream == TrackChange::Replaced {
-                tracing::warn!(
-                    "the new encoder's sequence header differs: replay buffer emptied, \
-                     recordings closed"
-                );
-            }
-            self.event(VideoEvent::Up { stream });
-
-            let started = Instant::now();
-            let end = self.frames(
-                runtime_ref,
-                &graphics,
-                capture_ref,
-                encoder,
-                &mut settings,
-                &mut newest_slot,
-            );
-            match end {
-                LoopEnd::Stop => return,
-                LoopEnd::Broken(error) => {
-                    tracing::error!(
-                        error = format!("{error:#}"),
-                        "video stage failed; rebuilding"
-                    );
-                    if started.elapsed() >= HEALTHY_AFTER {
-                        backoff.succeed();
-                    }
-                    // Rebuild at once after a healthy run; wait when it keeps breaking.
-                    let healthy = backoff.failures() == 0;
-                    let delay = backoff.fail();
-                    let delay = if healthy { Duration::ZERO } else { delay };
-                    self.event(VideoEvent::Down {
-                        reason: format!("{error:#}"),
-                        failures: backoff.failures(),
-                    });
-                    self.pause(delay);
-                }
+    #[test]
+    fn settings_survive_the_atomic() {
+        for quality in Quality::ALL {
+            for cursor in [CursorCapture::Shown, CursorCapture::Hidden] {
+                let settings = VideoSettings { cursor, quality };
+                assert_eq!(VideoSettings::unpack(settings.pack()), settings);
             }
         }
+        // A number no setting packs to still gives usable settings.
+        assert_eq!(VideoSettings::unpack(u32::MAX).quality, Quality::default());
     }
-
-    fn event(&self, event: VideoEvent) {
-        (self.on_event)(event);
-    }
-
-    /// Sleeps in short steps so a stop request and the liveness stamp are not held up.
-    fn pause(&self, duration: Duration) {
-        let until = Instant::now() + duration;
-        while !self.shared.stopping() {
-            self.shared.touch();
-            let left = until.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                break;
-            }
-            thread::sleep(left.min(Duration::from_millis(50)));
-        }
-    }
-
-    /// Builds a device and an encoder on it, and starts the capture or moves it to the device.
-    fn build(
-        &self,
-        runtime: &mut Option<AmfRuntime>,
-        capture: &mut Option<MonitorCapture>,
-        settings: VideoSettings,
-    ) -> anyhow::Result<(GraphicsDevice, Av1Encoder)> {
-        let runtime = match runtime {
-            Some(runtime) => runtime,
-            None => runtime.insert(AmfRuntime::load().context("loading the AMF runtime")?),
-        };
-        let graphics = GraphicsDevice::new().context("creating the Direct3D device")?;
-        let gpu = gpu_priority::apply(&graphics);
-        let config = quality::encoder_config(settings.quality);
-        let encoder = Av1Encoder::new(runtime, graphics.device(), &config)
-            .context("creating the AV1 encoder")?;
-        if !encoder.ignored_settings().is_empty() {
-            tracing::warn!(settings = ?encoder.ignored_settings(), "encoder ignored optional settings");
-        }
-        match capture {
-            // A capture whose cursor setting is not the wanted one (a restart for it failed)
-            // is replaced rather than moved.
-            Some(capture) if capture.config().cursor == settings.cursor => capture
-                .replace_device(&graphics)
-                .context("moving the capture to the new device")?,
-            _ => {
-                let config = CaptureConfig::new(OutputFormat::QHD_60, settings.cursor);
-                *capture = Some(
-                    MonitorCapture::start(&graphics, config, self.timeline.video_epoch())
-                        .context("starting the monitor capture")?,
-                );
-            }
-        }
-        self.shared
-            .stats
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .gpu = Some(gpu);
-        tracing::info!(quality = ?settings.quality, cursor = ?settings.cursor, "video stage running");
-        Ok((graphics, encoder))
-    }
-
-    /// The per-frame loop. Returns when asked to stop or when the stage must be rebuilt.
-    fn frames(
-        &self,
-        runtime: &AmfRuntime,
-        graphics: &GraphicsDevice,
-        capture: &mut MonitorCapture,
-        mut encoder: Av1Encoder,
-        settings: &mut VideoSettings,
-        newest_slot: &mut Option<u64>,
-    ) -> LoopEnd {
-        let mut force_pending = false;
-        let mut max_lateness = Duration::ZERO;
-        // The first slots after a (re)start are late by design (the stage started after the
-        // epoch grid did); they are not counted in the lateness statistic.
-        let mut settling = SETTLING_SLOTS;
-        loop {
-            let frame = match capture.next_frame() {
-                Ok(frame) => frame,
-                Err(error) => return LoopEnd::Broken(anyhow::Error::new(error)),
-            };
-            self.shared.touch();
-            if self.shared.stopping() {
-                self.drain(&mut encoder);
-                return LoopEnd::Stop;
-            }
-            while let Ok(command) = self.commands.try_recv() {
-                match self.command(command, runtime, graphics, capture, &mut encoder, settings) {
-                    Ok(()) => {}
-                    Err(error) => return LoopEnd::Broken(error),
-                }
-            }
-
-            let lateness = capture.last_slot().lateness;
-            if newest_slot.is_some_and(|newest| frame.index <= newest) {
-                // Served again by a restarted capture; the stream already has this slot.
-                self.shared.skipped_late.fetch_add(1, Ordering::Relaxed);
-                settling = SETTLING_SLOTS;
-            } else if policy::frame_action(lateness) == FrameAction::Skip {
-                settling = SETTLING_SLOTS;
-                let skipped = self.shared.skipped_late.fetch_add(1, Ordering::Relaxed) + 1;
-                if policy::should_log(skipped, 3600) {
-                    tracing::warn!(
-                        slot = frame.index,
-                        ?lateness,
-                        skipped,
-                        "late slots are skipped, not encoded"
-                    );
-                }
-            } else {
-                if settling == 0 {
-                    max_lateness = max_lateness.max(lateness);
-                }
-                force_pending |= self.shared.force_key.swap(false, Ordering::AcqRel);
-                let frame_type = if force_pending {
-                    FrameType::ForceKey
-                } else {
-                    FrameType::Auto
-                };
-                // The clone keeps the pooled texture out of circulation until AMF has read it.
-                let keep_alive = Box::new(frame.texture.clone());
-                match encoder.submit(&frame.texture, frame.index, frame_type, keep_alive) {
-                    Ok(()) => {
-                        *newest_slot = Some(frame.index);
-                        self.shared.submitted.fetch_add(1, Ordering::Relaxed);
-                        if force_pending {
-                            force_pending = false;
-                            let pts = i64::try_from(frame.index)
-                                .unwrap_or(i64::MAX)
-                                .saturating_mul(FRAME_PTS);
-                            self.router.key_frame_requested(pts);
-                        }
-                    }
-                    Err(error) if error.is_overloaded() => {
-                        // The frame is gone; a pending key-frame request moves to the next one.
-                        let dropped = self.shared.overloaded.fetch_add(1, Ordering::Relaxed) + 1;
-                        if policy::should_log(dropped, 600) {
-                            tracing::warn!(slot = frame.index, dropped, %error, "encoder overloaded; frame dropped");
-                        }
-                    }
-                    Err(error) => return LoopEnd::Broken(anyhow::Error::new(error)),
-                }
-            }
-
-            loop {
-                match encoder.poll() {
-                    Ok(Some(packet)) => self.router.video(packet),
-                    Ok(None) => break,
-                    Err(error) => return LoopEnd::Broken(anyhow::Error::new(error)),
-                }
-            }
-
-            settling = settling.saturating_sub(1);
-            if frame.index.is_multiple_of(60) {
-                self.publish(capture, &encoder, &mut max_lateness);
-            }
-        }
-    }
-
-    /// Applies one command. An error means the stage must be rebuilt.
-    fn command(
-        &self,
-        command: VideoCommand,
-        runtime: &AmfRuntime,
-        graphics: &GraphicsDevice,
-        capture: &mut MonitorCapture,
-        encoder: &mut Av1Encoder,
-        settings: &mut VideoSettings,
-    ) -> anyhow::Result<()> {
-        match command {
-            VideoCommand::SetCursor(cursor) => {
-                if cursor == settings.cursor {
-                    return Ok(());
-                }
-                settings.cursor = cursor;
-                // The cursor setting belongs to the capture session; a new capture on the same
-                // device and epoch continues the slot sequence (the slots that passed while it
-                // started are skipped as late).
-                let config = CaptureConfig::new(OutputFormat::QHD_60, cursor);
-                *capture = MonitorCapture::start(graphics, config, self.timeline.video_epoch())
-                    .context("restarting the capture for the cursor setting")?;
-                tracing::info!(?cursor, "capture restarted with the new cursor setting");
-                Ok(())
-            }
-            VideoCommand::SetQuality(quality) => {
-                if quality == settings.quality {
-                    return Ok(());
-                }
-                settings.quality = quality;
-                // Finish the old stream so no frame it holds is lost, then start the new one on
-                // the same device. Its first frame is a key frame.
-                self.drain(encoder);
-                let config = quality::encoder_config(quality);
-                *encoder = Av1Encoder::new(runtime, graphics.device(), &config)
-                    .context("creating the encoder for the new quality level")?;
-                let stream = self.router.set_video_track(encoder.video_track_config());
-                tracing::info!(
-                    ?quality,
-                    ?stream,
-                    "encoder replaced for the new quality level"
-                );
-                self.event(VideoEvent::Up { stream });
-                Ok(())
-            }
-            VideoCommand::Fault(VideoFault::Capture(fault)) => {
-                tracing::warn!(?fault, "injecting a capture fault");
-                capture.inject_fault(fault);
-                Ok(())
-            }
-            VideoCommand::Fault(VideoFault::Encoder) => {
-                Err(anyhow::anyhow!("injected encoder failure"))
-            }
-            VideoCommand::Fault(VideoFault::Panic) => inject_panic(),
-        }
-    }
-
-    /// Ends the encoder's stream and routes the packets of the frames it still held.
-    fn drain(&self, encoder: &mut Av1Encoder) {
-        match encoder.finish() {
-            Ok(packets) => {
-                for packet in packets {
-                    self.router.video(packet);
-                }
-            }
-            Err(error) => tracing::warn!(%error, "the encoder did not drain cleanly"),
-        }
-    }
-
-    fn publish(&self, capture: &MonitorCapture, encoder: &Av1Encoder, max_lateness: &mut Duration) {
-        let surfaces = encoder.surface_counts();
-        let mut stats = self
-            .shared
-            .stats
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        stats.capture = capture.stats();
-        stats.encoder = encoder.stats();
-        stats.pool_textures = capture.pool_textures();
-        stats.encoder_holds = surfaces.outstanding();
-        stats.max_lateness_us = stats
-            .max_lateness_us
-            .max(u64::try_from(max_lateness.as_micros()).unwrap_or(u64::MAX));
-        *max_lateness = Duration::ZERO;
-    }
-}
-
-#[expect(
-    clippy::panic,
-    reason = "fault injection for the diagnostics mode: proves a panic on this thread is caught and recovered from"
-)]
-fn inject_panic() -> ! {
-    panic!("injected panic on the video thread");
 }

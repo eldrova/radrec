@@ -71,9 +71,12 @@ pub struct Outcome {
     pub process_class: Option<SchedulingClass>,
 }
 
+// ohmyrust:allow UNDOCUMENTED_UNSAFE reason="a function pointer type, not an unsafe block; the call through it has its own SAFETY comment"
 type SetClassFn = unsafe extern "system" fn(HANDLE, i32) -> NTSTATUS;
+// ohmyrust:allow UNDOCUMENTED_UNSAFE reason="a function pointer type, not an unsafe block; the call through it has its own SAFETY comment"
 type GetClassFn = unsafe extern "system" fn(HANDLE, *mut i32) -> NTSTATUS;
 /// What `GetProcAddress` returns before the real signature is known.
+// ohmyrust:allow UNDOCUMENTED_UNSAFE reason="a function pointer type, not an unsafe block; it is never called, only converted"
 type RawExport = unsafe extern "system" fn() -> isize;
 
 fn gdi32_export(name: windows::core::PCSTR) -> Option<RawExport> {
@@ -97,14 +100,15 @@ fn raise_process_class() -> Option<SchedulingClass> {
             tracing::warn!("GPU scheduling class: gdi32 does not export the D3DKMT calls");
             return None;
         };
-        // SAFETY: the exports have had these signatures (d3dkmthk.h) since Windows Vista; the
-        // pointers come from `GetProcAddress` on the names they are transmuted for.
-        let (set, get) = unsafe {
-            (
-                std::mem::transmute::<RawExport, SetClassFn>(set),
-                std::mem::transmute::<RawExport, GetClassFn>(get),
-            )
-        };
+        // Rust has no other conversion between function pointer types than `transmute`.
+        // SAFETY: `set` comes from `GetProcAddress` on D3DKMTSetProcessSchedulingPriorityClass,
+        // which has had the signature `SetClassFn` (d3dkmthk.h) since Windows Vista.
+        // ohmyrust:allow TRANSMUTE_USAGE reason="a function pointer from GetProcAddress can only be given its documented signature by transmute"
+        let set = unsafe { std::mem::transmute::<RawExport, SetClassFn>(set) };
+        // SAFETY: `get` comes from `GetProcAddress` on D3DKMTGetProcessSchedulingPriorityClass,
+        // which has had the signature `GetClassFn` (d3dkmthk.h) since Windows Vista.
+        // ohmyrust:allow TRANSMUTE_USAGE reason="a function pointer from GetProcAddress can only be given its documented signature by transmute"
+        let get = unsafe { std::mem::transmute::<RawExport, GetClassFn>(get) };
         // SAFETY: the pseudo-handle is always valid for the calling process.
         let process = unsafe { GetCurrentProcess() };
         for class in [SchedulingClass::High, SchedulingClass::AboveNormal] {
@@ -140,7 +144,8 @@ pub fn apply(graphics: &GraphicsDevice) -> Outcome {
         Ok(dxgi) => {
             // SAFETY: plain COM calls on a live interface.
             let set = unsafe { dxgi.SetGPUThreadPriority(DEVICE_PRIORITY) };
-            // SAFETY: as above.
+            // SAFETY: `dxgi` is a live interface obtained from the device above; the call
+            // takes no pointers.
             let now = unsafe { dxgi.GetGPUThreadPriority() }.ok();
             match set {
                 Ok(()) => tracing::info!(priority = ?now, "GPU thread priority raised"),

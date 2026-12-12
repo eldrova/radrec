@@ -32,6 +32,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
+// SAFETY: only Windows calls this, as the window procedure of the window this example creates,
+// on the thread that created it and with that window's handle.
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     // SAFETY: default handling for a window we own.
     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
@@ -148,7 +150,7 @@ fn fullscreen(raw: RawMode, keys: &str) -> anyhow::Result<()> {
         }
         pump(Duration::from_millis(300));
     }
-    // SAFETY: plain call.
+    // SAFETY: takes no arguments and returns a window handle that is only compared, never used.
     let foreground = unsafe { GetForegroundWindow() } == hwnd;
     println!("probe window in foreground: {foreground}");
     if foreground {
