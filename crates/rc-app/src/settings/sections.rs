@@ -432,7 +432,7 @@ impl SettingsApp {
                     self.status = None;
                 }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    if theme::accent_button(ui, "Open editor", Press::Allowed)
+                    if theme::primary_button(ui, "Open editor", Press::Allowed)
                         .on_hover_text("Trim clips and recordings without re-encoding.")
                         .clicked()
                         && let Err(e) = win::open_editor()

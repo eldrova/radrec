@@ -36,8 +36,6 @@ pub const TEXT_MUTED: Color32 = Color32::from_rgb(0xA1, 0xA1, 0xAA);
 pub const CRIMSON: Color32 = Color32::from_rgb(0xC5, 0x07, 0x1F);
 pub const CRIMSON_HOVER: Color32 = Color32::from_rgb(0xD6, 0x0A, 0x24);
 pub const CRIMSON_PRESSED: Color32 = Color32::from_rgb(0xA8, 0x05, 0x1A);
-/// Hover fill of [`accent_button`]: a dark crimson tint, white text stays above 10:1.
-pub const ACCENT_HOVER: Color32 = Color32::from_rgb(0x3A, 0x0B, 0x13);
 /// The logo's bright face: marks and indicators, never small text on white.
 pub const CRIMSON_BRIGHT: Color32 = Color32::from_rgb(0xFA, 0x1F, 0x2D);
 /// Keyboard focus ring: 5.3:1 on a card.
@@ -369,64 +367,17 @@ pub enum Press {
     Blocked,
 }
 
-/// The one main action of the window. Crimson with white text; plain grey while disabled.
+/// A main action: drawn exactly like a selected preset segment (crimson with white text, the
+/// theme's selection colours) at the size of a plain [`button`]; plain grey while disabled.
 pub fn primary_button(ui: &mut egui::Ui, text: &str, press: Press) -> egui::Response {
     let enabled = press == Press::Allowed;
-    ui.scope(|ui| {
-        if enabled {
-            let w = &mut ui.visuals_mut().widgets;
-            for (visuals, fill) in [
-                (&mut w.inactive, CRIMSON),
-                (&mut w.hovered, CRIMSON_HOVER),
-                (&mut w.active, CRIMSON_PRESSED),
-            ] {
-                visuals.weak_bg_fill = fill;
-                visuals.bg_fill = fill;
-                visuals.fg_stroke = Stroke::new(1.0, ON_CRIMSON);
-                if visuals.bg_stroke.color != FOCUS {
-                    visuals.bg_stroke = Stroke::new(1.0, fill);
-                }
-            }
-        }
-        let text = RichText::new(text).font(semibold(TEXT_BODY));
-        ui.add_enabled(
-            enabled,
-            egui::Button::new(text).min_size(Vec2::new(88.0, 32.0)),
-        )
+    let button = if enabled {
+        egui::Button::selectable(true, text)
+    } else {
+        egui::Button::new(text)
+    };
+    ui.add_enabled(enabled, button.min_size(Vec2::new(88.0, 32.0)))
         .on_hover_cursor(egui::CursorIcon::PointingHand)
-    })
-    .inner
-}
-
-/// A secondary action that still carries the brand: white text on a dark fill inside a bright
-/// crimson outline, the same size as [`primary_button`]. A window has one filled crimson button
-/// (its main action); this one sits beside it without competing.
-pub fn accent_button(ui: &mut egui::Ui, text: &str, press: Press) -> egui::Response {
-    let enabled = press == Press::Allowed;
-    ui.scope(|ui| {
-        if enabled {
-            let w = &mut ui.visuals_mut().widgets;
-            for (visuals, fill) in [
-                (&mut w.inactive, CONTROL),
-                (&mut w.hovered, ACCENT_HOVER),
-                (&mut w.active, CRIMSON_PRESSED),
-            ] {
-                visuals.weak_bg_fill = fill;
-                visuals.bg_fill = fill;
-                visuals.fg_stroke = Stroke::new(1.0, ON_CRIMSON);
-                if visuals.bg_stroke.color != FOCUS {
-                    visuals.bg_stroke = Stroke::new(1.5, CRIMSON_BRIGHT);
-                }
-            }
-        }
-        let text = RichText::new(text).font(semibold(TEXT_BODY));
-        ui.add_enabled(
-            enabled,
-            egui::Button::new(text).min_size(Vec2::new(88.0, 32.0)),
-        )
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-    })
-    .inner
 }
 
 /// A plain button of the same height as [`primary_button`].
