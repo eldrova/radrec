@@ -1,9 +1,11 @@
 //! The one place that decides what a quality level means for the encoder.
 //!
-//! The three levels are placeholders until they are tuned against real gameplay footage; only
-//! the q indexes below differ between them. `tools/quality/rc_quality.py` produces the table
-//! they are chosen from; it encodes with the settings below (its `SHIPPING_FLAGS`), so a change
-//! here must be made there too. Everything else is fixed by measurements made with the encoder
+//! Only the q indexes below differ between the three levels. They were chosen on 2026-12-12 by
+//! the rule in `tools/quality/rc_quality.py` from one 55 s reference of Cyberpunk 2077's built-in
+//! benchmark (2560x1440, ray tracing, FSR 4 Quality), spacing 16/16 between frame types:
+//! High 20.7 Mbit/s, VMAF 96.6 mean / 90.9 1st percentile; Medium 12.5 Mbit/s, 92.3 / 84.2;
+//! Low 8.8 Mbit/s, 88.3 / 78.0. The tool encodes with the settings below (its `SHIPPING_FLAGS`),
+//! so a change here must be made there too. Everything else is fixed by measurements made with the encoder
 //! on the target machine:
 //!
 //! * **Quality preset**: 173 fps unpaced in this mode, almost three times real time. The High
@@ -23,9 +25,9 @@ use crate::config::Quality;
 /// AV1 `base_q_idx` values (1..=255, lower is better) for intra, inter and B frames.
 const fn q_indexes(quality: Quality) -> (u8, u8, u8) {
     match quality {
-        Quality::Low => (104, 120, 136),
-        Quality::Medium => (80, 96, 112),
-        Quality::High => (56, 72, 88),
+        Quality::Low => (128, 144, 160),
+        Quality::Medium => (112, 128, 144),
+        Quality::High => (88, 104, 120),
     }
 }
 
