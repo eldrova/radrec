@@ -3,7 +3,8 @@
 use std::time::{Duration, Instant};
 
 use crate::engine::{
-    AudioCapture, AudioSource, EngineState, ErrorSeverity, Picture, RecordingState, ReplayState,
+    AudioCapture, AudioFallback, AudioSource, EngineState, ErrorSeverity, Picture, RecordingState,
+    ReplayState,
 };
 use crate::paths;
 
@@ -19,11 +20,11 @@ pub const PICTURE_HIDDEN_NOTICE: &str = "Oyunun görüntüsü kaydedilemiyor: oy
      ekranı değil).";
 /// Notification for a clip saved while the picture was missing.
 pub const CLIP_WITHOUT_PICTURE: &str = "Klip kaydedildi, ancak oyunun görüntüsü kaydedilemedi: \
-     klipte donmuş bir görüntü var, ses doğru. Oyunu pencere modunda açın (pencereli tam \
+     klipte donmuş bir görüntü var, ses sorunsuz. Oyunu pencere modunda açın (pencereli tam \
      ekranda değil).";
 /// Notification for a recording that was missing the picture for some of its length.
 pub const RECORDING_WITHOUT_PICTURE: &str = "Kayıt kaydedildi, ancak bir bölümünde oyunun \
-     görüntüsü kaydedilemedi (donmuş görüntü, ses doğru). Oyunu pencere modunda açın \
+     görüntüsü kaydedilemedi (donmuş görüntü, ses sorunsuz). Oyunu pencere modunda açın \
      (pencereli tam ekranda değil).";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,9 +104,13 @@ impl PictureHistory {
             .is_some_and(|since| self.missing_since(since))
     }
 
-    /// The recording's file is finished; forget when it started.
-    pub fn recording_finished(&mut self) {
-        self.recording_since = None;
+    /// A recording's file is finished. If the recording goes on (it continued in a new file),
+    /// the next file starts about now; otherwise forget when it started.
+    pub fn recording_finished(&mut self, recording: RecordingState, now: Instant) {
+        self.recording_since = match recording {
+            RecordingState::Recording => Some(now),
+            RecordingState::Idle => None,
+        };
     }
 }
 
@@ -139,8 +144,19 @@ impl Status {
     pub fn source_line(&self) -> String {
         match (&self.engine.source, self.engine.audio) {
             (_, AudioCapture::Unavailable) => "Ses kaydedilemiyor: yalnızca görüntü".to_owned(),
-            (AudioSource::Game { name }, AudioCapture::SystemFallback(_)) => {
+            (
+                AudioSource::Game { name },
+                AudioCapture::SystemFallback(AudioFallback::CaptureFailed),
+            ) => {
                 format!("Oyun: {name} (sesi ayrılamadı: tüm sistem sesi)")
+            }
+            // The game's audio process ended: almost always the game closing, which the game
+            // detector notices a few seconds later. Not a failure, so not worded as one.
+            (
+                AudioSource::Game { name },
+                AudioCapture::SystemFallback(AudioFallback::ProcessExited),
+            ) => {
+                format!("Oyun: {name} (tüm sistem sesi)")
             }
             (AudioSource::Game { name }, _) => format!("Oyun: {name}"),
             (AudioSource::Desktop, _) => "Oyun yok: tüm sistem sesi".to_owned(),
@@ -186,7 +202,6 @@ pub fn duration_text(seconds: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::AudioFallback;
 
     fn status() -> Status {
         Status {
@@ -313,8 +328,59 @@ mod tests {
         assert!(h.missing_in_recording());
         h.update(&back, &seen, s(90));
         assert!(h.missing_in_recording());
-        h.recording_finished();
+        h.recording_finished(RecordingState::Idle, s(91));
         assert!(!h.missing_in_recording());
+    }
+
+    #[test]
+    fn a_recording_that_goes_on_in_a_new_file_is_still_watched() {
+        let t0 = Instant::now();
+        let s = |n: u64| t0 + Duration::from_secs(n);
+        let state = |recording, picture| EngineState {
+            source: AudioSource::Game {
+                name: "a.exe".into(),
+            },
+            recording,
+            picture,
+            ..EngineState::initial()
+        };
+        let mut h = PictureHistory::default();
+        let idle = state(RecordingState::Idle, Picture::Seen);
+        let seen = state(RecordingState::Recording, Picture::Seen);
+        let hidden = state(RecordingState::Recording, Picture::GameHidden);
+        h.update(&idle, &seen, s(0));
+        // The first file is finished while the recording goes on in a second one.
+        h.recording_finished(RecordingState::Recording, s(100));
+        assert!(!h.missing_in_recording());
+        h.update(&seen, &hidden, s(120));
+        h.update(&hidden, &seen, s(130));
+        assert!(
+            h.missing_in_recording(),
+            "the second file lacks the picture"
+        );
+        h.recording_finished(RecordingState::Recording, s(200));
+        assert!(!h.missing_in_recording(), "the third file does not");
+    }
+
+    #[test]
+    fn a_game_whose_process_ended_is_not_reported_as_a_failure() {
+        let mut s = status();
+        s.engine.source = AudioSource::Game {
+            name: "Cyberpunk 2077".into(),
+        };
+        s.engine.audio = AudioCapture::SystemFallback(AudioFallback::ProcessExited);
+        assert_eq!(s.source_line(), "Oyun: Cyberpunk 2077 (tüm sistem sesi)");
+        assert!(!s.tooltip().contains("ayrılamadı"));
+        assert_eq!(s.tray_state(), TrayState::Running);
+        assert_eq!(s.problem_line(), None);
+        assert!(s.tooltip().chars().count() < 128);
+        // A real failure keeps saying so.
+        s.engine.audio = AudioCapture::SystemFallback(AudioFallback::CaptureFailed);
+        assert_eq!(
+            s.source_line(),
+            "Oyun: Cyberpunk 2077 (sesi ayrılamadı: tüm sistem sesi)"
+        );
+        assert!(s.tooltip().chars().count() < 128);
     }
 
     #[test]

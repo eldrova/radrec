@@ -163,7 +163,9 @@ impl App {
                         self.tray
                             .notify(paths::PRODUCT_NAME, RECORDING_WITHOUT_PICTURE);
                     }
-                    self.status.picture.recording_finished();
+                    self.status
+                        .picture
+                        .recording_finished(self.status.engine.recording, Instant::now());
                     self.clear_operation_error();
                 }
                 EngineEvent::Error { message, severity } => {
@@ -328,7 +330,7 @@ impl App {
         if let Some(child) = self.settings_child.as_mut()
             && matches!(child.try_wait(), Ok(None))
         {
-            if !ipc::focus_process_window(child.id()) {
+            if !ipc::focus_settings_window_of(child.id()) {
                 tracing::warn!("settings process running but its window was not found");
             }
             return;
@@ -349,6 +351,24 @@ impl App {
                 self.tray
                     .notify(paths::PRODUCT_NAME, "Ayarlar penceresi açılamadı.");
             }
+        }
+    }
+
+    /// The application is quitting: asks the settings window it opened, if still open, to
+    /// close as its close button does. Without changes it closes; with unsaved changes it asks
+    /// the user (save, discard or keep editing) instead of losing them. Does not wait.
+    pub fn close_settings(&mut self) {
+        let Some(child) = self.settings_child.as_mut() else {
+            return;
+        };
+        if !matches!(child.try_wait(), Ok(None)) {
+            return;
+        }
+        let pid = child.id();
+        if ipc::close_settings_window_of(pid) {
+            tracing::info!(pid, "asked the settings window to close");
+        } else {
+            tracing::warn!(pid, "settings process running but its window was not found");
         }
     }
 }

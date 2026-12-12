@@ -581,15 +581,31 @@ impl SettingsApp {
         ui.add_space(2.0);
     }
 
-    fn close_guard(&mut self, ctx: &egui::Context) {
-        if ctx.input(|i| i.viewport().close_requested()) {
-            if self.changed() && !self.allow_close {
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                self.confirm_close = true;
-            } else {
-                self.end_capture();
-            }
+    /// A close request (the close button, or the application quitting): with unsaved changes it
+    /// is held back and the user is asked. Runs in [`eframe::App::logic`], which also runs while
+    /// the window is minimised (then no `ui` pass runs, and a close request handled only there
+    /// would close the window and lose the changes without asking).
+    fn on_close_request(&mut self, ctx: &egui::Context) {
+        if !ctx.input(|i| i.viewport().close_requested()) {
+            return;
         }
+        if self.changed() && !self.allow_close {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            if !self.confirm_close {
+                tracing::info!("close requested with unsaved changes; asking");
+                self.confirm_close = true;
+            }
+            if ctx.input(|i| i.viewport().minimized) == Some(true) {
+                // The question is shown in the window, so it must be seen.
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            }
+        } else {
+            self.end_capture();
+        }
+    }
+
+    /// The question about unsaved changes, while it is open.
+    fn close_question(&mut self, ctx: &egui::Context) {
         if !self.confirm_close {
             return;
         }
@@ -630,6 +646,10 @@ impl SettingsApp {
 }
 
 impl eframe::App for SettingsApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.on_close_request(ctx);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         if !self.capture_ready {
@@ -637,7 +657,7 @@ impl eframe::App for SettingsApp {
             self.capture_ready = win::own_window().is_some_and(capture::install);
         }
         self.handle_capture(&ctx);
-        self.close_guard(&ctx);
+        self.close_question(&ctx);
 
         egui::Panel::bottom("bottom").show(ui, |ui| self.bottom_bar(ui));
         egui::CentralPanel::default().show(ui, |ui| {
@@ -678,6 +698,47 @@ mod tests {
 
     fn defaults() -> Config {
         Config::with_defaults(PathBuf::from(r"C:\Videos\RC"))
+    }
+
+    /// Runs the logic pass eframe runs for a minimised window (no `ui` pass), with a close
+    /// request, and returns the commands for the window.
+    fn close_while_minimised(a: &mut SettingsApp) -> Vec<egui::ViewportCommand> {
+        let ctx = egui::Context::default();
+        let mut input = egui::RawInput::default();
+        input.viewports.insert(
+            egui::ViewportId::ROOT,
+            egui::ViewportInfo {
+                events: vec![egui::ViewportEvent::Close],
+                minimized: Some(true),
+                ..Default::default()
+            },
+        );
+        let output = ctx.run_logic(&input, |ctx| a.on_close_request(ctx));
+        output
+            .viewport_commands
+            .get(&egui::ViewportId::ROOT)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn closing_with_unsaved_changes_asks_even_while_minimised() {
+        let outcome = || config::LoadOutcome {
+            config: defaults(),
+            issues: Vec::new(),
+            backup: None,
+        };
+        let mut a = app(outcome());
+        a.draft.replay_seconds = 30;
+        let commands = close_while_minimised(&mut a);
+        assert!(commands.contains(&egui::ViewportCommand::CancelClose));
+        assert!(commands.contains(&egui::ViewportCommand::Minimized(false)));
+        assert!(a.confirm_close);
+
+        // Without changes the window just closes.
+        let mut a = app(outcome());
+        assert!(close_while_minimised(&mut a).is_empty());
+        assert!(!a.confirm_close);
     }
 
     #[test]

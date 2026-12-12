@@ -145,6 +145,17 @@ struct Counts {
     whole: u64,
 }
 
+/// The GPU counters of the watched game.
+#[derive(Debug)]
+enum Meter {
+    /// Not open: not needed right now.
+    Closed,
+    Open(GpuMeter),
+    /// Opening failed for this game; not tried again until another game is watched (a retry
+    /// every second would only repeat the failure and its warning).
+    Unavailable,
+}
+
 /// Watches whether the detected game's picture reaches the capture.
 #[derive(Debug)]
 pub struct Sight {
@@ -152,7 +163,7 @@ pub struct Sight {
     judge: Judge,
     /// The game being watched.
     pid: Option<u32>,
-    gpu: Option<GpuMeter>,
+    gpu: Meter,
     last: Option<Counts>,
     next_look: Instant,
 }
@@ -164,7 +175,7 @@ impl Default for Sight {
             started: now,
             judge: Judge::default(),
             pid: None,
-            gpu: None,
+            gpu: Meter::Closed,
             last: None,
             next_look: now,
         }
@@ -197,7 +208,7 @@ impl Sight {
                 tracing::info!("the game the warning was about is gone; warning cleared");
             }
             self.judge = Judge::default();
-            self.gpu = None;
+            self.gpu = Meter::Closed;
             self.last = None;
             self.pid = pid;
             // The capture starts counting with the next frame; give it a moment.
@@ -277,9 +288,10 @@ impl Sight {
         } else {
             tracing::debug!(?look, ?front, walk_us, "sight");
         }
-        if self.judge.picture() == Picture::Seen && !in_front {
+        if self.judge.picture() == Picture::Seen && !in_front && matches!(self.gpu, Meter::Open(_))
+        {
             // The counters are not needed until the game is in front again.
-            self.gpu = None;
+            self.gpu = Meter::Closed;
         }
         after
     }
@@ -287,10 +299,12 @@ impl Sight {
     /// The game process's 3D engine use since the previous call, or `None` when this call only
     /// started the measurement (or the counters are unavailable).
     fn gpu_use(&mut self, pid: u32) -> Option<f64> {
-        if self.gpu.is_none() {
-            self.gpu = GpuMeter::open(pid);
+        if matches!(self.gpu, Meter::Closed) {
+            self.gpu = GpuMeter::open(pid).map_or(Meter::Unavailable, Meter::Open);
         }
-        let meter = self.gpu.as_mut()?;
+        let Meter::Open(meter) = &mut self.gpu else {
+            return None;
+        };
         let started = Instant::now();
         let use_percent = meter.sample();
         tracing::debug!(

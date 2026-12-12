@@ -386,9 +386,14 @@ pub fn run(exe: PathBuf) -> anyhow::Result<()> {
         }
     }
 
+    let mut app = APP.with(Queue::take);
+    // First, so that the settings window closes while the engine finishes its files.
+    if let Some(app) = app.as_mut() {
+        app.close_settings();
+    }
     shutdown_engine();
     // Removes the tray icon and unregisters the hotkeys.
-    drop(APP.with(Queue::take));
+    drop(app);
     // SAFETY: our own window, destroyed once after everything using it is gone.
     let _ = unsafe { DestroyWindow(hwnd) };
     tracing::info!("background exit");

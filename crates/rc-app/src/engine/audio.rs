@@ -31,7 +31,7 @@ use std::sync::mpsc::SyncSender;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rc_audio::{AudioFault, AudioPipeline, AudioStats, AudioStatus, PipelineOptions};
+use rc_audio::{AudioFault, AudioPipeline, AudioStats, AudioStatus, Fallback, PipelineOptions};
 use rc_capture::qpc_ticks;
 use rc_core::AUDIO_SAMPLE_RATE;
 
@@ -309,6 +309,12 @@ impl AudioStage {
             let status = running.pipeline.status();
             if self.last_status != Some(status) {
                 match status.fallback {
+                    // The game's process ended (it is closing): expected, not a problem.
+                    Some(fallback @ Fallback::GameExited { .. }) => tracing::info!(
+                        ?status,
+                        ?fallback,
+                        "audio: the game's process ended; recording system audio"
+                    ),
                     Some(fallback) => tracing::warn!(
                         ?status,
                         ?fallback,

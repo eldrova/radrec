@@ -11,11 +11,10 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, EnumWindows, FindWindowW, GetWindowThreadProcessId, IsIconic,
-    IsWindowVisible, PostMessageW, RegisterWindowMessageW, SW_RESTORE, SetForegroundWindow,
-    ShowWindow,
+    AllowSetForegroundWindow, FindWindowExW, FindWindowW, GetWindowThreadProcessId, IsIconic,
+    PostMessageW, RegisterWindowMessageW, SW_RESTORE, SetForegroundWindow, ShowWindow, WM_CLOSE,
 };
-use windows::core::{BOOL, HSTRING, PCWSTR, w};
+use windows::core::{HSTRING, PCWSTR, w};
 
 /// Window class of the background process's hidden top-level window.
 pub const BACKGROUND_CLASS: PCWSTR = w!("RecordAndClip.Background");
@@ -120,27 +119,27 @@ pub fn send(command: Command) -> anyhow::Result<Delivery> {
     Ok(Delivery::Sent)
 }
 
-struct FindByPid {
-    pid: u32,
-    found: Option<HWND>,
-}
-
-// SAFETY: only passed to EnumWindows by `focus_process_window`, which calls it synchronously with
-// a top-level window handle and the `lparam` given there.
-unsafe extern "system" fn find_by_pid(hwnd: HWND, lparam: LPARAM) -> BOOL {
-    // SAFETY: `lparam` is the address of the `FindByPid` owned by `focus_process_window`, which
-    // outlives the synchronous EnumWindows call that invokes this callback.
-    let search = unsafe { &mut *(lparam.0 as *mut FindByPid) };
-    let mut pid = 0u32;
-    // SAFETY: `hwnd` is supplied by EnumWindows; `pid` is a live local the call writes to.
-    unsafe { GetWindowThreadProcessId(hwnd, Some(&raw mut pid)) };
-    // SAFETY: `hwnd` is supplied by EnumWindows; the call only reads the window's state.
-    let visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
-    if pid == search.pid && visible {
-        search.found = Some(hwnd);
-        return false.into();
+/// The settings window of process `pid`, found by its title and checked against the process.
+/// (The process's first visible top-level window is not necessarily it: the toolkit keeps a
+/// visible 16x16 helper window, which can come first in the z-order.)
+pub fn settings_window_of(pid: u32) -> Option<HWND> {
+    let title = HSTRING::from(SETTINGS_TITLE);
+    let mut after = None;
+    // Bounded: only windows with exactly this title are visited.
+    for _ in 0..16 {
+        // SAFETY: `after` is None or a window handle FindWindowExW returned; the title is a
+        // NUL-terminated HSTRING that outlives the call and a null class matches any class.
+        let hwnd = unsafe { FindWindowExW(None, after, PCWSTR::null(), &title) }.ok()?;
+        let mut owner = 0u32;
+        // SAFETY: `hwnd` was just returned by FindWindowExW and `owner` is a live local the
+        // call writes to; a window that vanished meanwhile leaves it at 0.
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&raw mut owner)) };
+        if owner == pid {
+            return Some(hwnd);
+        }
+        after = Some(hwnd);
     }
-    true.into()
+    None
 }
 
 /// Brings a window to the front, restoring it if minimised.
@@ -154,12 +153,22 @@ pub fn focus_window(hwnd: HWND) {
     }
 }
 
-/// Focuses the first visible top-level window of process `pid`. Returns whether one was found.
-pub fn focus_process_window(pid: u32) -> bool {
-    let mut search = FindByPid { pid, found: None };
-    // SAFETY: the callback only dereferences `search`, which lives until EnumWindows returns.
-    let _ = unsafe { EnumWindows(Some(find_by_pid), LPARAM(&raw mut search as isize)) };
-    search.found.inspect(|&h| focus_window(h)).is_some()
+/// Focuses the settings window of process `pid`. Returns whether it was found.
+pub fn focus_settings_window_of(pid: u32) -> bool {
+    settings_window_of(pid)
+        .inspect(|&h| focus_window(h))
+        .is_some()
+}
+
+/// Asks the settings window of process `pid` to close, as its close button does (unsaved
+/// changes still bring up its question). Does not wait. Returns whether it was found.
+pub fn close_settings_window_of(pid: u32) -> bool {
+    let Some(hwnd) = settings_window_of(pid) else {
+        return false;
+    };
+    // SAFETY: posting a message without pointers to a window of another process is allowed; a
+    // window that closed meanwhile only makes the call fail.
+    unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) }.is_ok()
 }
 
 /// Focuses the open settings window, if any. Returns whether one was found.
