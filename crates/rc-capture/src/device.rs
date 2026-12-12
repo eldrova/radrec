@@ -161,6 +161,13 @@ pub(crate) fn target_monitor() -> HMONITOR {
     primary_monitor()
 }
 
+/// The monitor capture records, as [`target_monitor`] decides it, for
+/// callers that need to know where on the desktop the captured picture is.
+#[must_use]
+pub fn captured_monitor() -> HMONITOR {
+    target_monitor()
+}
+
 /// The primary monitor: the one whose top-left corner is the desktop origin.
 fn primary_monitor() -> HMONITOR {
     // SAFETY: no pointers are passed; with MONITOR_DEFAULTTOPRIMARY the call

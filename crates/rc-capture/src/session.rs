@@ -7,7 +7,8 @@ use std::time::Duration;
 use windows::Foundation::{TimeSpan, TypedEventHandler};
 use windows::Graphics::Capture::{
     Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureAccess,
-    GraphicsCaptureAccessKind, GraphicsCaptureItem, GraphicsCaptureSession,
+    GraphicsCaptureAccessKind, GraphicsCaptureDirtyRegionMode, GraphicsCaptureItem,
+    GraphicsCaptureSession,
 };
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
@@ -135,6 +136,11 @@ impl Session {
         if let Err(error) = session.SetMinUpdateInterval(interval) {
             tracing::warn!(%error, "MinUpdateInterval could not be set");
         }
+        // The default, stated so that `changed_most` can rely on it: frames
+        // carry the whole picture and only report which part changed.
+        if let Err(error) = session.SetDirtyRegionMode(GraphicsCaptureDirtyRegionMode::ReportOnly) {
+            tracing::warn!(%error, "DirtyRegionMode could not be set");
+        }
 
         let closed = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&closed);
@@ -241,6 +247,22 @@ impl Session {
             self.last_frame_at = now;
         }
         Ok((newest, taken))
+    }
+
+    /// Whether `frame` changed at least half of the picture: the summed area
+    /// of its dirty rectangles (they do not overlap) against the pool's
+    /// size. A frame whose rectangles cannot be read counts as changed, so
+    /// a failure here can never make a picture look stuck.
+    pub(crate) fn changed_most(&self, frame: &Direct3D11CaptureFrame) -> bool {
+        let Ok(regions) = frame.DirtyRegions() else {
+            return true;
+        };
+        let mut changed = 0_i64;
+        for rect in regions {
+            changed += i64::from(rect.Width.max(0)) * i64::from(rect.Height.max(0));
+        }
+        let whole = i64::from(self.size.Width.max(1)) * i64::from(self.size.Height.max(1));
+        changed.saturating_mul(2) >= whole
     }
 
     /// True when the captured content no longer has the size of the pool's

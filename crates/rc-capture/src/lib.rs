@@ -77,10 +77,10 @@ mod session;
 
 pub use capture::{
     Border, CaptureConfig, CursorCapture, Fault, FirstSlot, Frame, GpuTiming, MonitorCapture,
-    PacingThread, SlotInfo, Stats, Tuning,
+    PacingThread, SlotInfo, Stats, Tuning, UpdateWatch,
 };
 pub use clock::{epoch_now, qpc_ticks};
-pub use device::{GraphicsDevice, MONITOR_OVERRIDE};
+pub use device::{GraphicsDevice, MONITOR_OVERRIDE, captured_monitor};
 pub use pool::SharedTexture;
 pub use readback::{Nv12Image, read_nv12};
 

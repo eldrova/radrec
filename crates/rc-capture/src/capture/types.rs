@@ -16,6 +16,16 @@ pub enum CursorCapture {
     Hidden,
 }
 
+/// Whether the capture looks at which part of the picture each captured
+/// frame changed (see [`Stats::whole_updates`]). `Off` costs nothing; `On`
+/// asks Windows for one short list of rectangles per captured frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UpdateWatch {
+    #[default]
+    Off,
+    On,
+}
+
 /// Whether Windows draws its yellow capture border around the monitor.
 /// `Shown` exists only so a test can prove that `Hidden` hides it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -227,6 +237,14 @@ pub struct Stats {
     /// The frame goes back in a later slot; until then nothing new can be
     /// captured.
     pub release_deferred: u64,
+    /// Slots, while [`UpdateWatch::On`], whose newest captured frame changed
+    /// at least half of the picture (or whose changed area Windows did not
+    /// report). A window that presents over the whole monitor causes one
+    /// per frame it presents, even when its picture stands still; the
+    /// cursor, a tooltip or a clock cause none. A full-screen window that
+    /// renders but causes none is being shown by the display without
+    /// passing through the compositor, which is what capture records.
+    pub whole_updates: u64,
 }
 
 /// Failures the probe can inject to exercise the recovery paths.

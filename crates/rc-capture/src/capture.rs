@@ -19,7 +19,7 @@ mod types;
 
 pub use types::{
     Border, CaptureConfig, CursorCapture, Fault, FirstSlot, Frame, GpuTiming, PacingThread,
-    SlotInfo, Stats, Tuning,
+    SlotInfo, Stats, Tuning, UpdateWatch,
 };
 
 /// Captures the primary monitor as a constant-rate stream of NV12 textures.
@@ -41,6 +41,8 @@ pub struct MonitorCapture {
     /// How long a session may deliver nothing before it is replaced.
     silence_limit: i64,
     pending_fault: Option<Fault>,
+    /// Whether whole-picture updates are counted.
+    watch: UpdateWatch,
     stats: Stats,
     last_slot: SlotInfo,
 }
@@ -133,6 +135,7 @@ impl MonitorCapture {
             health_at: 0,
             silence_limit: SILENCE_LIMIT_TICKS,
             pending_fault: None,
+            watch: UpdateWatch::Off,
             stats: Stats::default(),
             last_slot: SlotInfo::default(),
         };
@@ -275,6 +278,12 @@ impl MonitorCapture {
         self.gpu.pool.len()
     }
 
+    /// Starts or stops counting [`Stats::whole_updates`]. Cheap to call on
+    /// every slot; survives session restarts and [`Self::replace_device`].
+    pub fn watch_updates(&mut self, watch: UpdateWatch) {
+        self.watch = watch;
+    }
+
     /// Makes the next slot behave as if the given failure had happened.
     /// For the probe and tests.
     #[doc(hidden)]
@@ -365,7 +374,8 @@ impl MonitorCapture {
             Err(Error::UnexpectedTexture("injected session failure"))
         } else if work == SlotWork::Capture {
             self.pacer.captured(now);
-            self.gpu.capture_newest(now, info, &mut self.stats)
+            self.gpu
+                .capture_newest(now, info, self.watch, &mut self.stats)
         } else {
             // Not looking for a picture, but a frame the GPU has finished
             // with since the last slot can still go back to the compositor.
@@ -560,6 +570,7 @@ impl Gpu {
         &mut self,
         now: i64,
         info: &mut SlotInfo,
+        watch: UpdateWatch,
         stats: &mut Stats,
     ) -> Result<(), Error> {
         self.release_finished();
@@ -573,6 +584,9 @@ impl Gpu {
             return Ok(());
         };
         stats.source_superseded += u64::from(arrivals - 1);
+        if watch == UpdateWatch::On && session.changed_most(&frame) {
+            stats.whole_updates += 1;
+        }
         let result = Self::convert_frame(
             &self.graphics,
             session,
