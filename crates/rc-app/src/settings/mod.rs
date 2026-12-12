@@ -353,13 +353,14 @@ impl eframe::App for SettingsApp {
         self.close_question(&ctx);
 
         let margin = egui::Margin::symmetric(16, 0);
+        // A fixed-height bar whose buttons sit exactly in its middle. Only the panel's own
+        // separator draws the top edge: a frame stroke would add a second line there and draw
+        // the window's sides and bottom as well.
         egui::Panel::bottom("bottom")
-            .frame(
-                egui::Frame::new()
-                    .fill(theme::BG)
-                    .stroke(egui::Stroke::new(1.0, theme::BORDER))
-                    .inner_margin(margin),
-            )
+            .resizable(false)
+            .exact_size(theme::ACTION_BAR_HEIGHT)
+            .show_separator_line(true)
+            .frame(egui::Frame::new().fill(theme::BG).inner_margin(margin))
             .show(ui, |ui| self.bottom_bar(ui));
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin {

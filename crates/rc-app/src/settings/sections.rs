@@ -406,8 +406,7 @@ impl SettingsApp {
     }
 
     pub(super) fn bottom_bar(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(10.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_centered(|ui| {
             let changed = self.changed();
             let can_save = self.can_save();
             let save = if can_save {
@@ -433,7 +432,7 @@ impl SettingsApp {
                     self.status = None;
                 }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    if theme::primary_button(ui, "Open editor", Press::Allowed)
+                    if theme::accent_button(ui, "Open editor", Press::Allowed)
                         .on_hover_text("Trim clips and recordings without re-encoding.")
                         .clicked()
                         && let Err(e) = win::open_editor()
@@ -455,7 +454,6 @@ impl SettingsApp {
                 });
             });
         });
-        ui.add_space(10.0);
     }
 }
 
