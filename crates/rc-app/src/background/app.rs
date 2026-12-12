@@ -243,7 +243,8 @@ impl App {
         match id {
             menu::SAVE_CLIP => Self::perform(Action::SaveClip),
             menu::TOGGLE_RECORDING => Self::perform(Action::ToggleRecording),
-            menu::EDIT_LAST_CLIP => self.open_editor(),
+            menu::OPEN_EDITOR => self.open_editor(EditorStart::Empty),
+            menu::EDIT_LAST_CLIP => self.open_editor(EditorStart::LatestClip),
             menu::OPEN_FOLDER => self.open_output_folder(),
             menu::SETTINGS => self.open_settings(),
             menu::QUIT => {
@@ -359,15 +360,15 @@ impl App {
         }
     }
 
-    /// Starts an editor process on the newest clip. It finds the clip itself (the folder walk
-    /// stays off this thread), runs on its own and is not tracked: several may be open, and
-    /// quitting the recorder leaves them open.
-    fn open_editor(&mut self) {
+    /// Starts an editor process, empty or on the newest clip. It finds the clip itself (the
+    /// folder walk stays off this thread), runs on its own and is not tracked: several may be
+    /// open, and quitting the recorder leaves them open.
+    fn open_editor(&mut self, start: EditorStart) {
         // SAFETY: AllowSetForegroundWindow takes only a process id (here "any"); it passes our
         // foreground right, if we have it, to the process started below.
         let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
         match std::process::Command::new(&self.exe)
-            .args(["--edit", "--latest-clip"])
+            .args(start.args())
             .spawn()
         {
             Ok(child) => tracing::info!(pid = child.id(), "editor process started"),
@@ -405,6 +406,24 @@ fn loword_signed(v: usize) -> i16 {
 
 fn hiword_signed(v: usize) -> i16 {
     loword_signed(v >> 16)
+}
+
+/// What a new editor window opens with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditorStart {
+    /// No file: the editor shows its Open button.
+    Empty,
+    /// The newest clip in the output folder.
+    LatestClip,
+}
+
+impl EditorStart {
+    fn args(self) -> &'static [&'static str] {
+        match self {
+            Self::Empty => &["--edit"],
+            Self::LatestClip => &["--edit", "--latest-clip"],
+        }
+    }
 }
 
 #[cfg(test)]

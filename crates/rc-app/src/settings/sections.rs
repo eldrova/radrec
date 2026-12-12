@@ -433,6 +433,14 @@ impl SettingsApp {
                     self.status = None;
                 }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    if theme::button(ui, "Open clip editor", Press::Allowed)
+                        .on_hover_text("Trim clips and recordings without re-encoding.")
+                        .clicked()
+                        && let Err(e) = win::open_editor()
+                    {
+                        self.status =
+                            Some((format!("The editor could not be opened: {e}"), Tone::Bad));
+                    }
                     if let Some((text, tone)) = self
                         .status
                         .as_ref()

@@ -1,6 +1,9 @@
-//! Win32 helpers for the settings process: its own window handle, the folder picker and the
-//! hotkey availability probe.
-#![expect(unsafe_code, reason = "COM file dialog and RegisterHotKey FFI")]
+//! Win32 helpers for the settings process: its own window handle, the folder picker, the
+//! hotkey availability probe and starting the editor.
+#![expect(
+    unsafe_code,
+    reason = "COM file dialog, RegisterHotKey and AllowSetForegroundWindow FFI"
+)]
 
 use std::path::{Path, PathBuf};
 
@@ -15,6 +18,7 @@ use windows::Win32::UI::Shell::{
     FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, IShellItem,
     SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
 };
+use windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
 use windows::core::HSTRING;
 
 use crate::hotkey::Hotkey;
@@ -26,6 +30,18 @@ pub fn own_window() -> Option<HWND> {
     // By title and checked against this process: a window with our title that belongs to
     // another process is not ours to touch.
     ipc::settings_window_of(ipc::current_pid())
+}
+
+/// Starts an empty RadREC Editor in its own process (it shows its Open button). The editor
+/// runs on its own: closing the settings window leaves it open.
+pub fn open_editor() -> anyhow::Result<()> {
+    let exe = std::env::current_exe()?;
+    // SAFETY: AllowSetForegroundWindow takes only a process id (here "any", u32::MAX); it passes
+    // our foreground right to the editor started below so its window comes to the front.
+    let _ = unsafe { AllowSetForegroundWindow(u32::MAX) };
+    let child = std::process::Command::new(exe).arg("--edit").spawn()?;
+    tracing::info!(pid = child.id(), "editor process started from settings");
+    Ok(())
 }
 
 /// Shows the system folder picker. `Ok(None)` if the user cancelled.

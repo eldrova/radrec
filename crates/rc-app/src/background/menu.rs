@@ -15,6 +15,7 @@ pub const OPEN_FOLDER: usize = 3;
 pub const SETTINGS: usize = 4;
 pub const QUIT: usize = 5;
 pub const EDIT_LAST_CLIP: usize = 6;
+pub const OPEN_EDITOR: usize = 7;
 
 /// The texts that depend on the current state.
 #[derive(Debug)]
@@ -68,7 +69,13 @@ fn fill_and_track(
             &HSTRING::from(model.toggle_recording.as_str()),
         )?;
         AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null())?;
-        AppendMenuW(menu, MF_STRING, EDIT_LAST_CLIP, w!("Edit last clip…"))?;
+        AppendMenuW(menu, MF_STRING, OPEN_EDITOR, w!("Open RadREC Editor"))?;
+        AppendMenuW(
+            menu,
+            MF_STRING,
+            EDIT_LAST_CLIP,
+            w!("Edit last clip on RadREC Editor"),
+        )?;
         AppendMenuW(menu, MF_STRING, OPEN_FOLDER, w!("Open output folder"))?;
         AppendMenuW(menu, MF_STRING, SETTINGS, w!("Settings…"))?;
         AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null())?;
