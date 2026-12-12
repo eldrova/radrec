@@ -29,7 +29,7 @@ use crate::ipc;
 pub fn own_window() -> Option<HWND> {
     // By title and checked against this process: a window with our title that belongs to
     // another process is not ours to touch.
-    ipc::settings_window_of(ipc::current_pid())
+    ipc::settings_window_of(std::process::id())
 }
 
 /// Starts an empty RadREC Editor in its own process (it shows its Open button). The editor

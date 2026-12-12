@@ -131,7 +131,7 @@ pub(crate) fn create_nv12_texture(
             Quality: 0,
         },
         Usage: D3D11_USAGE_DEFAULT,
-        BindFlags: u32::try_from(D3D11_BIND_SHADER_RESOURCE.0).unwrap_or(0),
+        BindFlags: D3D11_BIND_SHADER_RESOURCE.0.cast_unsigned(),
         CPUAccessFlags: 0,
         MiscFlags: 0,
     };

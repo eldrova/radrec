@@ -59,21 +59,6 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Open {
     }
 }
 
-/// `RC_EDITOR_AT=X,Y` (only in a `diagnostics` build) puts the window's top-left corner there
-/// and shows it without taking the focus, for tests on the second monitor.
-fn test_position() -> Option<[f32; 2]> {
-    #[cfg(feature = "diagnostics")]
-    {
-        let text = std::env::var("RC_EDITOR_AT").ok()?;
-        let (x, y) = text.split_once(',')?;
-        Some([x.trim().parse().ok()?, y.trim().parse().ok()?])
-    }
-    #[cfg(not(feature = "diagnostics"))]
-    {
-        None
-    }
-}
-
 /// Sound starts on; `RC_EDITOR_MUTED=1` (only in a `diagnostics` build) starts muted, for tests
 /// that must not make noise.
 fn initial_sound() -> Sound {
@@ -101,27 +86,12 @@ pub fn run(open: Open) -> anyhow::Result<()> {
         Open::LatestClip => win::newest_video(&output.join("Clips")),
     };
     tracing::info!(file = ?file, "editor starting");
-    let icon = egui::IconData {
-        rgba: crate::settings::WINDOW_ICON.to_vec(),
-        width: 64,
-        height: 64,
-    };
-    let mut viewport = egui::ViewportBuilder::default()
+    let viewport = egui::ViewportBuilder::default()
         .with_title(window_title(file.as_deref()))
         .with_inner_size([1180.0, 840.0])
         .with_min_inner_size([820.0, 600.0])
-        .with_drag_and_drop(true)
-        .with_icon(icon);
-    let at = test_position();
-    if let Some(at) = at {
-        viewport = viewport.with_position(at).with_active(false);
-    }
-    let options = eframe::NativeOptions {
-        viewport,
-        renderer: eframe::Renderer::Glow,
-        centered: at.is_none(),
-        ..Default::default()
-    };
+        .with_drag_and_drop(true);
+    let options = crate::settings::native_options(viewport, "RC_EDITOR_AT");
     eframe::run_native(
         "RadREC.Editor",
         options,
@@ -251,6 +221,16 @@ impl Session {
         self.media.play(from, self.sel.last);
     }
 
+    /// Back to the start of the selection; a playing video plays on from there.
+    fn restart(&mut self) {
+        if self.media.is_playing() {
+            self.playhead = self.sel.first;
+            self.media.play(self.sel.first, self.sel.last);
+        } else {
+            self.seek(self.sel.first);
+        }
+    }
+
     fn grip_moved(&mut self, grip: Grip) {
         let frame = match grip {
             Grip::Start => self.sel.first,
@@ -303,6 +283,8 @@ struct EditorApp {
     output_folder: PathBuf,
     doc: Doc,
     save: SaveState,
+    /// The newest file saved in this window, for Ctrl+O.
+    last_saved: Option<PathBuf>,
     /// Status line in the action bar.
     status: Option<(String, Tone)>,
     sound: Sound,
@@ -319,6 +301,7 @@ impl EditorApp {
             output_folder,
             doc: Doc::Empty,
             save: SaveState::Idle,
+            last_saved: None,
             status: None,
             sound: initial_sound(),
             close_after_save: false,
@@ -426,6 +409,7 @@ impl EditorApp {
         match outcome {
             Outcome::Saved(summary) => {
                 self.status = Some((saved_text(&name, &summary), Tone::Good));
+                self.last_saved = Some(target.clone());
                 self.save = SaveState::Saved { path: target };
             }
             Outcome::Cancelled => {
@@ -486,6 +470,22 @@ impl EditorApp {
         }
     }
 
+    fn open_latest(&mut self, ctx: &egui::Context) {
+        match win::newest_video(&self.output_folder.join("Clips")) {
+            Some(path) => self.open(ctx, path),
+            None => self.status = Some(("There are no clips yet.".to_owned(), Tone::Warn)),
+        }
+    }
+
+    /// Opens the last saved file in the default media player.
+    fn play_saved(&mut self) {
+        let Some(path) = self.last_saved.as_deref().filter(|p| p.exists()) else {
+            self.status = Some(("There is no saved file to play yet.".to_owned(), Tone::Warn));
+            return;
+        };
+        win::open_in_player(path);
+    }
+
     /// Files dropped on the window: the first .mp4 is opened.
     fn take_dropped(&mut self, ctx: &egui::Context) {
         let dropped: Vec<PathBuf> = ctx.input(|i| {
@@ -508,7 +508,7 @@ impl EditorApp {
         }
     }
 
-    /// Space, arrows, Home and End; Ctrl+S saves, Escape cancels a save.
+    /// The keys listed in [`view::SHORTCUTS`].
     fn keyboard(&mut self, ctx: &egui::Context) {
         if let SaveState::Running(saving) = &self.save {
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
@@ -516,14 +516,35 @@ impl EditorApp {
             }
             return;
         }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S)) {
+        let ctrl = |key: egui::Key| ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, key));
+        if ctrl(egui::Key::S) {
             self.start_save(ctx);
+            return;
+        }
+        if ctrl(egui::Key::L) {
+            self.open_latest(ctx);
+            return;
+        }
+        if ctrl(egui::Key::O) {
+            self.play_saved();
             return;
         }
         let Doc::Ready(s) = &mut self.doc else { return };
         let pressed = |key: egui::Key| ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key));
         if pressed(egui::Key::Space) {
             s.toggle_play();
+        }
+        if pressed(egui::Key::R) {
+            s.restart();
+        }
+        if pressed(egui::Key::T) {
+            s.seek(s.sel.last);
+        }
+        if pressed(egui::Key::Z) {
+            s.start_at_playhead();
+        }
+        if pressed(egui::Key::C) {
+            s.end_at_playhead();
         }
         let focused = ctx.memory(|m| m.focused());
         let grip = [Grip::Start, Grip::End]
@@ -658,6 +679,9 @@ impl eframe::App for EditorApp {
         let actions = view::show(ui, self);
         if actions.open {
             self.pick_file(&ctx, frame);
+        }
+        if actions.open_latest {
+            self.open_latest(&ctx);
         }
         if actions.save {
             self.start_save(&ctx);

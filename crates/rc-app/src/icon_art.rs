@@ -1,16 +1,10 @@
-//! Tray artwork for the states that must stand out, drawn in code. Pure functions.
+//! Tray artwork for the state that must stand out most, drawn in code. Pure functions.
 //!
-//! While the app simply runs, the tray shows the RadREC logo (the executable's icon, made by
-//! `build.rs` from `assets/radrec.png`). Recording and errors get icons of their own whose shape
-//! differs from the logo, not only the colour, so they read at 16 px: recording = large solid red
-//! disc, error = amber disc with `!`. Each has a dark outer edge and a light ring so it stays
+//! While the app simply runs, the tray shows the RadREC logo, and while a recording runs the same
+//! logo with a green "live" badge; both are icon resources of the executable, made by `build.rs` from
+//! `assets/`. An error gets an icon of its own whose shape differs from the logo, not only the
+//! colour, so it reads at 16 px: an amber disc with `!`, with a dark outer edge so it stays
 //! legible on both light and dark taskbars.
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IconKind {
-    Recording,
-    Error,
-}
 
 #[derive(Clone, Copy)]
 enum Shape {
@@ -30,32 +24,18 @@ impl Shape {
 }
 
 const DARK: [u8; 3] = [0x1A, 0x1A, 0x1A];
-const LIGHT: [u8; 3] = [0xF2, 0xF2, 0xF2];
-/// The logo's crimson.
-const RED: [u8; 3] = [0xFA, 0x1F, 0x2D];
 const AMBER: [u8; 3] = [0xFF, 0xB0, 0x20];
 
-fn layers(kind: IconKind) -> Vec<(Shape, [u8; 3])> {
-    let outline = (Shape::Disc(0.5, 0.5, 0.48), DARK);
-    match kind {
-        IconKind::Recording => vec![
-            outline,
-            (Shape::Disc(0.5, 0.5, 0.415), LIGHT),
-            (Shape::Disc(0.5, 0.5, 0.335), RED),
-        ],
-        IconKind::Error => vec![
-            outline,
-            (Shape::Disc(0.5, 0.5, 0.415), AMBER),
-            (Shape::Rect(0.435, 0.2, 0.565, 0.6), DARK),
-            (Shape::Disc(0.5, 0.75, 0.075), DARK),
-        ],
-    }
-}
+const LAYERS: [(Shape, [u8; 3]); 4] = [
+    (Shape::Disc(0.5, 0.5, 0.48), DARK),
+    (Shape::Disc(0.5, 0.5, 0.415), AMBER),
+    (Shape::Rect(0.435, 0.2, 0.565, 0.6), DARK),
+    (Shape::Disc(0.5, 0.75, 0.075), DARK),
+];
 
-/// Renders the icon as straight-alpha RGBA, `size * size * 4` bytes, top row first.
-pub fn render_rgba(kind: IconKind, size: u32) -> Vec<u8> {
+/// Renders the error icon as straight-alpha RGBA, `size * size * 4` bytes, top row first.
+pub fn render_rgba(size: u32) -> Vec<u8> {
     const SS: u32 = 4; // 4x4 supersampling
-    let shapes = layers(kind);
     let mut out = Vec::with_capacity(usize::try_from(size * size * 4).unwrap_or(0));
     let scale = 1.0 / small_f32(size * SS);
     for py in 0..size {
@@ -66,7 +46,7 @@ pub fn render_rgba(kind: IconKind, size: u32) -> Vec<u8> {
                 for sx in 0..SS {
                     let x = (small_f32(px * SS + sx) + 0.5) * scale;
                     let y = (small_f32(py * SS + sy) + 0.5) * scale;
-                    if let Some(rgb) = shapes
+                    if let Some(rgb) = LAYERS
                         .iter()
                         .rev()
                         .find(|(s, _)| s.contains(x, y))
@@ -124,27 +104,25 @@ mod tests {
 
     #[test]
     fn sizes_and_transparent_corners() {
-        for kind in [IconKind::Recording, IconKind::Error] {
-            for size in [16, 20, 24, 32, 48, 256] {
-                let buf = render_rgba(kind, size);
-                assert_eq!(buf.len(), usize::try_from(size * size * 4).unwrap());
-                assert_eq!(px(&buf, size, 0, 0)[3], 0, "corner must be transparent");
-                assert_eq!(
-                    px(&buf, size, size / 2, size / 2)[3],
-                    255,
-                    "centre must be opaque"
-                );
-            }
+        for size in [16, 20, 24, 32, 48, 256] {
+            let buf = render_rgba(size);
+            assert_eq!(buf.len(), usize::try_from(size * size * 4).unwrap());
+            assert_eq!(px(&buf, size, 0, 0)[3], 0, "corner must be transparent");
+            assert_eq!(
+                px(&buf, size, size / 2, size / 2)[3],
+                255,
+                "centre must be opaque"
+            );
         }
     }
 
     #[test]
-    fn states_are_distinct_at_16px() {
-        let c = render_rgba(IconKind::Recording, 16);
-        let e = render_rgba(IconKind::Error, 16);
-        assert_ne!(c, e);
-        // Recording centre is red, the error disc is amber.
-        assert!(px(&c, 16, 8, 8)[0] > 200 && px(&c, 16, 8, 8)[1] < 80);
-        assert!(px(&e, 16, 4, 8)[1] > 150);
+    fn the_error_disc_is_amber_with_a_dark_mark_at_16px() {
+        let e = render_rgba(16);
+        // Left of the mark the disc is amber; the mark's stem is dark.
+        let [r, g, b, _] = px(&e, 16, 4, 8);
+        assert!(r > 200 && g > 150 && b < 90, "amber, got {r} {g} {b}");
+        let [r, g, b, _] = px(&e, 16, 8, 6);
+        assert!(r < 60 && g < 60 && b < 60, "dark stem, got {r} {g} {b}");
     }
 }

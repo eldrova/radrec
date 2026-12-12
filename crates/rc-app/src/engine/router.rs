@@ -78,15 +78,9 @@ impl Ended {
         Self::PacketsLost,
     ];
 
+    /// Never 0: that is "not ended" in [`RecordingLink`].
     const fn code(self) -> u8 {
-        match self {
-            Self::QueueFull => 1,
-            Self::WriterStopped => 2,
-            Self::Discontinuity => 3,
-            Self::StreamReplaced => 4,
-            Self::Gap => 5,
-            Self::PacketsLost => 6,
-        }
+        self as u8 + 1
     }
 
     fn from_code(code: u8) -> Option<Self> {
@@ -380,21 +374,24 @@ impl Router {
     /// muxers fill with silence.
     fn packets_lost(&self, sink: &mut Sink, track: Track) {
         if track == Track::Video {
-            self.end_recordings(sink, Ended::PacketsLost);
-            sink.replay.clear();
-            sink.last_video_pts = None;
+            self.break_stream(sink, Ended::PacketsLost);
             self.key_requests.fetch_add(1, Ordering::AcqRel);
         }
     }
 
     fn end_for_gap(&self, sink: &mut Sink) {
-        self.end_recordings(sink, Ended::Gap);
-        sink.replay.clear();
-        sink.last_video_pts = None;
+        self.break_stream(sink, Ended::Gap);
         self.gaps.fetch_add(1, Ordering::Relaxed);
         // The buffer starts again on a key frame: ask for one rather than wait for the
         // encoder's next scheduled one.
         self.key_requests.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// What is buffered cannot be continued: ends the recordings and empties the replay buffer.
+    fn break_stream(&self, sink: &mut Sink, why: Ended) {
+        self.end_recordings(sink, why);
+        sink.replay.clear();
+        sink.last_video_pts = None;
     }
 
     /// Ends every recording at the newest video frame: it takes no more video, and audio only
@@ -453,9 +450,7 @@ impl Router {
             _ => TrackChange::Continues,
         };
         if change == TrackChange::Replaced {
-            self.end_recordings(&mut sink, Ended::StreamReplaced);
-            sink.replay.clear();
-            sink.last_video_pts = None;
+            self.break_stream(&mut sink, Ended::StreamReplaced);
         }
         sink.tracks.video = Some(track);
         change
@@ -485,9 +480,7 @@ impl Router {
             .is_some_and(|current| *current != track)
         {
             tracing::error!("the audio stream description changed; emptying the replay buffer");
-            self.end_recordings(&mut sink, Ended::StreamReplaced);
-            sink.replay.clear();
-            sink.last_video_pts = None;
+            self.break_stream(&mut sink, Ended::StreamReplaced);
             self.key_requests.fetch_add(1, Ordering::AcqRel);
         }
         if track.encoder_delay != 0 || track.samples_per_frame != 1024 {

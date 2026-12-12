@@ -2,7 +2,7 @@
 //! reviewer's reproductions, each of which failed before the fix, and
 //! further cases for the same rules. The tables are in `tables.rs`.
 
-use super::tests::{CP_ROOT, EXPLORER, P, STEAM, Sim, base, cyberpunk, game, pid, proc, secs};
+use super::tests::{CP_ROOT, EXPLORER, P, STEAM, Shell, Sim, cyberpunk, game, pid, proc, secs};
 use super::*;
 use crate::library::Source;
 
@@ -748,17 +748,10 @@ fn audio_choice_between_samples() {
         .audio(AudioState::Active);
     let s = sim.run(3, &[g.clone(), snd], Some(5001));
     assert_eq!(audio_pid(&s), Some(5002));
-    let unsampled = |sim: &Sim, procs: &[P]| {
-        let mut all: Vec<ProcessObs> = base().into_iter().map(|p| p.0).collect();
-        all.extend(procs.iter().map(|p| p.0.clone()));
-        Observation {
-            now: sim.now() + secs(1),
-            processes: all,
-            foreground_pid: Some(5001),
-            exclusive_fullscreen: false,
-            audio_sampled: false,
-            self_pid: super::tests::SELF,
-        }
+    let unsampled = |sim: &Sim, procs: &[P]| Observation {
+        now: sim.now() + secs(1),
+        audio_sampled: false,
+        ..sim.observation(procs, Some(5001), Shell::Normal)
     };
     let silent_snd = proc(5002, STEAM, &format!("{root}\\sibaudio.exe")).lib("Sib", root);
     let obs = unsampled(&sim, &[g.clone(), silent_snd]);

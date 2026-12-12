@@ -17,26 +17,23 @@ pub(crate) enum SlotWork {
 
 /// The first slot due at or after `now`: the smallest index whose due time
 /// is not in the past. Slot 0 for any `now` before the epoch.
-pub(crate) fn first_slot_at_or_after(epoch: Epoch, now: i64, fps: u32) -> u64 {
-    slots_until(epoch, now, fps)
-}
-
-/// The first slot due strictly after `now`.
-pub(crate) fn first_slot_after(epoch: Epoch, now: i64, fps: u32) -> u64 {
-    slots_until(epoch, now.saturating_add(1), fps)
-}
-
-/// The smallest `n` with `slot_due(n) >= instant`. `slot_due(n)` is
+///
+/// That is the smallest `n` with `slot_due(n) >= now`. `slot_due(n)` is
 /// `epoch + floor(n * TICKS / fps)`, and `floor(x) >= d` for an integer `d`
 /// exactly when `x >= d`, so `n` is `ceil(d * fps / TICKS)`.
-fn slots_until(epoch: Epoch, instant: i64, fps: u32) -> u64 {
-    let elapsed = i128::from(instant) - i128::from(epoch.qpc_ticks);
+pub(crate) fn first_slot_at_or_after(epoch: Epoch, now: i64, fps: u32) -> u64 {
+    let elapsed = i128::from(now) - i128::from(epoch.qpc_ticks);
     if elapsed <= 0 {
         return 0;
     }
     let ticks = i128::from(TICKS_PER_SECOND);
     let slots = (elapsed * i128::from(fps) + ticks - 1) / ticks;
     u64::try_from(slots).unwrap_or(u64::MAX)
+}
+
+/// The first slot due strictly after `now`.
+pub(crate) fn first_slot_after(epoch: Epoch, now: i64, fps: u32) -> u64 {
+    first_slot_at_or_after(epoch, now.saturating_add(1), fps)
 }
 
 /// The slot counter of one capture and the rule that decides which slots

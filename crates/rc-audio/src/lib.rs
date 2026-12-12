@@ -30,8 +30,7 @@
 //!   engine's 10 ms period, which makes that packet unambiguous, and the
 //!   30 ms of silence Windows inserts into such a stream about every 25
 //!   minutes are taken out again. (An earlier version aligned the two by
-//!   cross-correlation; [`dsp::xcorr`] and [`dsp::stamp`] remain as tools
-//!   but the pipeline no longer uses them.)
+//!   cross-correlation.)
 //!
 //! A mixer running 150 ms behind real time reads both rings at the same
 //! position and crossfades between them ([`dsp::mixer`]), so a switch never

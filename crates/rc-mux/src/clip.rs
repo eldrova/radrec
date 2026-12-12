@@ -16,7 +16,7 @@ use crate::av1::{self, SampleData};
 use crate::boxes::{BoxBuf, len64, u32_field};
 use crate::mp4::{self, Edit, MoovKind, SampleEntry, TrackDesc, TrackIndex};
 use crate::timing::{self, AudioWindow};
-use crate::{Error, ticks_to_duration, video_sequence_header};
+use crate::{Error, share_read_only, ticks_to_duration, video_sequence_header};
 
 /// The audio half of a clip.
 #[derive(Debug, Clone, Copy)]
@@ -127,13 +127,7 @@ pub fn write_clip_file(
 fn create_part(tmp: &Path) -> std::io::Result<File> {
     let mut options = OpenOptions::new();
     options.write(true).create(true).truncate(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        const FILE_SHARE_READ: u32 = 1;
-        options.share_mode(FILE_SHARE_READ);
-    }
-    options.open(tmp)
+    share_read_only(&mut options).open(tmp)
 }
 
 /// Renames, retrying while the failure looks like another program holding
@@ -215,8 +209,7 @@ pub fn write_clip<W: Write>(
     };
 
     // File layout: interleave the tracks in half-second chunks.
-    let empty: [Sample; 0] = [];
-    let a_samples = audio_track.as_ref().map_or(&empty[..], |a| &a.samples[..]);
+    let a_samples = audio_track.as_ref().map_or(&[][..], |a| &a.samples[..]);
     let plan = chunk_plan(&v_samples, a_samples);
     let payload: u64 = v_samples
         .iter()

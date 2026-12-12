@@ -51,6 +51,8 @@ pub(super) enum Command {
     Clip,
     ToggleRecording,
     Stats,
+    /// Shows the recording reminder as if the recording had run this long.
+    Reminder(Duration),
     Set(Setting),
     Fault(DebugCommand),
     Quit,
@@ -167,6 +169,7 @@ pub(super) fn parse_command(line: &str) -> anyhow::Result<Command> {
         "clip" => Command::Clip,
         "rec" => Command::ToggleRecording,
         "stats" => Command::Stats,
+        "reminder" => Command::Reminder(parse_seconds(word()?)?),
         "quit" => Command::Quit,
         "set" => Command::Set(match word()? {
             "replay" => Setting::Replay(parse_seconds(word()?)?),

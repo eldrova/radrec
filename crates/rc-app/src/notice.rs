@@ -17,12 +17,13 @@
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicIsize, Ordering};
+use std::time::Duration;
 
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CLEARTYPE_QUALITY, CreateFontW, CreateRoundRectRgn, CreateSolidBrush, DT_CENTER,
     DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW, EndPaint, FW_SEMIBOLD, FillRect,
-    PAINTSTRUCT, SelectObject, SetBkMode, SetTextColor, SetWindowRgn, TRANSPARENT,
+    InvalidateRect, PAINTSTRUCT, SelectObject, SetBkMode, SetTextColor, SetWindowRgn, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
@@ -35,15 +36,22 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongW, GetWindowRect, GetWindowTextW, HTTRANSPARENT, LWA_ALPHA, MSG, PostMessageW,
     PostQuitMessage, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, SW_SHOWNOACTIVATE,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetLayeredWindowAttributes, SetTimer,
-    SetWindowDisplayAffinity, ShowWindow, SystemParametersInfoW, WDA_EXCLUDEFROMCAPTURE, WM_CLOSE,
-    WM_DESTROY, WM_NCHITTEST, WM_PAINT, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    SetWindowDisplayAffinity, SetWindowTextW, ShowWindow, SystemParametersInfoW,
+    WDA_EXCLUDEFROMCAPTURE, WM_CLOSE, WM_DESTROY, WM_NCHITTEST, WM_PAINT, WM_TIMER, WNDCLASSW,
+    WS_CAPTION, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
 const CLASS: PCWSTR = w!("RadREC.Notice");
 /// How long a notice stays on screen.
 const VISIBLE_MS: u32 = 1600;
+/// How long the recording time stays on screen, counting on once a second.
+const CLOCK_VISIBLE_MS: u32 = 3000;
+/// Timer of the window: closes it.
+const CLOSE_TIMER: usize = 1;
+/// Timer of the recording time: one more second.
+const TICK_TIMER: usize = 2;
 /// Size and margin in 96-dpi pixels.
 const WIDTH: i32 = 220;
 const HEIGHT: i32 = 44;
@@ -63,10 +71,30 @@ static CURRENT: AtomicIsize = AtomicIsize::new(0);
 
 /// Shows `text` near the top-right corner of the primary monitor for a moment. Returns at once.
 pub fn show(text: &'static str) {
+    spawn(text.to_owned(), None);
+}
+
+/// Shows how long the running recording is, counting on for a few seconds, so the user sees
+/// that it still runs. Unlike [`show`] it also appears over a full-screen window: the user asked
+/// to be reminded, and a long recording is mostly a game.
+pub fn show_recording_time(elapsed: Duration) {
+    // The timer that calls this may be a hair early: 29:59.99 is 30:00.
+    let seconds = (elapsed + Duration::from_millis(500)).as_secs();
+    spawn(recording_text(seconds), Some(seconds));
+}
+
+fn recording_text(seconds: u64) -> String {
+    format!(
+        "Recording  {}",
+        crate::feedback::clock_text(Duration::from_secs(seconds))
+    )
+}
+
+fn spawn(text: String, clock: Option<u64>) {
     let spawned = std::thread::Builder::new()
         .name("rc-notice".into())
         .spawn(move || {
-            if let Err(error) = run(text) {
+            if let Err(error) = run(&text, clock) {
                 tracing::warn!(%error, "notice could not be shown");
             }
         });
@@ -83,22 +111,6 @@ fn scale(value: i32, dpi: u32) -> i32 {
 /// Top-left corner of a notice of `width` in the work area `(left, top, right)`.
 fn position(work_right: i32, work_top: i32, width: i32, margin: i32) -> (i32, i32) {
     (work_right - width - margin, work_top + margin)
-}
-
-/// `RC_NOTICE_AT=X,Y` (only in a `diagnostics` build) puts the notice's top-left corner there
-/// (desktop pixels). Only for tests, which must keep their windows off the monitor the user is
-/// working on.
-fn test_position() -> Option<(i32, i32)> {
-    #[cfg(feature = "diagnostics")]
-    {
-        let text = std::env::var("RC_NOTICE_AT").ok()?;
-        let (x, y) = text.split_once(',')?;
-        Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
-    }
-    #[cfg(not(feature = "diagnostics"))]
-    {
-        None
-    }
 }
 
 /// `RC_NOTICE_CAPTURABLE=1` (only in a `diagnostics` build) leaves the window capturable. Only
@@ -187,7 +199,8 @@ fn register_class() -> bool {
     })
 }
 
-fn run(text: &str) -> windows::core::Result<()> {
+/// `clock`: the notice is the recording time, at this many seconds (see [`show_recording_time`]).
+fn run(text: &str, mut clock: Option<u64>) -> windows::core::Result<()> {
     if !register_class() {
         return Err(windows::core::Error::from_thread());
     }
@@ -203,9 +216,9 @@ fn run(text: &str) -> windows::core::Result<()> {
         (GetDpiForSystem(), work)
     };
     let (width, height) = (scale(WIDTH, dpi), scale(HEIGHT, dpi));
-    let (x, y) = match test_position() {
+    let (x, y) = match crate::test_position("RC_NOTICE_AT") {
         Some(at) => at,
-        None if fullscreen_in_front() => {
+        None if clock.is_none() && fullscreen_in_front() => {
             tracing::info!(text, "notice not shown: a full-screen window is in front");
             return Ok(());
         }
@@ -253,7 +266,12 @@ fn run(text: &str) -> windows::core::Result<()> {
         let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, corner, corner);
         SetWindowRgn(hwnd, Some(region), false);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        SetTimer(Some(hwnd), 1, VISIBLE_MS, None);
+        if clock.is_some() {
+            SetTimer(Some(hwnd), CLOSE_TIMER, CLOCK_VISIBLE_MS, None);
+            SetTimer(Some(hwnd), TICK_TIMER, 1000, None);
+        } else {
+            SetTimer(Some(hwnd), CLOSE_TIMER, VISIBLE_MS, None);
+        }
     }
     // A newer notice replaces an older one that is still up.
     let previous = CURRENT.swap(hwnd.0 as isize, Ordering::AcqRel);
@@ -273,6 +291,12 @@ fn run(text: &str) -> windows::core::Result<()> {
     // WM_QUIT posted when the window is destroyed.
     unsafe {
         while GetMessageW(&raw mut msg, None, 0, 0).0 > 0 {
+            if let (WM_TIMER, TICK_TIMER, Some(seconds)) = (msg.message, msg.wParam.0, &mut clock) {
+                *seconds += 1;
+                let _ = SetWindowTextW(hwnd, &HSTRING::from(recording_text(*seconds)));
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                continue;
+            }
             DispatchMessageW(&raw const msg);
         }
     }

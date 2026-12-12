@@ -5,7 +5,7 @@
 //! up in the settings window instead of in the file names. The per-game folder a file goes in
 //! does not depend on the format.
 
-use crate::engine::policy::{LocalTime, game_folder};
+use crate::engine::policy::{LocalTime, game_folder, is_reserved_name};
 
 /// Today's names: `<game or Desktop> yyyy-MM-dd HH-mm-ss`.
 pub const DEFAULT_FORMAT: &str = "%GAME %CCYY-%MM-%DD %hh-%mm-%ss";
@@ -187,16 +187,6 @@ fn tidy(name: &str) -> &str {
     name.trim_start_matches(' ').trim_end_matches([' ', '.'])
 }
 
-/// Names Windows reserves for devices, with or without an extension.
-fn is_reserved(name: &str) -> bool {
-    let base = name.split('.').next().unwrap_or_default().trim_end();
-    let upper = base.to_ascii_uppercase();
-    matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || (upper.len() == 4
-            && (upper.starts_with("COM") || upper.starts_with("LPT"))
-            && upper.ends_with(|c: char| ('1'..='9').contains(&c)))
-}
-
 /// Checks a format. The error is a user-facing message.
 pub fn check(format: &str) -> Result<(), String> {
     if format.chars().count() > MAX_FORMAT_CHARS {
@@ -248,7 +238,7 @@ pub fn render(format: &str, game: Option<&str>, time: LocalTime) -> String {
     if name.is_empty() {
         name = game_folder(game);
     }
-    if is_reserved(&name) {
+    if is_reserved_name(&name) {
         name.push('_');
     }
     name

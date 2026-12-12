@@ -315,6 +315,18 @@ pub fn obus(data: &[u8]) -> Vec<(u8, usize, usize, bool)> {
     out
 }
 
+pub fn push_leb128(out: &mut Vec<u8>, mut len: usize) {
+    loop {
+        let b = u8::try_from(len & 0x7F).unwrap();
+        len >>= 7;
+        if len == 0 {
+            out.push(b);
+            break;
+        }
+        out.push(b | 0x80);
+    }
+}
+
 /// The sample bytes the muxer must store: the TU without temporal
 /// delimiters, every OBU with a size field.
 pub fn normalized_sample(tu: &[u8]) -> Vec<u8> {
@@ -330,16 +342,7 @@ pub fn normalized_sample(tu: &[u8]) -> Vec<u8> {
             let hl = 1 + usize::from((h >> 2) & 1);
             out.push(h | 2);
             out.extend_from_slice(&tu[start + 1..start + hl]);
-            let mut len = end - start - hl;
-            loop {
-                let b = u8::try_from(len & 0x7F).unwrap();
-                len >>= 7;
-                if len == 0 {
-                    out.push(b);
-                    break;
-                }
-                out.push(b | 0x80);
-            }
+            push_leb128(&mut out, end - start - hl);
             out.extend_from_slice(&tu[start + hl..end]);
         }
     }

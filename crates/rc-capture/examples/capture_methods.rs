@@ -347,14 +347,12 @@ impl Wgc {
     /// The newest frame waiting, like the recorder: the previous one stays
     /// held until this call. With it, the largest dirty share among the
     /// frames taken.
-    fn poll(&mut self) -> Res<Option<(ID3D11Texture2D, u32, Option<f64>)>> {
+    fn poll(&mut self) -> Res<Option<(ID3D11Texture2D, Option<f64>)>> {
         let mut newest = None;
-        let mut taken = 0;
         let mut share: Option<f64> = None;
         for _ in 0..10 {
             match self.pool.TryGetNextFrame() {
                 Ok(frame) => {
-                    taken += 1;
                     let asked = Instant::now();
                     let this = dirty_share(&frame, self.area);
                     let cost = asked.elapsed();
@@ -381,7 +379,7 @@ impl Wgc {
         if let Some(old) = self.held.replace(frame) {
             let _ = old.Close();
         }
-        Ok(Some((texture, taken, share)))
+        Ok(Some((texture, share)))
     }
 }
 
@@ -530,7 +528,7 @@ fn main() -> Res<()> {
             );
         }
         let frame = wgc.poll()?;
-        if let Some((texture, _count, share)) = frame {
+        if let Some((texture, share)) = frame {
             delivered += 1;
             match share {
                 Some(share) if share >= 0.5 => wide += 1,

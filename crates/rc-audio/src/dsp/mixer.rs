@@ -19,72 +19,6 @@
 
 use super::ring::Frame;
 
-/// A gain that is constant except for one linear ramp.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct GainRamp {
-    start: i64,
-    end: i64,
-    from: f32,
-    to: f32,
-}
-
-impl GainRamp {
-    #[must_use]
-    pub fn constant(gain: f32) -> Self {
-        Self {
-            start: 0,
-            end: 0,
-            from: gain,
-            to: gain,
-        }
-    }
-
-    /// Gain at timeline position `pos`.
-    #[must_use]
-    pub fn at(&self, pos: i64) -> f32 {
-        if pos <= self.start {
-            self.from
-        } else if pos >= self.end {
-            self.to
-        } else {
-            lerp((self.start, self.from), (self.end, self.to), pos)
-        }
-    }
-
-    /// Starts a ramp from the gain at `pos` to `target` over `len` frames.
-    ///
-    /// This forgets the previous ramp, so it is only correct when no
-    /// position before `pos` will be evaluated again. A mixer that runs
-    /// behind the positions it schedules fades at needs [`GainEnvelope`].
-    pub fn retarget(&mut self, pos: i64, target: f32, len: i64) {
-        let from = self.at(pos);
-        *self = Self {
-            start: pos,
-            end: pos + len.max(1),
-            from,
-            to: target,
-        };
-    }
-
-    /// The gain the ramp ends at.
-    #[must_use]
-    pub fn target(&self) -> f32 {
-        self.to
-    }
-
-    /// Whether the gain is constant from `pos` on.
-    #[must_use]
-    pub fn settled_at(&self, pos: i64) -> bool {
-        pos >= self.end
-    }
-
-    /// First position of the current ramp.
-    #[must_use]
-    pub fn start(&self) -> i64 {
-        self.start
-    }
-}
-
 fn lerp(a: (i64, f32), b: (i64, f32), pos: i64) -> f32 {
     if a.1 == b.1 {
         // Also the segment from "always" (`i64::MIN`) to the first fade.
@@ -193,8 +127,6 @@ impl GainEnvelope {
 #[derive(Debug, Clone)]
 pub struct Mixer {
     game: GainEnvelope,
-    /// The most recently requested fade, for [`Mixer::game_ramp`].
-    last: GainRamp,
 }
 
 impl Default for Mixer {
@@ -209,7 +141,6 @@ impl Mixer {
     pub fn new() -> Self {
         Self {
             game: GainEnvelope::constant(0.0),
-            last: GainRamp::constant(0.0),
         }
     }
 
@@ -217,22 +148,7 @@ impl Mixer {
     /// (`0.0`) starting at `pos`. Fades already scheduled before `pos`
     /// still play out up to `pos`.
     pub fn fade_game(&mut self, pos: i64, game_gain: f32, len: i64) {
-        let from = self.game.at(pos);
         self.game.ramp_to(pos, game_gain, len);
-        self.last = GainRamp {
-            start: pos,
-            end: pos + len.max(1),
-            from,
-            to: game_gain,
-        };
-    }
-
-    /// The most recently requested fade on its own. Positions before its
-    /// start may belong to earlier fades; use [`Mixer::game_gain_at`] for
-    /// the gain the mixer applies.
-    #[must_use]
-    pub fn game_ramp(&self) -> GainRamp {
-        self.last
     }
 
     /// The game gain applied at `pos`.
@@ -281,26 +197,6 @@ mod tests {
     /// Mix latency and fade length of the pipeline, in frames.
     const LATENCY: i64 = 7_200;
     const FADE: i64 = 1_440;
-
-    #[test]
-    fn ramp_is_linear_and_settles() {
-        let mut r = GainRamp::constant(0.0);
-        r.retarget(100, 1.0, 100);
-        assert!((r.at(100) - 0.0).abs() < 1e-6);
-        assert!((r.at(150) - 0.5).abs() < 1e-6);
-        assert!((r.at(200) - 1.0).abs() < 1e-6);
-        assert!(!r.settled_at(199));
-        assert!(r.settled_at(200));
-    }
-
-    #[test]
-    fn retarget_mid_ramp_starts_from_current_gain() {
-        let mut r = GainRamp::constant(0.0);
-        r.retarget(0, 1.0, 100);
-        r.retarget(25, 0.0, 100);
-        assert!((r.at(25) - 0.25).abs() < 1e-6);
-        assert!((r.at(75) - 0.125).abs() < 1e-6);
-    }
 
     #[test]
     fn envelope_is_linear_and_settles() {

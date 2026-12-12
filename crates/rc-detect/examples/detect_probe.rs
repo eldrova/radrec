@@ -57,36 +57,24 @@ fn parse_args() -> Result<Args, String> {
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         let mut value = |name: &str| it.next().ok_or(format!("{name} needs a value"));
+        let number =
+            |name: &str, text: String| text.parse::<u64>().map_err(|e| format!("{name}: {e}"));
         match a.as_str() {
             "scan" | "apps" | "table" | "live" => args.mode = a,
             "--always" => args.config.always_game.push(value("--always")?),
             "--never" => args.config.never_game.push(value("--never")?),
             "--interval" => {
-                let ms: u64 = value("--interval")?
-                    .parse()
-                    .map_err(|e| format!("--interval: {e}"))?;
+                let ms = number("--interval", value("--interval")?)?;
                 args.config.poll_interval = Duration::from_millis(ms);
             }
-            "--seconds" => {
-                args.seconds = Some(
-                    value("--seconds")?
-                        .parse()
-                        .map_err(|e| format!("--seconds: {e}"))?,
-                )
-            }
+            "--seconds" => args.seconds = Some(number("--seconds", value("--seconds")?)?),
             "--table-every" => {
-                args.table_every = Some(
-                    value("--table-every")?
-                        .parse()
-                        .map_err(|e| format!("--table-every: {e}"))?,
-                );
+                args.table_every = Some(number("--table-every", value("--table-every")?)?);
             }
             "--all" => args.rows = Rows::All,
             "--callback-panic" => args.callback_panic = true,
             "--callback-sleep" => {
-                let ms: u64 = value("--callback-sleep")?
-                    .parse()
-                    .map_err(|e| format!("--callback-sleep: {e}"))?;
+                let ms = number("--callback-sleep", value("--callback-sleep")?)?;
                 args.callback_sleep = Duration::from_millis(ms);
             }
             other => return Err(format!("unknown argument {other:?}")),

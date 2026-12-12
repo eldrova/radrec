@@ -17,6 +17,7 @@ use crate::settings::theme::{self, Press, Tone};
 #[derive(Debug, Default)]
 pub struct Actions {
     pub open: bool,
+    pub open_latest: bool,
     pub save: bool,
     pub cancel_save: bool,
     pub show_in_folder: bool,
@@ -91,6 +92,25 @@ pub fn show(ui: &mut egui::Ui, app: &mut EditorApp) -> Actions {
     actions
 }
 
+/// What the keyboard does (handled in `EditorApp::keyboard`), as the header's menu lists it.
+pub const SHORTCUTS: [(&str, &str); 12] = [
+    ("Space", "Play or pause"),
+    ("R", "Go to the start of the selection"),
+    ("T", "Go to the end of the selection"),
+    ("Z", "Start the selection here (nearest key frame)"),
+    ("C", "End the selection here"),
+    ("Left / Right", "One frame back or forward"),
+    ("Home / End", "Start or end of the selection"),
+    (
+        "On a clicked grip",
+        "Left / Right, Home and End move that grip",
+    ),
+    ("Ctrl+S", "Save the selection as a new clip"),
+    ("Esc", "Cancel saving"),
+    ("Ctrl+L", "Open the latest clip"),
+    ("Ctrl+O", "Play the last saved clip in the default player"),
+];
+
 fn header(ui: &mut egui::Ui, app: &EditorApp, actions: &mut Actions) {
     let saving = app.saving();
     ui.horizontal(|ui| {
@@ -134,6 +154,21 @@ fn header(ui: &mut egui::Ui, app: &EditorApp, actions: &mut Actions) {
             {
                 actions.open = true;
             }
+            if theme::button(ui, "Open latest", press)
+                .on_hover_text("Open the newest clip in the Clips folder (Ctrl+L)")
+                .clicked()
+            {
+                actions.open_latest = true;
+            }
+            ui.menu_button(theme::muted("Shortcuts"), |ui| {
+                egui::Grid::new("shortcuts").show(ui, |ui| {
+                    for (keys, what) in SHORTCUTS {
+                        ui.label(RichText::new(keys).color(theme::TEXT));
+                        ui.label(theme::muted(what));
+                        ui.end_row();
+                    }
+                });
+            });
         });
     });
 }
@@ -228,13 +263,13 @@ fn controls(ui: &mut egui::Ui, s: &mut Session, sound: Sound, actions: &mut Acti
             }
             ui.add_space(8.0);
             if theme::button(ui, "End here", Press::Allowed)
-                .on_hover_text("End the selection on the frame at the playhead")
+                .on_hover_text("End the selection on the frame at the playhead (C)")
                 .clicked()
             {
                 s.end_at_playhead();
             }
             if theme::button(ui, "Start here", Press::Allowed)
-                .on_hover_text("Start the selection on the key frame nearest the playhead")
+                .on_hover_text("Start the selection on the key frame nearest the playhead (Z)")
                 .clicked()
             {
                 s.start_at_playhead();

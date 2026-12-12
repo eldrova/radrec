@@ -33,6 +33,23 @@ mod settings;
 mod sound;
 mod startup;
 
+/// `variable=X,Y` (read only in a `diagnostics` build) is where a window's top-left corner goes
+/// (desktop pixels). Only for tests, which must keep their windows off the monitor the user is
+/// working on.
+fn test_position<T: std::str::FromStr>(variable: &str) -> Option<(T, T)> {
+    #[cfg(feature = "diagnostics")]
+    {
+        let text = std::env::var(variable).ok()?;
+        let (x, y) = text.split_once(',')?;
+        Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        let _ = variable;
+        None
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Background,

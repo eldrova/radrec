@@ -340,16 +340,10 @@ fn parse_options() -> Result<Options, Box<dyn Error>> {
             }
             "--mode" => {
                 let text = value()?;
-                let (size, when) = text
-                    .split_once('@')
-                    .ok_or("--mode wants WxH@START+LENGTH")?;
-                let (w, h) = size
-                    .split_once('x')
-                    .ok_or("--mode wants WxH@START+LENGTH")?;
-                let (start, length) = when
-                    .split_once('+')
-                    .ok_or("--mode wants WxH@START+LENGTH")?;
-                options.mode = Some((w.parse()?, h.parse()?, start.parse()?, length.parse()?));
+                let usage = "--mode wants WxH@START+LENGTH";
+                let (size, start, length) = at_window(&text, usage)?;
+                let (w, h) = size.split_once('x').ok_or(usage)?;
+                options.mode = Some((w.parse()?, h.parse()?, start, length));
             }
             "--cursor-check" => options.cursor_check = true,
             "--border-check" => options.border_check = true,

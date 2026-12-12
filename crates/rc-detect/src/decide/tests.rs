@@ -147,7 +147,7 @@ impl Sim {
     pub(super) fn now(&self) -> Duration {
         Duration::from_millis(self.t_ms)
     }
-    fn observation(&self, procs: &[P], fg: Option<u32>, shell: Shell) -> Observation {
+    pub(super) fn observation(&self, procs: &[P], fg: Option<u32>, shell: Shell) -> Observation {
         let mut all: Vec<ProcessObs> = base().into_iter().map(|p| p.0).collect();
         all.extend(procs.iter().map(|p| p.0.clone()));
         Observation {
@@ -904,15 +904,9 @@ fn needs_audio_once_behaviour_candidate_looks_like_a_game() {
     let mut sim = Sim::new();
     let g = proc(2000, EXPLORER, "E:\\g.exe").fullscreen("g").gpu(40.0);
     sim.run(2, std::slice::from_ref(&g), Some(2000));
-    let mut procs: Vec<ProcessObs> = base().into_iter().map(|p| p.0).collect();
-    procs.push(g.0);
     let obs = Observation {
-        now: sim.now(),
-        processes: procs,
-        foreground_pid: Some(2000),
-        exclusive_fullscreen: false,
         audio_sampled: false,
-        self_pid: SELF,
+        ..sim.observation(&[g], Some(2000), Shell::Normal)
     };
     assert_eq!(
         sim.engine.needs(&obs),

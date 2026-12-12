@@ -4,6 +4,7 @@
 use std::ops::Range;
 
 use crate::Error;
+use crate::boxes::len64;
 
 pub(crate) const OBU_SEQUENCE_HEADER: u8 = 1;
 const OBU_TEMPORAL_DELIMITER: u8 = 2;
@@ -133,10 +134,6 @@ fn write_obu_with_size(out: &mut Vec<u8>, obu: &Obu<'_>) {
     out.extend(header);
     write_leb128(out, len64(obu.payload.len()));
     out.extend_from_slice(obu.payload);
-}
-
-fn len64(len: usize) -> u64 {
-    u64::try_from(len).unwrap_or(u64::MAX)
 }
 
 /// The bytes of one ISOBMFF AV1 sample derived from a temporal unit.

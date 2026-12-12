@@ -125,6 +125,50 @@ fn positional(rest: &[String]) -> Vec<String> {
     out
 }
 
+/// The comma-separated seconds of `--at`.
+fn at_times(rest: &[String]) -> Result<Vec<f64>, std::num::ParseFloatError> {
+    opt(rest, "--at").map_or(Ok(Vec::new()), |v| {
+        v.split(',')
+            .filter(|s| !s.is_empty())
+            .map(str::parse)
+            .collect()
+    })
+}
+
+/// Brings a time shift into `(-period / 2, period / 2]`.
+fn wrap(mut d: f64, period: f64) -> f64 {
+    while d > period / 2.0 {
+        d -= period;
+    }
+    while d <= -period / 2.0 {
+        d += period;
+    }
+    d
+}
+
+/// Runs of frames that are zero on every channel.
+fn silent_runs(w: &Wav) -> Vec<std::ops::Range<usize>> {
+    let ch = usize::from(w.channels.max(1));
+    let total = frames(w);
+    let mut start: Option<usize> = None;
+    let mut runs = Vec::new();
+    for i in 0..=total {
+        let zero = i < total
+            && w.samples
+                .get(i * ch..(i + 1) * ch)
+                .is_some_and(|s| s.iter().all(|&v| v == 0));
+        match (zero, start) {
+            (true, None) => start = Some(i),
+            (false, Some(s)) => {
+                runs.push(s..i);
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    runs
+}
+
 fn tone_level(x: &[f64], freq: f64, rate: f64) -> f64 {
     let n = x.len();
     if n == 0 {
@@ -239,12 +283,7 @@ fn clicks(w: &Wav, rest: &[String]) -> Result<(), Box<dyn Error>> {
 fn disc(w: &Wav, rest: &[String]) -> Result<(), Box<dyn Error>> {
     let rate = f64::from(w.sample_rate);
     let radius_ms: f64 = opt(rest, "--radius-ms").map_or(Ok(150.0), |v| v.parse())?;
-    let at: Vec<f64> = opt(rest, "--at").map_or(Ok(Vec::new()), |v| {
-        v.split(',')
-            .filter(|s| !s.is_empty())
-            .map(str::parse)
-            .collect()
-    })?;
+    let at = at_times(rest)?;
     let x = left(w);
     let block = usize_from(w.sample_rate / 100);
     let mut maxima: Vec<(usize, f64)> = Vec::new();
@@ -292,33 +331,19 @@ fn disc(w: &Wav, rest: &[String]) -> Result<(), Box<dyn Error>> {
         );
     }
     // Runs of digital silence (both channels zero) longer than 5 ms.
-    let ch = usize::from(w.channels.max(1));
     let min_run = usize_from(w.sample_rate / 200);
-    let mut run_start: Option<usize> = None;
     let mut runs = 0usize;
-    let total = frames(w);
-    for i in 0..=total {
-        let zero = i < total
-            && w.samples
-                .get(i * ch..(i + 1) * ch)
-                .is_some_and(|s| s.iter().all(|&v| v == 0));
-        match (zero, run_start) {
-            (true, None) => run_start = Some(i),
-            (false, Some(s)) => {
-                if i - s >= min_run {
-                    runs += 1;
-                    if runs <= 20 {
-                        println!(
-                            "silence run {:.4}..{:.4} s ({:.1} ms)",
-                            f(s) / rate,
-                            f(i) / rate,
-                            f(i - s) / rate * 1000.0
-                        );
-                    }
-                }
-                run_start = None;
+    for std::ops::Range { start: s, end: i } in silent_runs(w) {
+        if i - s >= min_run {
+            runs += 1;
+            if runs <= 20 {
+                println!(
+                    "silence run {:.4}..{:.4} s ({:.1} ms)",
+                    f(s) / rate,
+                    f(i) / rate,
+                    f(i - s) / rate * 1000.0
+                );
             }
-            _ => {}
         }
     }
     println!("silence runs > 5 ms: {runs}");
@@ -351,49 +376,33 @@ fn phase(w: &Wav, rest: &[String]) -> Result<(), Box<dyn Error>> {
         reason = "window length"
     )]
     let win = ((4.0 * rate / freq).round() as usize).max(16);
-    let ch = usize::from(w.channels.max(1));
     let min_run = usize_from(w.sample_rate / 1000);
     let total = frames(w);
-    let mut start: Option<usize> = None;
     let mut found = 0;
-    for i in 0..=total {
-        let zero = i < total
-            && w.samples
-                .get(i * ch..(i + 1) * ch)
-                .is_some_and(|s| s.iter().all(|&v| v == 0));
-        match (zero, start) {
-            (true, None) => start = Some(i),
-            (false, Some(g0)) => {
-                start = None;
-                if i - g0 < min_run || g0 < win || i + win > total {
-                    continue;
-                }
-                let (Some((pb, ab)), Some((pa, aa))) = (
-                    abs_phase(&x, g0 - win..g0, w0),
-                    abs_phase(&x, i..i + win, w0),
-                ) else {
-                    continue;
-                };
-                let period_ms = 1000.0 / freq;
-                let mut d = (pa - pb) / (2.0 * std::f64::consts::PI) * period_ms;
-                while d > period_ms / 2.0 {
-                    d -= period_ms;
-                }
-                while d <= -period_ms / 2.0 {
-                    d += period_ms;
-                }
-                found += 1;
-                println!(
-                    "silence {:.4}..{:.4} s ({:.2} ms): phase shift across it {d:+.3} ms (amp before {:.1} dB, after {:.1} dB)",
-                    f(g0) / rate,
-                    f(i) / rate,
-                    f(i - g0) / rate * 1000.0,
-                    db(ab),
-                    db(aa)
-                );
-            }
-            _ => {}
+    for std::ops::Range { start: g0, end: i } in silent_runs(w) {
+        if i - g0 < min_run || g0 < win || i + win > total {
+            continue;
         }
+        let (Some((pb, ab)), Some((pa, aa))) = (
+            abs_phase(&x, g0 - win..g0, w0),
+            abs_phase(&x, i..i + win, w0),
+        ) else {
+            continue;
+        };
+        let period_ms = 1000.0 / freq;
+        let d = wrap(
+            (pa - pb) / (2.0 * std::f64::consts::PI) * period_ms,
+            period_ms,
+        );
+        found += 1;
+        println!(
+            "silence {:.4}..{:.4} s ({:.2} ms): phase shift across it {d:+.3} ms (amp before {:.1} dB, after {:.1} dB)",
+            f(g0) / rate,
+            f(i) / rate,
+            f(i - g0) / rate * 1000.0,
+            db(ab),
+            db(aa)
+        );
     }
     println!("{found} silence runs inside the tone");
     Ok(())
@@ -526,12 +535,7 @@ fn track(w: &Wav, rest: &[String]) -> Result<(), Box<dyn Error>> {
 
 fn phaseat(w: &Wav, rest: &[String]) -> Result<(), Box<dyn Error>> {
     let freq: f64 = positional(rest).first().ok_or("missing FREQ")?.parse()?;
-    let at: Vec<f64> = opt(rest, "--at").map_or(Ok(Vec::new()), |v| {
-        v.split(',')
-            .filter(|s| !s.is_empty())
-            .map(str::parse)
-            .collect()
-    })?;
+    let at = at_times(rest)?;
     let gaps: Vec<f64> = opt(rest, "--gap-ms")
         .unwrap_or_else(|| "50,350".into())
         .split(',')
@@ -565,13 +569,10 @@ fn phaseat(w: &Wav, rest: &[String]) -> Result<(), Box<dyn Error>> {
             println!("at {t:.3} s: out of range");
             continue;
         };
-        let mut d = (pa - pb) / (2.0 * std::f64::consts::PI) * period_ms;
-        while d > period_ms / 2.0 {
-            d -= period_ms;
-        }
-        while d <= -period_ms / 2.0 {
-            d += period_ms;
-        }
+        let d = wrap(
+            (pa - pb) / (2.0 * std::f64::consts::PI) * period_ms,
+            period_ms,
+        );
         worst = worst.max(d.abs());
         println!(
             "at {t:8.3} s: {freq} Hz phase shift {d:+.3} ms (amp before {:.1} dB, after {:.1} dB)",

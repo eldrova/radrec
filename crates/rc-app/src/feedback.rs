@@ -8,6 +8,8 @@
 //! So: a **sound** while the audio stage is capturing a game, and otherwise a small **notice**
 //! window that the screen capture is told to leave out (see [`crate::notice`]).
 
+use std::time::Duration;
+
 use crate::engine::AudioCapture;
 use crate::notice;
 use crate::sound::{self, Cue};
@@ -67,10 +69,52 @@ pub fn give(cue: Cue, audio: AudioCapture, volume: u8) {
     }
 }
 
+/// A recording's length as `m:ss`, from an hour on `h:mm:ss`.
+pub fn clock_text(elapsed: Duration) -> String {
+    let s = elapsed.as_secs();
+    if s < 3600 {
+        format!("{}:{:02}", s / 60, s % 60)
+    } else {
+        format!("{}:{:02}:{:02}", s / 3600, s % 3600 / 60, s % 60)
+    }
+}
+
+/// How long until the next reminder of a recording that has run for `elapsed`: reminders fall
+/// on whole multiples of `interval`. One due in under two seconds counts as the one being shown
+/// now (the timer that asks may be a moment early).
+pub fn next_reminder(elapsed: Duration, interval: Duration) -> Duration {
+    let interval_ms = interval.as_millis().max(1);
+    let into = u64::try_from(elapsed.as_millis() % interval_ms).unwrap_or(0);
+    let left = interval.saturating_sub(Duration::from_millis(into));
+    if left < Duration::from_secs(2) {
+        left + interval
+    } else {
+        left
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::engine::AudioFallback;
+
+    #[test]
+    fn elapsed_time_reads_like_a_clock() {
+        let text = |s| clock_text(Duration::from_secs(s));
+        assert_eq!(text(5), "0:05");
+        assert_eq!(text(125), "2:05");
+        assert_eq!(text(3725), "1:02:05");
+    }
+
+    #[test]
+    fn reminders_fall_on_multiples_of_the_interval() {
+        let (ms, half_hour) = (Duration::from_millis, Duration::from_secs(1800));
+        assert_eq!(next_reminder(Duration::ZERO, half_hour), half_hour);
+        assert_eq!(next_reminder(ms(600_000), half_hour), ms(1_200_000));
+        // The timer fired a moment early or late: the next one is a whole interval away.
+        assert_eq!(next_reminder(ms(1_799_990), half_hour), ms(1_800_010));
+        assert_eq!(next_reminder(ms(1_800_200), half_hour), ms(1_799_800));
+    }
 
     #[test]
     fn a_sound_is_only_played_when_it_cannot_be_recorded() {

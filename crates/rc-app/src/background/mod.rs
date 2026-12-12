@@ -88,6 +88,8 @@ pub enum Event {
         wparam: usize,
         lparam: isize,
     },
+    /// The running recording is due to remind the user of itself.
+    Reminder,
     /// The user picked this entry of the tray menu.
     Menu(usize),
     /// A [`Command`] code from another process.
@@ -105,6 +107,7 @@ impl Event {
         match msg {
             WM_HOTKEY => Some(Self::Hotkey(wparam.0)),
             WM_TIMER if Hotkeys::is_timer(wparam.0) => Some(Self::Timer(wparam.0)),
+            WM_TIMER if wparam.0 == app::REMINDER_TIMER => Some(Self::Reminder),
             WM_APP_ENGINE => Some(Self::Engine),
             WM_APP_TRAY => Some(Self::Tray {
                 wparam: wparam.0,
@@ -350,6 +353,7 @@ pub fn run(exe: PathBuf) -> anyhow::Result<()> {
             picture: status::PictureHistory::default(),
         },
         settings_child: None,
+        recording_since: None,
     };
     app.apply_config(ApplyWhen::Startup);
     if let Some(first) = outcome.issues.first() {

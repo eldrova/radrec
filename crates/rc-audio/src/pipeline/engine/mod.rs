@@ -11,7 +11,7 @@ use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Threading::WaitForMultipleObjects;
 
 use super::framer::{BlockEncoder, Framer};
-use super::helpers::{f64_from_i64, f64_to_i64, report_ready};
+use super::helpers::{f64_to_i64, report_ready};
 use super::slot::{Placement, Slot};
 use super::{
     AudioFault, AudioSource, AudioStats, BLOCK, Command, DEVICE_CHECK, DEVICE_RECHECK, Fallback,
@@ -19,6 +19,7 @@ use super::{
     SYSTEM_RETRY_MS, Shared, SystemCapture, WAIT_MS,
 };
 use crate::aac::{AacEncoder, FRAME_SAMPLES};
+use crate::dsp::align::i64_to_f64;
 use crate::dsp::mixer::{Mixer, to_i16};
 use crate::error::Error;
 use crate::loopback::{
@@ -505,18 +506,14 @@ impl Engine {
         }
         self.mixer.discard_before(self.out_pos);
         self.stats.frames_out = self.out_pos;
-        self.stats.qpc_frames = f64_from_i64(target + self.latency_frames);
+        self.stats.qpc_frames = i64_to_f64(target + self.latency_frames);
     }
 
     /// The clock is further ahead than we fill with silence: jump to
     /// `resume`.
     fn break_timeline(&mut self, resume: i64) {
         let at = self.out_pos;
-        if !self.pcm.is_empty() {
-            let start = self.out_pos - i64::try_from(self.pcm.len() / 2).unwrap_or(0);
-            self.pcm.resize(FRAME_SAMPLES * 2, 0);
-            self.encode_block(start);
-        }
+        self.flush_partial_block();
         self.out_pos = resume;
         self.stats.timeline_breaks += 1;
         self.timeline_break = Some(AudioFault::TimelineDiscontinuity {
@@ -542,13 +539,17 @@ impl Engine {
         self.pcm.clear();
     }
 
-    fn finish(&mut self) {
+    /// Encodes what is left in `pcm`, padded with silence to a full frame.
+    fn flush_partial_block(&mut self) {
         if !self.pcm.is_empty() {
-            // Pad the last partial frame with silence.
             let start = self.out_pos - i64::try_from(self.pcm.len() / 2).unwrap_or(0);
             self.pcm.resize(FRAME_SAMPLES * 2, 0);
             self.encode_block(start);
         }
+    }
+
+    fn finish(&mut self) {
+        self.flush_partial_block();
         let output = &mut self.output;
         self.framer
             .finish(&mut |pts, data| output.deliver(pts, data));

@@ -76,6 +76,14 @@ const RESERVED_NAMES: [&str; 22] = [
     "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 ];
 
+/// Whether `name` is one of [`RESERVED_NAMES`], with or without an extension.
+pub fn is_reserved_name(name: &str) -> bool {
+    let base = name.split('.').next().unwrap_or_default().trim_end();
+    RESERVED_NAMES
+        .iter()
+        .any(|reserved| base.eq_ignore_ascii_case(reserved))
+}
+
 /// The name of the subfolder a clip or recording goes in, and the start of its file name: the
 /// game's name made safe for a folder, or [`DESKTOP_NAME`] when no game is running.
 pub fn game_folder(game: Option<&str>) -> String {
@@ -83,11 +91,7 @@ pub fn game_folder(game: Option<&str>) -> String {
         return DESKTOP_NAME.to_owned();
     };
     let name = sanitize_name(game);
-    let base = name.split('.').next().unwrap_or_default().trim_end();
-    if RESERVED_NAMES
-        .iter()
-        .any(|reserved| base.eq_ignore_ascii_case(reserved))
-    {
+    if is_reserved_name(&name) {
         format!("{name} ({UNNAMED_GAME})")
     } else {
         name

@@ -139,13 +139,9 @@ fn open_watch(source: AudioSource) -> Option<ProcessWatch> {
 }
 
 impl AudioPipeline {
-    /// Starts capturing system audio, aligned to `epoch`. Every AAC frame is
-    /// passed to `on_packet` on the audio thread; keep it short.
-    pub fn start(epoch: Epoch, on_packet: PacketSink) -> Result<Self, Error> {
-        Self::start_with(epoch, PipelineOptions::default(), on_packet)
-    }
-
-    /// [`AudioPipeline::start`] with options.
+    /// Starts capturing system audio (or `options.initial_source`), aligned
+    /// to `epoch`. Every AAC frame is passed to `on_packet` on the audio
+    /// thread; keep it short.
     ///
     /// Fails only if the audio thread or the AAC encoder cannot be set up.
     /// A missing render endpoint is not an error: the stream is silence

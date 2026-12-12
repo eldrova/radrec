@@ -134,11 +134,7 @@ impl Engine {
                 }
             }
             (AudioSource::Game { pid }, GameState::Starting(p)) if p != pid => self.retire_game(),
-            (AudioSource::System, GameState::Running(p)) => {
-                self.mixer.fade_game(self.fade_pos_now(), 0.0, FADE_FRAMES);
-                self.game_state = GameState::Leaving(p);
-            }
-            (AudioSource::Game { pid }, GameState::Running(p)) if p != pid => {
+            (wanted, GameState::Running(p)) if wanted != (AudioSource::Game { pid: p }) => {
                 self.mixer.fade_game(self.fade_pos_now(), 0.0, FADE_FRAMES);
                 self.game_state = GameState::Leaving(p);
             }
@@ -187,15 +183,13 @@ impl Engine {
                     pid,
                     "game process could not be opened; staying on system audio"
                 );
-                self.fallback = Some(Fallback::GameCaptureFailed { pid });
-                self.failed_pid = Some(pid);
+                self.fall_back(Fallback::GameCaptureFailed { pid });
                 return;
             }
         };
         if watch.has_exited() {
             tracing::info!(pid, "game process has already exited");
-            self.fallback = Some(Fallback::GameExited { pid });
-            self.failed_pid = Some(pid);
+            self.fall_back(Fallback::GameExited { pid });
             return;
         }
         // Set up now, started by `launch_game` at the right moment.
@@ -213,8 +207,7 @@ impl Engine {
             }
             Err(e) => {
                 tracing::warn!(pid, "game capture failed to start: {e}");
-                self.fallback = Some(Fallback::GameCaptureFailed { pid });
-                self.failed_pid = Some(pid);
+                self.fall_back(Fallback::GameCaptureFailed { pid });
             }
         }
     }

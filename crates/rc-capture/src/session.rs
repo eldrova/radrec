@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 
 use windows::Foundation::{TimeSpan, TypedEventHandler};
 use windows::Graphics::Capture::{
@@ -26,18 +25,10 @@ use windows::Win32::System::WinRT::Direct3D11::{
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::core::{IInspectable, Interface};
 
-use crate::capture::{Border, CursorCapture};
+use crate::capture::{Border, CaptureConfig, CursorCapture};
 use crate::clock::qpc_ticks;
-use crate::device::{GraphicsDevice, monitor_name, target_monitor};
+use crate::device::{GraphicsDevice, captured_monitor, monitor_name};
 use crate::{Context, Error};
-
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct SessionOptions {
-    pub(crate) cursor: CursorCapture,
-    pub(crate) border: Border,
-    pub(crate) min_update_interval: Duration,
-    pub(crate) buffers: u32,
-}
 
 /// Asks Windows for permission to capture without the yellow border. Needed
 /// once per process before `IsBorderRequired` can be turned off; an
@@ -90,11 +81,8 @@ impl From<HMONITOR> for MonitorHandle {
 impl Session {
     /// Starts capturing the target monitor (the primary one unless a test
     /// overrides it, see [`crate::MONITOR_OVERRIDE`]).
-    pub(crate) fn start(
-        graphics: &GraphicsDevice,
-        options: &SessionOptions,
-    ) -> Result<Self, Error> {
-        let monitor = target_monitor();
+    pub(crate) fn start(graphics: &GraphicsDevice, config: &CaptureConfig) -> Result<Self, Error> {
+        let monitor = captured_monitor();
         let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
             .context("GraphicsCaptureItem interop factory")?;
         // SAFETY: `monitor` is a handle value just returned by the system; an
@@ -107,7 +95,7 @@ impl Session {
 
         // One buffer is always held by the capture (see `Gpu::held`), so
         // fewer than two would never deliver a second frame.
-        let buffers = i32::try_from(options.buffers.clamp(2, 8)).unwrap_or(2);
+        let buffers = i32::try_from(config.tuning.frame_pool_buffers.clamp(2, 8)).unwrap_or(2);
         let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
             &device,
             DirectXPixelFormat::B8G8R8A8UIntNormalized,
@@ -121,16 +109,16 @@ impl Session {
 
         // Optional properties: each exists from some Windows build on, so a
         // failure is logged and capture goes on without it.
-        let cursor = matches!(options.cursor, CursorCapture::Shown);
+        let cursor = matches!(config.cursor, CursorCapture::Shown);
         if let Err(error) = session.SetIsCursorCaptureEnabled(cursor) {
             tracing::warn!(%error, "IsCursorCaptureEnabled could not be set");
         }
-        let border = matches!(options.border, Border::Shown);
+        let border = matches!(config.tuning.border, Border::Shown);
         if let Err(error) = session.SetIsBorderRequired(border) {
             tracing::warn!(%error, "IsBorderRequired could not be set");
         }
         let interval = TimeSpan {
-            duration: i64::try_from(options.min_update_interval.as_nanos() / 100)
+            duration: i64::try_from(config.tuning.min_update_interval.as_nanos() / 100)
                 .unwrap_or(i64::MAX),
         };
         if let Err(error) = session.SetMinUpdateInterval(interval) {
@@ -159,7 +147,7 @@ impl Session {
             width = size.Width,
             height = size.Height,
             buffers,
-            min_update_interval_us = options.min_update_interval.as_micros(),
+            min_update_interval_us = config.tuning.min_update_interval.as_micros(),
             "capture session started"
         );
         Ok(Self {
@@ -189,7 +177,7 @@ impl Session {
 
     /// True while the session's monitor is still the one to capture.
     pub(crate) fn monitor_is_target(&self) -> bool {
-        self.monitor == target_monitor().into()
+        self.monitor == captured_monitor().into()
     }
 
     /// Makes the session behave as if it had silently stopped delivering

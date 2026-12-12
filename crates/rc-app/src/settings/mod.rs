@@ -9,7 +9,8 @@ pub mod theme;
 mod win;
 
 use std::path::PathBuf;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, RichText};
 
@@ -25,25 +26,39 @@ use theme::Tone;
 /// How often a capturing hotkey field looks for the key that was pressed.
 const CAPTURE_POLL: Duration = Duration::from_millis(30);
 
-/// `RC_SETTINGS_AT=X,Y` (only in a `diagnostics` build) puts the window's top-left corner there
-/// and shows it without taking the focus. Only for tests, which must keep their windows off the
-/// monitor the user is working on.
-fn test_position() -> Option<[f32; 2]> {
-    #[cfg(feature = "diagnostics")]
-    {
-        let text = std::env::var("RC_SETTINGS_AT").ok()?;
-        let (x, y) = text.split_once(',')?;
-        Some([x.trim().parse().ok()?, y.trim().parse().ok()?])
+/// The RadREC logo at 64 x 64, straight-alpha RGBA, made by `build.rs`.
+const WINDOW_ICON: &[u8; 64 * 64 * 4] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/window_icon.rgba"));
+
+/// What the settings and editor windows share: the logo, the glow renderer and a centred
+/// place. A test names another place in `test_variable` (see [`crate::test_position`]); the
+/// window is then shown there without taking the focus.
+pub fn native_options(
+    viewport: egui::ViewportBuilder,
+    test_variable: &str,
+) -> eframe::NativeOptions {
+    let mut viewport = viewport.with_icon(egui::IconData {
+        rgba: WINDOW_ICON.to_vec(),
+        width: 64,
+        height: 64,
+    });
+    let at = crate::test_position::<f32>(test_variable);
+    if let Some(at) = at {
+        viewport = viewport.with_position(at).with_active(false);
     }
-    #[cfg(not(feature = "diagnostics"))]
-    {
-        None
+    eframe::NativeOptions {
+        viewport,
+        renderer: eframe::Renderer::Glow,
+        centered: at.is_none(),
+        ..Default::default()
     }
 }
 
-/// The RadREC logo at 64 x 64, straight-alpha RGBA, made by `build.rs`.
-pub const WINDOW_ICON: &[u8; 64 * 64 * 4] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/window_icon.rgba"));
+/// How long the record button counts down.
+const COUNTDOWN: Duration = Duration::from_secs(3);
+const CLOSE_ANIMATION: Duration = Duration::from_millis(250);
+/// The countdown ran out: the recording starts once the window has closed.
+static START_RECORDING: AtomicBool = AtomicBool::new(false);
 
 /// Runs the settings window until it is closed. The caller holds the single-instance mutex.
 pub fn run() -> anyhow::Result<()> {
@@ -51,27 +66,12 @@ pub fn run() -> anyhow::Result<()> {
     let default_output = paths::default_output_folder()?;
     let outcome = config::load(&config_path, &Config::with_defaults(default_output));
 
-    let icon = egui::IconData {
-        rgba: WINDOW_ICON.to_vec(),
-        width: 64,
-        height: 64,
-    };
-    let mut viewport = egui::ViewportBuilder::default()
+    let viewport = egui::ViewportBuilder::default()
         .with_title(ipc::SETTINGS_TITLE)
         .with_inner_size([540.0, 760.0])
         .with_min_inner_size([480.0, 460.0])
-        .with_maximize_button(false)
-        .with_icon(icon);
-    let at = test_position();
-    if let Some(at) = at {
-        viewport = viewport.with_position(at).with_active(false);
-    }
-    let options = eframe::NativeOptions {
-        viewport,
-        renderer: eframe::Renderer::Glow,
-        centered: at.is_none(),
-        ..Default::default()
-    };
+        .with_maximize_button(false);
+    let options = native_options(viewport, "RC_SETTINGS_AT");
     let app = SettingsApp::new(config_path, outcome);
     eframe::run_native(
         "RadREC.Settings",
@@ -84,6 +84,11 @@ pub fn run() -> anyhow::Result<()> {
     )
     .map_err(|e| anyhow::anyhow!("settings window failed: {e}"))?;
     tracing::info!("settings closed");
+    if START_RECORDING.load(Ordering::Relaxed) {
+        // The window is gone, but its closing animation is still on the screen.
+        std::thread::sleep(CLOSE_ANIMATION);
+        ipc::send(Command::StartRecording)?;
+    }
     Ok(())
 }
 
@@ -110,12 +115,17 @@ struct SettingsApp {
     /// Why the recordings folder cannot be used, shown next to the field.
     folder_error: Option<String>,
     capturing: Option<HotkeyField>,
+    /// The hotkeys the file had when this window opened (save clip, toggle recording). The
+    /// user saw the advice about them when they chose them, so it is not repeated.
+    opened_hotkeys: (hotkey::Hotkey, hotkey::Hotkey),
     /// Result of probing a newly captured combination: field and message.
     probe_notes: Vec<(HotkeyField, String)>,
     custom_replay: bool,
     new_entry: [String; 2],
     running: Option<Vec<RunningProgram>>,
     status: Option<(String, Tone)>,
+    /// When the record button's countdown ends.
+    countdown: Option<Instant>,
     confirm_close: bool,
     allow_close: bool,
     /// The window's key messages can be read (see [`capture`]).
@@ -127,6 +137,10 @@ impl SettingsApp {
         let custom_replay = !REPLAY_PRESETS.contains(&outcome.config.replay_seconds);
         Self {
             config_path,
+            opened_hotkeys: (
+                outcome.config.hotkey_save_clip,
+                outcome.config.hotkey_toggle_recording,
+            ),
             saved: outcome.config.clone(),
             draft: outcome.config,
             needs_rewrite: !outcome.issues.is_empty(),
@@ -138,6 +152,7 @@ impl SettingsApp {
             new_entry: [String::new(), String::new()],
             running: None,
             status: None,
+            countdown: None,
             confirm_close: false,
             allow_close: false,
             capture_ready: false,
@@ -153,6 +168,29 @@ impl SettingsApp {
     /// problems and should be replaced by a clean one.
     fn can_save(&self) -> bool {
         self.changed() || self.needs_rewrite
+    }
+
+    /// The hotkey a field shows.
+    fn hotkey(&self, field: HotkeyField) -> hotkey::Hotkey {
+        match field {
+            HotkeyField::SaveClip => self.draft.hotkey_save_clip,
+            HotkeyField::ToggleRecording => self.draft.hotkey_toggle_recording,
+        }
+    }
+
+    /// The advice about a field's hotkey (it may clash with a game or another program), only
+    /// for a combination chosen in this window: once the window is opened again the choice is
+    /// taken as made and the advice is gone.
+    fn hotkey_advice(&self, field: HotkeyField) -> Option<String> {
+        let current = self.hotkey(field);
+        let opened = match field {
+            HotkeyField::SaveClip => self.opened_hotkeys.0,
+            HotkeyField::ToggleRecording => self.opened_hotkeys.1,
+        };
+        match hotkey::check(current) {
+            Verdict::Warning(advice) if current != opened => Some(advice),
+            Verdict::Ok | Verdict::Warning(_) | Verdict::Rejected(_) => None,
+        }
     }
 
     fn start_capture(&mut self, field: HotkeyField) {
@@ -384,6 +422,7 @@ impl eframe::App for SettingsApp {
                         }
                         self.replay_section(ui);
                         self.hotkey_section(ui);
+                        self.record_section(ui);
                         self.output_section(ui);
                         self.general_section(ui);
                         self.games_section(ui);
@@ -476,6 +515,36 @@ mod tests {
         // Nothing to revert and no reason to ask before closing, but Save is offered.
         assert!(!a.changed());
         assert!(a.can_save());
+    }
+
+    #[test]
+    fn hotkey_advice_is_shown_only_for_a_combination_chosen_in_this_window() {
+        let f9: hotkey::Hotkey = "F9".parse().unwrap();
+        assert!(matches!(hotkey::check(f9), Verdict::Warning(_)));
+        let outcome = |config| config::LoadOutcome {
+            config,
+            issues: Vec::new(),
+            backup: None,
+        };
+
+        // Chosen now: the advice is shown, and stays after saving while the window is open.
+        let mut a = app(outcome(defaults()));
+        assert_eq!(a.hotkey_advice(HotkeyField::SaveClip), None);
+        a.draft.hotkey_save_clip = f9;
+        assert!(a.hotkey_advice(HotkeyField::SaveClip).is_some());
+        assert_eq!(a.hotkey_advice(HotkeyField::ToggleRecording), None);
+        a.saved.clone_from(&a.draft);
+        assert!(a.hotkey_advice(HotkeyField::SaveClip).is_some());
+
+        // Already in the file when the window opens: not repeated.
+        let mut a = app(outcome(Config {
+            hotkey_save_clip: f9,
+            ..defaults()
+        }));
+        assert_eq!(a.hotkey_advice(HotkeyField::SaveClip), None);
+        // The same combination moved to the other action is a new choice there.
+        a.draft.hotkey_toggle_recording = f9;
+        assert!(a.hotkey_advice(HotkeyField::ToggleRecording).is_some());
     }
 
     #[test]

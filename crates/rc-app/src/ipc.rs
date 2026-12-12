@@ -3,18 +3,21 @@
 //! message that carries a [`Command`].
 #![expect(unsafe_code, reason = "Win32 mutex and window message FFI")]
 
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM,
     WPARAM,
 };
-use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId};
+use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, FindWindowExW, FindWindowW, GetWindowThreadProcessId, IsIconic,
-    PostMessageW, RegisterWindowMessageW, SW_RESTORE, SetForegroundWindow, ShowWindow, WM_CLOSE,
+    AllowSetForegroundWindow, FindWindowExW, FindWindowW, GetPropW, GetWindowThreadProcessId,
+    IsIconic, PostMessageW, RegisterWindowMessageW, RemovePropW, SW_RESTORE, SetForegroundWindow,
+    SetPropW, ShowWindow, WM_CLOSE,
 };
 use windows::core::{HSTRING, PCWSTR, w};
+
+use crate::engine::RecordingState;
 
 /// Window class of the background process's hidden top-level window.
 pub const BACKGROUND_CLASS: PCWSTR = w!("RadREC.Background");
@@ -43,15 +46,20 @@ pub enum Command {
     ResumeHotkeys,
     /// Exit cleanly.
     Quit,
+    /// The settings window's record button. Each does nothing if that is the state already.
+    StartRecording,
+    StopRecording,
 }
 
 impl Command {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 7] = [
         Self::OpenSettings,
         Self::ReloadConfig,
         Self::SuspendHotkeys,
         Self::ResumeHotkeys,
         Self::Quit,
+        Self::StartRecording,
+        Self::StopRecording,
     ];
 
     pub fn code(self) -> usize {
@@ -61,6 +69,8 @@ impl Command {
             Self::SuspendHotkeys => 3,
             Self::ResumeHotkeys => 4,
             Self::Quit => 5,
+            Self::StartRecording => 6,
+            Self::StopRecording => 7,
         }
     }
 
@@ -79,6 +89,55 @@ pub fn command_message() -> u32 {
 pub fn find_background() -> Option<HWND> {
     // SAFETY: plain call with a static class name; a null title matches any window of the class.
     unsafe { FindWindowW(BACKGROUND_CLASS, PCWSTR::null()) }.ok()
+}
+
+/// Property of the background window: when the running recording started, in Unix
+/// milliseconds; absent while nothing is recorded. The settings window reads it.
+const RECORDING_SINCE: PCWSTR = w!("RadREC.RecordingSince");
+
+fn unix_millis() -> usize {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    now.map_or(0, |d| usize::try_from(d.as_millis()).unwrap_or(0))
+}
+
+/// What the background process records, as it published it on its window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Recording {
+    NoBackground,
+    Idle,
+    /// A recording has been running for this long.
+    Running(Duration),
+}
+
+/// The background process tells the settings window that a recording started now, or ended.
+pub fn publish_recording(background: HWND, state: RecordingState) {
+    match state {
+        RecordingState::Recording => {
+            let since = HANDLE(std::ptr::without_provenance_mut(unix_millis()));
+            // SAFETY: the caller's own window and a static name; the "handle" is a plain number
+            // that is only ever read back as one.
+            if let Err(e) = unsafe { SetPropW(background, RECORDING_SINCE, Some(since)) } {
+                tracing::warn!(error = %e, "cannot publish the recording state");
+            }
+        }
+        RecordingState::Idle => {
+            // SAFETY: as above. An error only means the property was not there.
+            let _ = unsafe { RemovePropW(background, RECORDING_SINCE) };
+        }
+    }
+}
+
+pub fn recording() -> Recording {
+    let Some(hwnd) = find_background() else {
+        return Recording::NoBackground;
+    };
+    // SAFETY: a window's properties may be read from another process; a stale handle gives null.
+    let since = unsafe { GetPropW(hwnd, RECORDING_SINCE) }.0.addr();
+    if since == 0 {
+        return Recording::Idle;
+    }
+    let millis = unix_millis().saturating_sub(since);
+    Recording::Running(Duration::from_millis(u64::try_from(millis).unwrap_or(0)))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -181,11 +240,6 @@ pub fn focus_settings_window() -> bool {
         }
         Err(_) => false,
     }
-}
-
-pub fn current_pid() -> u32 {
-    // SAFETY: GetCurrentProcessId takes no arguments and cannot fail.
-    unsafe { GetCurrentProcessId() }
 }
 
 /// Owns a named mutex for the lifetime of a process mode.

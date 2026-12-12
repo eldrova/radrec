@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{ERROR_HOTKEY_ALREADY_REGISTERED, HWND, LPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey,
-    VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    VK_CONTROL, VK_LCONTROL, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::Input::{
     GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT,
@@ -414,8 +414,17 @@ impl Hotkeys {
         if self.suspended || !self.raw_registered {
             return;
         }
+        let ours = |b: &Binding| b.registered && b.hotkey.key.vk() == key.vk;
+        if !self.bindings.iter().any(ours) {
+            return;
+        }
+        let mut pressed = current_modifiers();
+        if alt_gr_down() {
+            let bound = self.bindings.iter().filter(|b| ours(b));
+            pressed = alt_gr_as_alt(pressed, bound.map(|b| b.hotkey.modifiers));
+        }
         for b in &mut self.bindings {
-            if !b.registered || b.hotkey.key.vk() != key.vk {
+            if !ours(b) {
                 continue;
             }
             if key.transition == KeyTransition::Up {
@@ -426,7 +435,7 @@ impl Hotkeys {
                 continue; // auto-repeat
             }
             let action = b.action;
-            if current_modifiers() == b.hotkey.modifiers
+            if pressed == b.hotkey.modifiers
                 && self.dedup.on_raw_press(action, Instant::now()) == RawDecision::StartTimer
             {
                 let grace = u32::try_from(RAW_GRACE.as_millis()).unwrap_or(40);
@@ -522,6 +531,23 @@ fn key_down(vk: u16) -> bool {
     state < 0
 }
 
+/// Right Alt on a keyboard layout with AltGr (Turkish Q) is reported as Ctrl+Alt, so
+/// `RegisterHotKey` never matches it to an `Alt+key` hotkey. The raw path reads it as Alt,
+/// unless Ctrl+Alt+key is bound itself (`bound`: the modifiers of the hotkeys on this key).
+fn alt_gr_as_alt(pressed: Modifiers, mut bound: impl Iterator<Item = Modifiers>) -> Modifiers {
+    if bound.any(|modifiers| modifiers == pressed) {
+        pressed
+    } else {
+        pressed.without(Modifiers::CTRL)
+    }
+}
+
+/// Right Alt with the left Ctrl that an AltGr layout adds to it. Left Ctrl + right Alt held by
+/// hand looks the same.
+fn alt_gr_down() -> bool {
+    key_down(VK_RMENU.0) && key_down(VK_LCONTROL.0) && !key_down(VK_RCONTROL.0)
+}
+
 fn current_modifiers() -> Modifiers {
     let mut m = Modifiers::NONE;
     if key_down(VK_CONTROL.0) {
@@ -542,6 +568,20 @@ fn current_modifiers() -> Modifiers {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn right_alt_on_an_alt_gr_layout_counts_as_alt_unless_ctrl_alt_is_bound() {
+        let ctrl_alt = Modifiers::CTRL.union(Modifiers::ALT);
+        let defaults = [Modifiers::NONE, Modifiers::ALT];
+        assert_eq!(
+            alt_gr_as_alt(ctrl_alt, defaults.into_iter()),
+            Modifiers::ALT
+        );
+        assert_eq!(
+            alt_gr_as_alt(ctrl_alt, [Modifiers::ALT, ctrl_alt].into_iter()),
+            ctrl_alt
+        );
+    }
 
     #[test]
     fn hotkey_first_then_raw_fires_once() {

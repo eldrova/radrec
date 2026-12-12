@@ -127,11 +127,7 @@ fn stub_worker(mut settings: EngineSettings, events: &EventSink, rx: &Receiver<S
                 Some(started) => {
                     state.recording = RecordingState::Idle;
                     events.send(EngineEvent::StateChanged(state.clone()));
-                    let path = settings
-                        .recordings_folder
-                        .join(format!("Recording_{}.mp4", unix_seconds()));
-                    let duration = started.elapsed().unwrap_or_default();
-                    events.send(EngineEvent::RecordingFinished { path, duration });
+                    finish_recording(&settings, events, started);
                 }
             },
             StubCommand::Apply(new) => settings = new,
@@ -139,13 +135,17 @@ fn stub_worker(mut settings: EngineSettings, events: &EventSink, rx: &Receiver<S
         }
     }
     if let Some(started) = recording_started {
-        let path = settings
-            .recordings_folder
-            .join(format!("Recording_{}.mp4", unix_seconds()));
-        let duration = started.elapsed().unwrap_or_default();
-        events.send(EngineEvent::RecordingFinished { path, duration });
+        finish_recording(&settings, events, started);
     }
     tracing::info!("stub engine stopped");
+}
+
+fn finish_recording(settings: &EngineSettings, events: &EventSink, started: SystemTime) {
+    let path = settings
+        .recordings_folder
+        .join(format!("Recording_{}.mp4", unix_seconds()));
+    let duration = started.elapsed().unwrap_or_default();
+    events.send(EngineEvent::RecordingFinished { path, duration });
 }
 
 fn unix_seconds() -> u64 {

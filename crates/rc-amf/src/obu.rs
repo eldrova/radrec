@@ -114,16 +114,12 @@ impl<'a> Obu<'a> {
 #[derive(Debug, Clone)]
 pub struct ObuReader<'a> {
     rest: &'a [u8],
-    failed: bool,
 }
 
 impl<'a> ObuReader<'a> {
     #[must_use]
     pub fn new(data: &'a [u8]) -> Self {
-        Self {
-            rest: data,
-            failed: false,
-        }
+        Self { rest: data }
     }
 
     fn read(&mut self) -> Result<Obu<'a>, Error> {
@@ -172,11 +168,14 @@ impl<'a> Iterator for ObuReader<'a> {
     type Item = Result<Obu<'a>, Error>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.failed || self.rest.is_empty() {
+        if self.rest.is_empty() {
             return None;
         }
         let item = self.read();
-        self.failed = item.is_err();
+        if item.is_err() {
+            // Nothing after a malformed OBU can be trusted.
+            self.rest = &[];
+        }
         Some(item)
     }
 }
@@ -184,10 +183,14 @@ impl<'a> Iterator for ObuReader<'a> {
 /// The first sequence header OBU in `data`, whole (header, size field and
 /// payload), or `None` if there is none.
 pub fn sequence_header_obu(data: &[u8]) -> Result<Option<&[u8]>, Error> {
+    Ok(first_sequence_header(data)?.map(|obu| obu.bytes))
+}
+
+fn first_sequence_header(data: &[u8]) -> Result<Option<Obu<'_>>, Error> {
     for obu in ObuReader::new(data) {
         let obu = obu?;
         if obu.obu_type == ObuType::SequenceHeader {
-            return Ok(Some(obu.bytes));
+            return Ok(Some(obu));
         }
     }
     Ok(None)
@@ -218,21 +221,17 @@ impl SequenceHeaderStart {
     /// Finds the sequence header OBU in `data` (for example AMF's
     /// `Av1ExtraData`) and reads its first fields.
     pub fn parse(data: &[u8]) -> Result<Self, Error> {
-        for obu in ObuReader::new(data) {
-            let obu = obu?;
-            if obu.obu_type == ObuType::SequenceHeader {
-                let first = *obu
-                    .payload
-                    .first()
-                    .ok_or(Error::UnexpectedOutput("empty sequence header OBU"))?;
-                return Ok(Self {
-                    profile: first >> 5,
-                    still_picture: first & 0x10 != 0,
-                    reduced_still_picture_header: first & 0x08 != 0,
-                });
-            }
-        }
-        Err(Error::UnexpectedOutput("no sequence header OBU found"))
+        let obu = first_sequence_header(data)?
+            .ok_or(Error::UnexpectedOutput("no sequence header OBU found"))?;
+        let first = *obu
+            .payload
+            .first()
+            .ok_or(Error::UnexpectedOutput("empty sequence header OBU"))?;
+        Ok(Self {
+            profile: first >> 5,
+            still_picture: first & 0x10 != 0,
+            reduced_still_picture_header: first & 0x08 != 0,
+        })
     }
 }
 

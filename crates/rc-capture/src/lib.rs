@@ -143,6 +143,14 @@ pub(crate) fn is_device_lost_code(code: windows::core::HRESULT) -> bool {
         || code == DXGI_ERROR_DRIVER_INTERNAL_ERROR
 }
 
+/// A call that reported success but did not return what it creates.
+pub(crate) fn missing(context: &'static str) -> Error {
+    Error::Windows {
+        context,
+        source: windows::core::Error::empty(),
+    }
+}
+
 /// Attaches the name of the failing call to a `windows` crate result.
 pub(crate) trait Context<T> {
     fn context(self, context: &'static str) -> Result<T, Error>;

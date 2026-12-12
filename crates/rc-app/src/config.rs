@@ -24,6 +24,9 @@ pub const REPLAY_MAX_SECONDS: u32 = 600;
 pub const DEFAULT_FEEDBACK_VOLUME: u8 = 50;
 pub const MAX_FEEDBACK_VOLUME: u8 = 100;
 
+/// How often a running recording reminds the user of itself, in minutes: the choices offered.
+pub const REMINDER_PRESETS: [u32; 3] = [15, 30, 60];
+
 pub const CLIPS_SUBFOLDER: &str = "Clips";
 pub const RECORDINGS_SUBFOLDER: &str = "Recordings";
 
@@ -69,6 +72,10 @@ pub struct Config {
     pub feedback_sounds: bool,
     /// Percent, 0..=[`MAX_FEEDBACK_VOLUME`].
     pub feedback_volume: u8,
+    /// While recording, a notice shows the recording's length every
+    /// `recording_reminder_minutes` (one of [`REMINDER_PRESETS`]).
+    pub recording_reminder: bool,
+    pub recording_reminder_minutes: u32,
     pub capture_cursor: bool,
     pub quality: Quality,
     /// File names of clips and recordings; see [`crate::file_name`].
@@ -90,6 +97,8 @@ impl Config {
             start_with_windows: true,
             feedback_sounds: true,
             feedback_volume: DEFAULT_FEEDBACK_VOLUME,
+            recording_reminder: true,
+            recording_reminder_minutes: 30,
             capture_cursor: true,
             quality: Quality::Medium,
             file_name_format: file_name::DEFAULT_FORMAT.to_owned(),
@@ -128,6 +137,9 @@ impl Config {
             problems.push(format!(
                 "The sound volume must be between 0 and {MAX_FEEDBACK_VOLUME} %."
             ));
+        }
+        if !REMINDER_PRESETS.contains(&self.recording_reminder_minutes) {
+            problems.push("The recording reminder must be every 15, 30 or 60 minutes.".to_owned());
         }
         if let Err(problem) = file_name::check(&self.file_name_format) {
             problems.push(problem);
@@ -231,6 +243,8 @@ pub fn parse_lenient(text: &str, defaults: &Config) -> (Config, Vec<String>) {
     field!(start_with_windows);
     field!(feedback_sounds);
     field!(feedback_volume);
+    field!(recording_reminder);
+    field!(recording_reminder_minutes);
     field!(capture_cursor);
     field!(quality);
     field!(file_name_format);
@@ -298,6 +312,13 @@ fn repair(cfg: &mut Config, defaults: &Config, issues: &mut Vec<String>) {
             cfg.feedback_volume
         ));
         cfg.feedback_volume = MAX_FEEDBACK_VOLUME;
+    }
+    if !REMINDER_PRESETS.contains(&cfg.recording_reminder_minutes) {
+        issues.push(format!(
+            "The recording reminder of {} minutes is not offered; it was set to {}.",
+            cfg.recording_reminder_minutes, defaults.recording_reminder_minutes
+        ));
+        cfg.recording_reminder_minutes = defaults.recording_reminder_minutes;
     }
     if let Err(problem) = file_name::check(&cfg.file_name_format) {
         issues.push(format!(

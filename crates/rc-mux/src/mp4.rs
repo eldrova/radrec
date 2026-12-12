@@ -8,6 +8,7 @@ use crate::Error;
 use crate::aac::{self, AacRates};
 use crate::av1::SequenceHeader;
 use crate::boxes::{BoxBuf, u32_field};
+use crate::timing;
 
 pub(crate) const VIDEO_TRACK_ID: u32 = 1;
 pub(crate) const AUDIO_TRACK_ID: u32 = 2;
@@ -179,12 +180,6 @@ pub(crate) struct TrackDesc<'a> {
     pub index: &'a TrackIndex,
 }
 
-impl TrackDesc<'_> {
-    fn presentation_duration(&self) -> u64 {
-        self.edits.iter().map(|e| e.duration).sum()
-    }
-}
-
 /// Whether the `moov` describes samples itself or announces fragments.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MoovKind {
@@ -221,7 +216,7 @@ pub(crate) fn write_moov(
     let now = mp4_time();
     let movie_duration = tracks
         .iter()
-        .map(TrackDesc::presentation_duration)
+        .map(|t| timing::presentation_duration(&t.edits))
         .max()
         .unwrap_or(0);
     b.begin(b"moov");
@@ -285,7 +280,7 @@ fn write_times(
 
 fn write_trak(b: &mut BoxBuf, t: &TrackDesc<'_>, now: u64, kind: MoovKind) -> Result<(), Error> {
     let is_video = t.entry.track() == Track::Video;
-    let duration = t.presentation_duration();
+    let duration = timing::presentation_duration(&t.edits);
     b.begin(b"trak");
 
     let v1 = duration > u64::from(u32::MAX) || now > u64::from(u32::MAX);
@@ -430,10 +425,10 @@ fn write_stsd(b: &mut BoxBuf, entry: &SampleEntry<'_>) -> Result<(), Error> {
             b.u32(0x0048_0000);
             b.u32(0);
             b.u16(1); // frame count
-            let mut name = [0u8; 32];
-            let label = b"AOM Coding";
-            write_compressor_name(&mut name, label);
-            b.bytes(&name);
+            // Compressor name: a 32-byte, length-prefixed field.
+            b.u8(10);
+            b.bytes(b"AOM Coding");
+            b.zeros(21);
             b.u16(0x0018); // depth
             b.u16(0xFFFF); // pre_defined = -1
 
@@ -477,17 +472,6 @@ fn write_stsd(b: &mut BoxBuf, entry: &SampleEntry<'_>) -> Result<(), Error> {
         SampleEntry::Copied { .. } => {}
     }
     b.end()
-}
-
-fn write_compressor_name(dst: &mut [u8; 32], label: &[u8]) {
-    let len = label.len().min(31);
-    let mut out = dst.iter_mut();
-    if let Some(first) = out.next() {
-        *first = u8::try_from(len).unwrap_or(0);
-    }
-    for (d, s) in out.zip(label.iter().take(len)) {
-        *d = *s;
-    }
 }
 
 fn write_sample_tables(

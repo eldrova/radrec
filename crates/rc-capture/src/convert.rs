@@ -21,7 +21,7 @@ use windows::core::{BOOL, PCSTR, s};
 use crate::capture::GpuTiming;
 use crate::device::GraphicsDevice;
 use crate::pool::PoolSlot;
-use crate::{Context, Error};
+use crate::{Context, Error, missing};
 
 const SHADER_SOURCE: &str = include_str!("nv12.hlsl");
 
@@ -171,10 +171,6 @@ impl Converter {
                 .CreateDeferredContext(0, Some(&raw mut deferred))
                 .context("CreateDeferredContext")?;
         }
-        let missing = |context| Error::Windows {
-            context,
-            source: windows::core::Error::empty(),
-        };
         let timer = match timing {
             GpuTiming::Off => None,
             GpuTiming::On => Some(GpuTimer::new(device)?),
@@ -205,9 +201,9 @@ impl Converter {
         // call is a single, state-independent immediate-context operation.
         unsafe {
             self.immediate
-                .ClearRenderTargetView(target.luma_target()[0].as_ref(), &BLACK_LUMA);
+                .ClearRenderTargetView(target.luma[0].as_ref(), &BLACK_LUMA);
             self.immediate
-                .ClearRenderTargetView(target.chroma_target()[0].as_ref(), &BLACK_CHROMA);
+                .ClearRenderTargetView(target.chroma[0].as_ref(), &BLACK_CHROMA);
         }
     }
 
@@ -253,8 +249,8 @@ impl Converter {
         // so the list is complete: nothing depends on the immediate context.
         unsafe {
             if letterboxed {
-                recorder.ClearRenderTargetView(target.luma_target()[0].as_ref(), &BLACK_LUMA);
-                recorder.ClearRenderTargetView(target.chroma_target()[0].as_ref(), &BLACK_CHROMA);
+                recorder.ClearRenderTargetView(target.luma[0].as_ref(), &BLACK_LUMA);
+                recorder.ClearRenderTargetView(target.chroma[0].as_ref(), &BLACK_CHROMA);
             }
             recorder.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             recorder.VSSetShader(&self.vertex, None);
@@ -262,12 +258,12 @@ impl Converter {
             recorder.PSSetSamplers(0, Some(&self.sampler));
             recorder.PSSetConstantBuffers(0, Some(&self.params));
 
-            recorder.OMSetRenderTargets(Some(target.luma_target()), None);
+            recorder.OMSetRenderTargets(Some(&target.luma), None);
             recorder.RSSetViewports(Some(&[luma_viewport]));
             recorder.PSSetShader(&self.luma, None);
             recorder.Draw(3, 0);
 
-            recorder.OMSetRenderTargets(Some(target.chroma_target()), None);
+            recorder.OMSetRenderTargets(Some(&target.chroma), None);
             recorder.RSSetViewports(Some(&[chroma_viewport]));
             recorder.PSSetShader(&self.chroma, None);
             recorder.Draw(3, 0);
@@ -488,10 +484,7 @@ fn create_query(device: &ID3D11Device, kind: D3D11_QUERY) -> Result<ID3D11Query,
     let mut query = None;
     // SAFETY: `desc` and the out-pointer refer to live locals.
     unsafe { device.CreateQuery(&raw const desc, Some(&raw mut query)) }.context("CreateQuery")?;
-    query.ok_or(Error::Windows {
-        context: "CreateQuery returned no query",
-        source: windows::core::Error::empty(),
-    })
+    query.ok_or_else(|| missing("CreateQuery returned no query"))
 }
 
 /// Reads a query result of plain-data type `T` without flushing.

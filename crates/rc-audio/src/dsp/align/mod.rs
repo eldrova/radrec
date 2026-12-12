@@ -190,14 +190,6 @@ impl SourceAligner {
         }
     }
 
-    /// Takes over the learned clock drift (integral term) of `other`, so a
-    /// restarted capture of the same device starts out corrected.
-    pub fn inherit_drift(&mut self, other: &SourceAligner) {
-        self.integral = other.integral;
-        self.external_ppm = other.external_ppm;
-        self.stats.correction_ppm = self.resting_ppm();
-    }
-
     /// Makes the stream follow a correction decided elsewhere (the ratio of
     /// the stream whose clock it shares) instead of its own timestamps, or
     /// returns it to its own controller with `None`. While following, a
@@ -215,15 +207,6 @@ impl SourceAligner {
     #[must_use]
     pub fn stats(&self) -> AlignStats {
         self.stats
-    }
-
-    /// The learned clock drift: the correction the controller rests at
-    /// when the timestamp error is zero, in ppm. Unlike
-    /// [`AlignStats::correction_ppm`] it does not contain the transient
-    /// part that removes a momentary error.
-    #[must_use]
-    pub fn drift_ppm(&self) -> f64 {
-        self.resting_ppm()
     }
 
     /// Timeline position one past the last frame written, if anchored.
@@ -463,7 +446,7 @@ fn round_i64(v: f64) -> i64 {
     i
 }
 
-fn i64_to_f64(v: i64) -> f64 {
+pub(crate) fn i64_to_f64(v: i64) -> f64 {
     #[expect(
         clippy::cast_precision_loss,
         reason = "timeline positions stay far below 2^52"

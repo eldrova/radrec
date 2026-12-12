@@ -10,6 +10,7 @@ use rc_core::{
 };
 
 use super::*;
+use crate::av1::write_leb128;
 use crate::{ClipAudio, RecordingOptions, RecordingWriter, write_clip_file};
 
 const FRAME: i64 = 1_000;
@@ -21,16 +22,7 @@ const DELAY: i64 = 1024;
 
 fn obu(obu_type: u8, payload: &[u8]) -> Vec<u8> {
     let mut v = vec![(obu_type << 3) | 0x02];
-    let mut len = payload.len();
-    loop {
-        let byte = u8::try_from(len & 0x7F).unwrap();
-        len >>= 7;
-        if len == 0 {
-            v.push(byte);
-            break;
-        }
-        v.push(byte | 0x80);
-    }
+    write_leb128(&mut v, len64(payload.len()));
     v.extend_from_slice(payload);
     v
 }

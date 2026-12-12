@@ -1,4 +1,5 @@
-//! Notification-area icon: the RadREC logo, or a generated icon while recording or in error;
+//! Notification-area icon: the RadREC logo, the logo with a green badge while recording, or a
+//! generated icon in error;
 //! tooltip, balloon, re-creation after Explorer restarts, and re-adding whenever an update shows that the shell no longer has the icon.
 #![expect(unsafe_code, reason = "Shell_NotifyIcon and GDI FFI")]
 
@@ -20,7 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::PCWSTR;
 
-use crate::icon_art::{self, IconKind};
+use crate::icon_art;
 
 pub const TRAY_ID: u32 = 1;
 
@@ -46,8 +47,8 @@ impl Drop for OwnedBitmap {
     }
 }
 
-fn create_icon(kind: IconKind, size: u32) -> anyhow::Result<OwnedIcon> {
-    let rgba = icon_art::render_rgba(kind, size);
+fn create_icon(size: u32) -> anyhow::Result<OwnedIcon> {
+    let rgba = icon_art::render_rgba(size);
     let side = i32::try_from(size)?;
     let header = BITMAPINFOHEADER {
         biSize: u32::try_from(std::mem::size_of::<BITMAPINFOHEADER>())?,
@@ -102,16 +103,35 @@ fn create_icon(kind: IconKind, size: u32) -> anyhow::Result<OwnedIcon> {
     Ok(OwnedIcon(icon))
 }
 
-/// The logo: icon resource 1 of this executable (see `build.rs`), at `size` pixels. The `.ico`
-/// holds the common tray sizes, so Windows rarely has to scale.
-fn logo_icon(size: u32) -> anyhow::Result<OwnedIcon> {
+/// An icon resource of this executable (see `build.rs`).
+#[derive(Debug, Clone, Copy)]
+enum EmbeddedIcon {
+    /// The logo.
+    Logo,
+    /// The logo with a green "live" badge: a recording is running.
+    Recording,
+}
+
+impl EmbeddedIcon {
+    /// The resource id `build.rs` gives the icon.
+    const fn resource_id(self) -> usize {
+        match self {
+            Self::Logo => 1,
+            Self::Recording => 2,
+        }
+    }
+}
+
+/// An embedded icon at `size` pixels. Each `.ico` holds the common tray sizes, so Windows rarely
+/// has to scale.
+fn embedded_icon(which: EmbeddedIcon, size: u32) -> anyhow::Result<OwnedIcon> {
     let side = i32::try_from(size)?;
     // SAFETY: no name: the handle of this process's own executable, which stays loaded.
     let module = unsafe { GetModuleHandleW(None) }?;
-    // MAKEINTRESOURCE(1): a resource id travels in the low word of the name pointer.
-    let id = PCWSTR(std::ptr::without_provenance(1));
-    // SAFETY: `module` is this executable and `id` names its icon resource 1; without LR_SHARED
-    // the returned icon is ours to destroy, which OwnedIcon does.
+    // MAKEINTRESOURCE(id): a resource id travels in the low word of the name pointer.
+    let id = PCWSTR(std::ptr::without_provenance(which.resource_id()));
+    // SAFETY: `module` is this executable and `id` names one of its icon resources; without
+    // LR_SHARED the returned icon is ours to destroy, which OwnedIcon does.
     let handle = unsafe {
         LoadImageW(
             Some(module.into()),
@@ -168,9 +188,9 @@ impl Tray {
             hwnd,
             callback_message,
             icons: [
-                logo_icon(size)?,
-                create_icon(IconKind::Recording, size)?,
-                create_icon(IconKind::Error, size)?,
+                embedded_icon(EmbeddedIcon::Logo, size)?,
+                embedded_icon(EmbeddedIcon::Recording, size)?,
+                create_icon(size)?,
             ],
             state: TrayState::Running,
             tip: crate::paths::PRODUCT_NAME.to_owned(),

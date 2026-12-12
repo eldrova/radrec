@@ -140,15 +140,6 @@ pub struct Playback {
     sound: Sound,
 }
 
-impl std::fmt::Debug for Playback {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Playback")
-            .field("queued", &self.queue.len())
-            .field("ended", &self.ended)
-            .finish_non_exhaustive()
-    }
-}
-
 impl Playback {
     /// Starts the sound at `start` (filled and running when this returns).
     pub fn start(reader: AudioReader, start: Duration, sound: Sound) -> anyhow::Result<Self> {

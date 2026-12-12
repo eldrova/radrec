@@ -3,7 +3,6 @@
 use super::slot::Placement;
 use crate::dsp::align::AlignStats;
 use crate::loopback::{CaptureTarget, LoopbackMode};
-use crate::sys::current_pid;
 
 /// What the recording should contain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -170,7 +169,7 @@ impl SystemCapture {
         match self {
             SystemCapture::DefaultEndpoint => CaptureTarget::DefaultRenderEndpoint,
             SystemCapture::ExcludeSelf => CaptureTarget::Process {
-                pid: current_pid(),
+                pid: std::process::id(),
                 mode: LoopbackMode::ExcludeTree,
             },
         }

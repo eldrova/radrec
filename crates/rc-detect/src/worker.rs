@@ -27,7 +27,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::decide::{Candidate, Engine, GpuObs, LibraryHit, Observation, ProcessObs, Report};
+use crate::decide::{Candidate, Engine, LibraryHit, Observation, ProcessObs, Report};
 use crate::library::{Library, scan_library};
 use crate::sys::audio::AudioSampler;
 use crate::sys::gpu::GpuSampler;
@@ -61,14 +61,12 @@ pub const RESTART_DELAY: Duration = Duration::from_secs(2);
 enum Command {
     Config(DetectorConfig),
     Candidates(SyncSender<Vec<Candidate>>),
-    RescanLibrary,
     Stop,
 }
 
 #[derive(Debug)]
 struct Shared {
     state: Mutex<State>,
-    library: Mutex<Arc<Library>>,
     started: Instant,
     cpu_nanos: AtomicU64,
     polls: AtomicU64,
@@ -85,7 +83,6 @@ impl Shared {
     fn new() -> Self {
         Self {
             state: Mutex::new(State::Desktop),
-            library: Mutex::new(Arc::new(Library::default())),
             started: Instant::now(),
             cpu_nanos: AtomicU64::new(0),
             polls: AtomicU64::new(0),
@@ -95,10 +92,6 @@ impl Shared {
             restarts: AtomicU64::new(0),
             callback_panics: AtomicU64::new(0),
         }
-    }
-
-    fn set_library(&self, library: &Arc<Library>) {
-        *self.library.lock().unwrap_or_else(PoisonError::into_inner) = Arc::clone(library);
     }
 }
 
@@ -157,24 +150,6 @@ impl Detector {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
-    }
-
-    /// The library the detector is using (empty until the first scan on the
-    /// detector thread finishes).
-    #[must_use]
-    pub fn library(&self) -> Arc<Library> {
-        Arc::clone(
-            &self
-                .shared
-                .library
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner),
-        )
-    }
-
-    /// Asks for a rescan of installed games at the next poll.
-    pub fn rescan_library(&self) {
-        self.send(Command::RescanLibrary);
     }
 
     /// The candidate table with every signal, sampled fully (GPU and audio
@@ -439,12 +414,8 @@ impl Sampler {
             && let Some(gpu) = self.gpu.as_mut()
             && let Some(usage) = gpu.sample(gpu_gap)
         {
-            const IDLE: GpuObs = GpuObs {
-                three_d: 0.0,
-                video: 0.0,
-            };
             for p in &mut obs.processes {
-                p.gpu = Some(usage.get(&p.pid).copied().unwrap_or(IDLE));
+                p.gpu = Some(usage.get(&p.pid).copied().unwrap_or_default());
             }
         }
         Ok(obs)
@@ -631,8 +602,8 @@ fn supervise(
             match commands.recv_timeout(left) {
                 Ok(Command::Config(c)) => *config = c,
                 // A table request is answered with "stopped" (its sender is
-                // dropped); a rescan happens anyway when the body restarts.
-                Ok(Command::Candidates(_) | Command::RescanLibrary) => {}
+                // dropped).
+                Ok(Command::Candidates(_)) => {}
                 Ok(Command::Stop) | Err(RecvTimeoutError::Disconnected) => return,
                 Err(RecvTimeoutError::Timeout) => break,
             }
@@ -649,17 +620,15 @@ fn poll_loop(
 ) {
     let mut sampler = Sampler::new();
     let mut engine = Engine::new(config);
-    let mut library = Arc::new(scan_library());
+    let mut library = scan_library();
     let mut scanned = Instant::now();
-    shared.set_library(&library);
     let mut waiting: Vec<(SyncSender<Vec<Candidate>>, u8)> = Vec::new();
 
     loop {
         let interval = config.clamped_interval();
         if scanned.elapsed() >= LIBRARY_REFRESH {
-            library = Arc::new(scan_library());
+            library = scan_library();
             scanned = Instant::now();
-            shared.set_library(&library);
         }
         let full = if waiting.is_empty() {
             Full::No
@@ -697,27 +666,14 @@ fn poll_loop(
         let finished = u64::try_from(shared.started.elapsed().as_millis()).unwrap_or(u64::MAX - 1);
         shared.last_poll_ms.store(finished, Ordering::Relaxed);
 
-        let deadline = Instant::now() + interval;
-        loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            match commands.recv_timeout(left) {
-                Ok(Command::Config(c)) => {
-                    engine.set_config(&c);
-                    *config = c;
-                    break;
-                }
-                Ok(Command::Candidates(tx)) => {
-                    waiting.push((tx, 2));
-                    break;
-                }
-                Ok(Command::RescanLibrary) => {
-                    library = Arc::new(scan_library());
-                    scanned = Instant::now();
-                    shared.set_library(&library);
-                }
-                Ok(Command::Stop) | Err(RecvTimeoutError::Disconnected) => return,
-                Err(RecvTimeoutError::Timeout) => break,
+        match commands.recv_timeout(interval) {
+            Ok(Command::Config(c)) => {
+                engine.set_config(&c);
+                *config = c;
             }
+            Ok(Command::Candidates(tx)) => waiting.push((tx, 2)),
+            Ok(Command::Stop) | Err(RecvTimeoutError::Disconnected) => return,
+            Err(RecvTimeoutError::Timeout) => {}
         }
     }
 }

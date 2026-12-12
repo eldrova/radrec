@@ -222,9 +222,3 @@ impl ProcessWatch {
         unsafe { WaitForSingleObject(*self.handle, 0) == WAIT_OBJECT_0 }
     }
 }
-
-/// This process's id.
-#[must_use]
-pub fn current_pid() -> u32 {
-    std::process::id()
-}

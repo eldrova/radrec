@@ -72,51 +72,7 @@ pub(crate) fn silent_frame(config: &AudioTrackConfig) -> Option<Arc<[u8]>> {
     if !stereo || config.channels != 2 || config.samples_per_frame != 1024 || short_frames {
         return None;
     }
-    let mut bits = BitWriter::default();
-    bits.put(1, 3); // ID_CPE
-    bits.put(0, 4); // element_instance_tag
-    bits.put(1, 1); // common_window
-    // ics_info() for one long window with no scale factor bands.
-    bits.put(0, 1); // ics_reserved_bit
-    bits.put(0, 2); // window_sequence: ONLY_LONG_SEQUENCE
-    bits.put(1, 1); // window_shape: Kaiser-Bessel derived
-    bits.put(0, 6); // max_sfb
-    bits.put(0, 1); // predictor_data_present
-    bits.put(0, 2); // ms_mask_present
-    for _ in 0..2 {
-        // Any gain works with no spectral data; 140 is what encoders write.
-        bits.put(140, 8); // global_gain
-        bits.put(0, 3); // no pulse, TNS or gain control data
-    }
-    bits.put(7, 3); // ID_END
-    Some(Arc::from(bits.finish()))
-}
-
-/// Most-significant-bit-first bit packer; the last byte is zero padded.
-#[derive(Debug, Default)]
-struct BitWriter {
-    bytes: Vec<u8>,
-    used: u32,
-}
-
-impl BitWriter {
-    fn put(&mut self, value: u32, count: u32) {
-        for i in (0..count).rev() {
-            if self.used.is_multiple_of(8) {
-                self.bytes.push(0);
-            }
-            if (value >> i) & 1 == 1
-                && let Some(last) = self.bytes.last_mut()
-            {
-                *last |= 0x80 >> (self.used % 8);
-            }
-            self.used += 1;
-        }
-    }
-
-    fn finish(self) -> Vec<u8> {
-        self.bytes
-    }
+    Some(Arc::from([0x21, 0x10, 0x04, 0x60, 0x8C, 0x1C]))
 }
 
 /// Bitrate figures for the decoder config descriptor.

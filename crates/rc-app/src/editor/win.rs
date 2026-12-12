@@ -1,5 +1,5 @@
-//! Win32 helpers for the editor process: its priority, the file picker, "Show in folder" and
-//! finding the newest clip.
+//! Win32 helpers for the editor process: its priority, the file picker, "Show in folder",
+//! opening a file in the player and finding the newest clip.
 #![expect(
     unsafe_code,
     reason = "COM file dialog, shell and process priority FFI"
@@ -20,7 +20,9 @@ use windows::Win32::UI::Shell::Common::{COMDLG_FILTERSPEC, ITEMIDLIST};
 use windows::Win32::UI::Shell::{
     FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FileOpenDialog, IFileOpenDialog, IShellItem,
     SHCreateItemFromParsingName, SHOpenFolderAndSelectItems, SHParseDisplayName, SIGDN_FILESYSPATH,
+    ShellExecuteW,
 };
+use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{HSTRING, w};
 
 /// The editor yields to everything else on the machine, the game and the recorder first.
@@ -71,27 +73,51 @@ pub fn pick_video(owner: Option<HWND>, start: &Path) -> anyhow::Result<Option<Pa
     }
 }
 
-/// Opens Explorer on the file's folder with the file selected. Runs on a short-lived thread
-/// (the shell can be slow) and returns at once.
+/// Opens Explorer on the file's folder with the file selected.
 pub fn show_in_folder(file: &Path) {
+    on_shell_thread(file, "show in folder", reveal);
+}
+
+/// Opens the file in its default program (the media player).
+pub fn open_in_player(file: &Path) {
+    on_shell_thread(file, "open in player", |file| {
+        // SAFETY: plain call; the strings are NUL-terminated and live through it.
+        let result = unsafe {
+            let name = HSTRING::from(file.as_os_str());
+            ShellExecuteW(None, w!("open"), &name, None, None, SW_SHOWNORMAL)
+        };
+        // Not a real handle: values up to 32 are error codes.
+        anyhow::ensure!(result.0.addr() > 32, "error {}", result.0.addr());
+        Ok(())
+    });
+}
+
+/// Runs a shell call on a short-lived thread with COM (the shell can be slow) and returns at
+/// once; a failure is only logged.
+fn on_shell_thread(file: &Path, what: &'static str, call: fn(&Path) -> anyhow::Result<()>) {
     let file = file.to_owned();
     let spawned = std::thread::Builder::new()
-        .name("rc-editor-reveal".into())
+        .name("rc-editor-shell".into())
         .spawn(move || {
-            if let Err(error) = reveal(&file) {
-                tracing::warn!(%error, file = %file.display(), "show in folder failed");
+            // SAFETY: COM is initialised for this new thread and uninitialised at its end.
+            let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+            if let Err(error) = call(&file) {
+                tracing::warn!(%error, file = %file.display(), "{what} failed");
+            }
+            if com {
+                // SAFETY: pairs with the successful CoInitializeEx above, on the same thread.
+                unsafe { CoUninitialize() };
             }
         });
     if let Err(error) = spawned {
-        tracing::warn!(%error, "show in folder thread not started");
+        tracing::warn!(%error, "{what}: thread not started");
     }
 }
 
 fn reveal(file: &Path) -> anyhow::Result<()> {
-    // SAFETY: COM is initialised for this new thread and uninitialised at its end. The item
-    // list from SHParseDisplayName is ours and freed with CoTaskMemFree after use.
+    // SAFETY: called on a thread with COM. The item list from SHParseDisplayName is ours and
+    // freed with CoTaskMemFree after use.
     unsafe {
-        let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
         let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
         let result = SHParseDisplayName(
             &HSTRING::from(file.as_os_str()),
@@ -103,9 +129,6 @@ fn reveal(file: &Path) -> anyhow::Result<()> {
         .and_then(|()| SHOpenFolderAndSelectItems(pidl, None, 0));
         if !pidl.is_null() {
             CoTaskMemFree(Some(pidl.cast_const().cast()));
-        }
-        if com {
-            CoUninitialize();
         }
         Ok(result?)
     }

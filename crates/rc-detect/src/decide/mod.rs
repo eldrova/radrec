@@ -67,9 +67,6 @@ pub const VIDEO_ENGINE_VETO: f32 = 1.0;
 /// launcher handing over reconnects quickly. The state is `Desktop` in
 /// between.
 pub const REENTRY_GRACE: Duration = Duration::from_secs(30);
-/// Old name of [`REENTRY_GRACE`]. The detector no longer keeps reporting a
-/// game that has exited.
-pub const EXIT_GRACE: Duration = REENTRY_GRACE;
 /// Another game must be in the foreground this long in total, without the
 /// current one coming to the front, before the detector switches to it.
 pub const SWITCH_HOLD: Duration = Duration::from_secs(10);
@@ -308,9 +305,7 @@ impl Engine {
             None => None,
         };
         let window = p.window.as_ref().filter(|w| !w.minimized);
-        let main_window = window.is_some_and(|w| {
-            w.covers_monitor || (w.width >= MIN_WINDOW_WIDTH && w.height >= MIN_WINDOW_HEIGHT)
-        });
+        let main_window = window.is_some_and(succession::is_real_window);
         // A demoted process has no store-folder credit left.
         let demoted = self
             .tracked

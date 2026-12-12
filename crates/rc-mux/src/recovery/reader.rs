@@ -6,20 +6,14 @@ use std::path::Path;
 
 use crate::boxes::len64;
 use crate::recording::SLOT_LEN;
-use crate::{Error, mp4};
+use crate::{Error, mp4, share_read_only};
 
 /// Opens for reading and writing; nothing else may write meanwhile, and a
 /// recording that is still being written cannot be opened at all.
 pub(super) fn open_exclusive(path: &Path) -> std::io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true).write(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        const FILE_SHARE_READ: u32 = 1;
-        options.share_mode(FILE_SHARE_READ);
-    }
-    options.open(path)
+    share_read_only(&mut options).open(path)
 }
 
 /// Reads into `buf` from `pos`; returns how much was there (less than the

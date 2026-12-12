@@ -32,7 +32,7 @@ use self::source::{Source, SourceSample};
 use crate::boxes::len64;
 use crate::clip::{self, PlanChunk, Sample, TrackSpec};
 use crate::mp4::{self, Edit, SampleEntry};
-use crate::{Error, clip_part_path, ticks_to_duration, timing};
+use crate::{Error, clip_part_path, share_read_only, ticks_to_duration, timing};
 
 /// What [`read_index`] found in a file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -202,16 +202,12 @@ fn refuse_existing(path: &Path) -> Result<(), Error> {
 fn create_part(part: &Path) -> Result<File, Error> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        const FILE_SHARE_READ: u32 = 1;
-        options.share_mode(FILE_SHARE_READ);
-    }
-    options.open(part).map_err(|e| match e.kind() {
-        io::ErrorKind::AlreadyExists => Error::Exists(PathBuf::from(part)),
-        _ => Error::Io(e),
-    })
+    share_read_only(&mut options)
+        .open(part)
+        .map_err(|e| match e.kind() {
+            io::ErrorKind::AlreadyExists => Error::Exists(PathBuf::from(part)),
+            _ => Error::Io(e),
+        })
 }
 
 // ---------------------------------------------------------------------------

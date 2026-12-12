@@ -63,6 +63,7 @@ mod recording;
 mod recovery;
 mod timing;
 
+use std::fs::OpenOptions;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -191,6 +192,18 @@ fn video_sequence_header(video: &VideoTrackConfig) -> Result<av1::SequenceHeader
         tracing::warn!("AV1 sequence header colour description differs from the track config");
     }
     Ok(header)
+}
+
+/// While a file opened with these options is open, others may read it but not
+/// write, rename or delete it.
+fn share_read_only(options: &mut OpenOptions) -> &mut OpenOptions {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        options.share_mode(FILE_SHARE_READ);
+    }
+    options
 }
 
 fn ticks_to_duration(ticks: u64, timescale: u32) -> Duration {

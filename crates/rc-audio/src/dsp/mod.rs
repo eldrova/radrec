@@ -7,5 +7,3 @@ pub mod align;
 pub mod mixer;
 pub mod resample;
 pub mod ring;
-pub mod stamp;
-pub mod xcorr;

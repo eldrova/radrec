@@ -602,7 +602,7 @@ impl Av1Encoder {
                 "multisampled textures are not supported",
             ));
         }
-        let shader_resource = u32::try_from(D3D11_BIND_SHADER_RESOURCE.0).unwrap_or(0);
+        let shader_resource = D3D11_BIND_SHADER_RESOURCE.0.cast_unsigned();
         if self.config.pre_analysis.is_some() && desc.BindFlags & shader_resource == 0 {
             // AMF issue #631: pre-analysis samples the input; without this
             // flag the encoder stalls silently instead of failing.

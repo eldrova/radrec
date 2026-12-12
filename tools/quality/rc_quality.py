@@ -74,9 +74,9 @@ FRAME_BYTES = WIDTH * HEIGHT * 3 // 2
 
 # What crates/rc-app/src/engine/quality.rs sets on top of Av1EncoderConfig::default(), as
 # amf_encode options. `analyze` checks the configuration amf_encode prints against CONFIG_MUST.
-SHIPPING_FLAGS = ["--preset", "quality", "--bframes", "2", "--gop", "120"]
+SHIPPING_FLAGS = ["--preset", "quality", "--bframes", "2", "--gop", "60"]
 CONFIG_MUST = [
-    "width: 2560, height: 1440", "frame_rate: FrameRate { num: 60, den: 1 }", "gop_length: 120",
+    "width: 2560, height: 1440", "frame_rate: FrameRate { num: 60, den: 1 }", "gop_length: 60",
     "usage: Transcoding", "quality_preset: Quality",
     "b_frames: BFrames { pattern: 2, max_consecutive: None, adaptive_mini_gop: false }",
     "pre_analysis: None", "aq_mode: None",
@@ -161,7 +161,7 @@ def app_instances():
     out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq RadREC.exe", "/FO", "CSV", "/NH"],
                          capture_output=True, text=True, check=False).stdout
     return [int(row[1]) for row in csv.reader(out.splitlines())
-            if len(row) > 1 and row[0].lower() == "recordandclip.exe" and row[1].isdigit()]
+            if len(row) > 1 and row[0].lower() == "radrec.exe" and row[1].isdigit()]
 
 
 def wait_for_free_encoder():

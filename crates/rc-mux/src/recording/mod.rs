@@ -91,7 +91,7 @@ use recorder::Recorder;
 use crate::aac;
 use crate::boxes::{BoxBuf, len64};
 use crate::mp4::{self, TrackIndex};
-use crate::{Error, ticks_to_duration, video_sequence_header};
+use crate::{Error, share_read_only, ticks_to_duration, video_sequence_header};
 
 /// The longest step between two consecutive video packets that a recording
 /// treats as one timeline. A dropped frame or a stall of the pipeline stays
@@ -336,13 +336,7 @@ pub(crate) const SLOT_LEN: usize = 16;
 fn create_file(path: &Path) -> std::io::Result<File> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        const FILE_SHARE_READ: u32 = 1;
-        options.share_mode(FILE_SHARE_READ);
-    }
-    options.open(path)
+    share_read_only(&mut options).open(path)
 }
 
 impl RecordingWriter {

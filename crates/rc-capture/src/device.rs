@@ -19,7 +19,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::core::{BOOL, Interface};
 
-use crate::{Context, Error, is_device_lost_code};
+use crate::{Context, Error, is_device_lost_code, missing};
 
 /// A Direct3D 11 device and its immediate context on the adapter that drives
 /// the captured monitor (the primary one; see [`MONITOR_OVERRIDE`]).
@@ -64,10 +64,7 @@ impl GraphicsDevice {
         }
         .context("D3D11CreateDevice")?;
         let (Some(device), Some(context)) = (device, context) else {
-            return Err(Error::Windows {
-                context: "D3D11CreateDevice returned no device",
-                source: windows::core::Error::empty(),
-            });
+            return Err(missing("D3D11CreateDevice returned no device"));
         };
         let multithread: ID3D11Multithread = context
             .cast()
@@ -144,8 +141,10 @@ fn monitor_override() -> Option<&'static str> {
 /// The monitor this crate captures: the one [`MONITOR_OVERRIDE`] names when
 /// the test hook is built in, the variable is set and that display is
 /// attached; otherwise the primary monitor. The only place the target
-/// monitor is decided.
-pub(crate) fn target_monitor() -> HMONITOR {
+/// monitor is decided, and public for callers that need to know where on the
+/// desktop the captured picture is.
+#[must_use]
+pub fn captured_monitor() -> HMONITOR {
     if let Some(name) = monitor_override() {
         if let Some(monitor) = find_monitor(name) {
             return monitor;
@@ -159,13 +158,6 @@ pub(crate) fn target_monitor() -> HMONITOR {
         });
     }
     primary_monitor()
-}
-
-/// The monitor capture records, as [`target_monitor`] decides it, for
-/// callers that need to know where on the desktop the captured picture is.
-#[must_use]
-pub fn captured_monitor() -> HMONITOR {
-    target_monitor()
 }
 
 /// The primary monitor: the one whose top-left corner is the desktop origin.
@@ -229,7 +221,7 @@ fn find_monitor(name: &str) -> Option<HMONITOR> {
 }
 
 fn primary_adapter() -> Result<IDXGIAdapter1, Error> {
-    let monitor = target_monitor();
+    let monitor = captured_monitor();
     // SAFETY: plain factory creation; the result is an owned COM pointer.
     let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.context("CreateDXGIFactory1")?;
     for adapter_index in 0.. {

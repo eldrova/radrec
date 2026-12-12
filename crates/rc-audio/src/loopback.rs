@@ -412,11 +412,6 @@ impl LoopbackCapture {
         *self.event
     }
 
-    #[must_use]
-    pub fn target(&self) -> &CaptureTarget {
-        &self.target
-    }
-
     /// The endpoint id, for [`CaptureTarget::DefaultRenderEndpoint`].
     #[must_use]
     pub fn device_id(&self) -> Option<&str> {

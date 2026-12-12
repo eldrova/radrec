@@ -16,7 +16,7 @@ use crate::Game;
 
 /// A window that exists for the user: big enough, or minimised (an iconic
 /// window reports a 160x28 rectangle, which says nothing about its size).
-fn is_real_window(w: &WindowObs) -> bool {
+pub(super) fn is_real_window(w: &WindowObs) -> bool {
     w.minimized
         || w.covers_monitor
         || (w.width >= MIN_WINDOW_WIDTH && w.height >= MIN_WINDOW_HEIGHT)

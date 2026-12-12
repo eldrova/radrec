@@ -26,15 +26,11 @@ pub fn save_error_text(error: &Error) -> String {
     match error {
         Error::Exists(path) => format!(
             "{} already exists; nothing was overwritten. Try again.",
-            path.file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default()
+            super::file_name(path)
         ),
         Error::ClipNotRenamed { part, .. } => format!(
             "The new clip was written but another program kept it busy, so it is still named {}.",
-            part.file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default()
+            super::file_name(part)
         ),
         Error::Io(e) if e.kind() == std::io::ErrorKind::StorageFull => {
             "The disk is full. Nothing was saved.".to_owned()

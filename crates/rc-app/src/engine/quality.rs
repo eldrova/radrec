@@ -15,8 +15,10 @@
 //! * **Two B-frames, fixed pattern**: 1 to 4 frames of output delay. The adaptive mini-GOP needs
 //!   pre-analysis.
 //! * **No pre-analysis**: it runs on the 3D engine, which is the engine the game renders on.
-//! * **GOP 120**: a key frame every two seconds bounds how much earlier than "the last N
-//!   seconds" a clip can start, and how much a damaged recording can lose.
+//! * **GOP 60**: a key frame every second bounds how much earlier than "the last N seconds" a
+//!   clip can start and how much a damaged recording can lose, and it is the grid the editor's
+//!   lossless trim can start on. Measured on 2026-12-12 on two scenes of Forza Horizon 6 against
+//!   GOP 120: 0.7 % more bitrate at equal VMAF (GOP 30: 2.5 %), same encoder speed.
 
 use rc_amf::{Av1EncoderConfig, BFrames, QualityPreset, RateControl};
 
@@ -31,8 +33,8 @@ const fn q_indexes(quality: Quality) -> (u8, u8, u8) {
     }
 }
 
-/// Key-frame distance in frames (two seconds).
-pub const GOP_LENGTH: u32 = 120;
+/// Key-frame distance in frames (one second).
+pub const GOP_LENGTH: u32 = 60;
 
 /// Q indexes that replace those of every level, for the rest of the process.
 #[cfg(feature = "diagnostics")]
@@ -90,7 +92,7 @@ mod tests {
             config.validate().unwrap();
             assert!(config.pre_analysis.is_none());
             assert_eq!(config.b_frames.pattern, 2);
-            assert_eq!(config.gop_length, 120);
+            assert_eq!(config.gop_length, 60);
             assert_eq!((config.width, config.height), (2560, 1440));
         }
     }

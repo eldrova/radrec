@@ -1,16 +1,22 @@
 //! The sections of the settings window: what each card shows and what its controls change.
 
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, RichText};
 
 use super::programs::running_programs;
 use super::theme::{self, Icon, Press, Tone};
-use super::{GameList, HotkeyField, SettingsApp, win};
-use crate::config::{self, Quality, REPLAY_MAX_SECONDS, REPLAY_MIN_SECONDS, REPLAY_PRESETS};
+use super::{COUNTDOWN, GameList, HotkeyField, START_RECORDING, SettingsApp, win};
+use crate::config::{
+    self, Quality, REMINDER_PRESETS, REPLAY_MAX_SECONDS, REPLAY_MIN_SECONDS, REPLAY_PRESETS,
+};
 use crate::engine::sys::local_time;
+use crate::feedback;
 use crate::file_name;
 use crate::hotkey::{self, Verdict};
+use crate::ipc::{self, Command, Recording};
 use crate::sound::{self, Cue};
 
 /// The game shown in the file name example.
@@ -73,10 +79,7 @@ impl SettingsApp {
     }
 
     fn hotkey_row(&mut self, ui: &mut egui::Ui, field: HotkeyField, label: &str) {
-        let current = match field {
-            HotkeyField::SaveClip => self.draft.hotkey_save_clip,
-            HotkeyField::ToggleRecording => self.draft.hotkey_toggle_recording,
-        };
+        let current = self.hotkey(field);
         let capturing = self.capturing == Some(field);
         let clicked = theme::row(ui, label, None, |ui| {
             let text = if capturing {
@@ -96,10 +99,7 @@ impl SettingsApp {
                 self.start_capture(field);
             }
         }
-        let warning = match hotkey::check(current) {
-            Verdict::Warning(w) => Some(w),
-            Verdict::Ok | Verdict::Rejected(_) => None,
-        };
+        let warning = self.hotkey_advice(field);
         let notes: Vec<(String, Tone)> = self
             .probe_notes
             .iter()
@@ -129,6 +129,66 @@ impl SettingsApp {
                 }
             },
         );
+    }
+
+    /// Starts a recording after a countdown and closes the window, or stops the running one.
+    pub(super) fn record_section(&mut self, ui: &mut egui::Ui) {
+        let recording = ipc::recording();
+        if self.changed() || recording != Recording::Idle {
+            self.countdown = None;
+        }
+        let description = (!matches!(recording, Recording::Running(_)))
+            .then_some("Counts down from 3, then starts recording and closes this window.");
+        theme::card(ui, "Record", description, |ui| {
+            ui.horizontal(|ui| {
+                let mut wake = None;
+                match (recording, self.countdown) {
+                    (Recording::Running(elapsed), _) => {
+                        if theme::primary_button(ui, "Stop recording", Press::Allowed).clicked()
+                            && let Err(e) = ipc::send(Command::StopRecording)
+                        {
+                            self.status = Some((format!("{e:#}"), Tone::Bad));
+                        }
+                        let text = format!("Recording for {}", feedback::clock_text(elapsed));
+                        theme::status(ui, &text, Tone::Good);
+                        let part = Duration::from_millis(elapsed.subsec_millis().into());
+                        wake = Some(Duration::from_secs(1) - part);
+                    }
+                    (_, Some(end)) => {
+                        let left = end.saturating_duration_since(Instant::now());
+                        if left.is_zero() {
+                            START_RECORDING.store(true, Ordering::Relaxed);
+                            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        let text = format!("Starting in {}…", left.as_millis().div_ceil(1000));
+                        if theme::primary_button(ui, &text, Press::Allowed)
+                            .on_hover_text("Click to cancel")
+                            .clicked()
+                        {
+                            self.countdown = None;
+                        }
+                        wake = Some(Duration::from_millis(100));
+                    }
+                    (state, None) => {
+                        let (press, note) = match state {
+                            Recording::NoBackground => (Press::Blocked, "RadREC is not running."),
+                            _ if self.changed() => (Press::Blocked, "Save your changes first."),
+                            _ => (Press::Allowed, ""),
+                        };
+                        if theme::primary_button(ui, "Start recording", press).clicked() {
+                            self.countdown = Some(Instant::now() + COUNTDOWN);
+                        }
+                        ui.label(theme::muted(note));
+                    }
+                }
+                // shortcut: no timer while idle, so a recording started by the hotkey shows here
+                // only at the window's next repaint (any pointer move); have the background
+                // process invalidate this window if that is ever seen as stale.
+                if let Some(wake) = wake {
+                    ui.ctx().request_repaint_after(wake);
+                }
+            });
+        });
     }
 
     pub(super) fn output_section(&mut self, ui: &mut egui::Ui) {
@@ -303,6 +363,29 @@ impl SettingsApp {
                     });
                 },
             );
+            theme::divider(ui);
+            theme::row(
+                ui,
+                "Recording reminder",
+                Some(
+                    "While recording, a small notice at the top right shows the recording time \
+                     for 3 seconds. It does not appear in the video.",
+                ),
+                |ui| theme::toggle(ui, &mut self.draft.recording_reminder, "Recording reminder"),
+            );
+            if self.draft.recording_reminder {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Every").color(theme::TEXT));
+                    let labels = ["15 min", "30 min", "1 hour"].map(str::to_owned);
+                    let minutes = &mut self.draft.recording_reminder_minutes;
+                    let selected = REMINDER_PRESETS.iter().position(|m| m == minutes);
+                    if let Some(m) = theme::segmented(ui, &labels, selected)
+                        .and_then(|i| REMINDER_PRESETS.get(i))
+                    {
+                        *minutes = *m;
+                    }
+                });
+            }
             theme::divider(ui);
             theme::row(ui, "Start with Windows", None, |ui| {
                 theme::toggle(ui, &mut self.draft.start_with_windows, "Start with Windows")

@@ -1,7 +1,10 @@
-//! Makes the executable's icon from the RadREC logo (`assets/radrec.png`) and embeds it
-//! together with the version information (the name Windows shows in Task Manager and Startup
-//! apps) and the application manifest (per-monitor v2 DPI awareness, common controls v6, UTF-8
-//! code page). Also leaves a 64 px copy of the logo in `OUT_DIR` for the settings window.
+//! Makes the executable's icon from the RadREC logo (`assets/radrec.png`) and the tray icon shown
+//! while a recording runs (`assets/radrec-recording.png`: the same logo with a green "live"
+//! badge in its bottom right corner), and embeds them as icon resources 1 and 2. Both PNGs are 512 px renders of the `.svg` next to
+//! them, which `tools/logo/radrec_logo.py` generates. The version information (the name Windows
+//! shows in Task Manager and Startup apps) and the application manifest (per-monitor v2 DPI
+//! awareness, common controls v6, UTF-8 code page) are embedded too. Also leaves a 64 px copy of
+//! the logo in `OUT_DIR` for the settings window.
 
 use std::error::Error;
 use std::fs::File;
@@ -15,6 +18,7 @@ const PRODUCT: &str = "RadREC";
 
 fn main() -> Result<(), Box<dyn Error>> {
     println!("cargo:rerun-if-changed=assets/radrec.png");
+    println!("cargo:rerun-if-changed=assets/radrec-recording.png");
     println!("cargo:rerun-if-changed=app.manifest");
     println!("cargo:rerun-if-changed=build.rs");
 
@@ -28,10 +32,18 @@ fn main() -> Result<(), Box<dyn Error>> {
         logo.scaled(WINDOW_ICON_SIZE),
     )?;
 
+    // Only the notification area shows this one, so the small sizes would do; the full set keeps
+    // one code path.
+    let recording = Logo::read(&manifest_dir.join("assets").join("radrec-recording.png"))?;
+    let recording_ico_path = out_dir.join("recording.ico");
+    std::fs::write(&recording_ico_path, ico_file(&recording)?)?;
+
     let manifest = manifest_dir.join("app.manifest");
+    // Icon 1 comes first: Windows shows the first icon group of an executable as its icon.
     let rc = format!(
-        "1 ICON \"{}\"\n1 24 \"{}\"\n{}",
+        "1 ICON \"{}\"\n2 ICON \"{}\"\n1 24 \"{}\"\n{}",
         rc_escape(&ico_path.display().to_string()),
+        rc_escape(&recording_ico_path.display().to_string()),
         rc_escape(&manifest.display().to_string()),
         version_info(&std::env::var("CARGO_PKG_VERSION")?)?,
     );
@@ -95,7 +107,8 @@ struct Logo {
 impl Logo {
     fn read(path: &Path) -> Result<Self, Box<dyn Error>> {
         let mut decoder = png::Decoder::new(BufReader::new(File::open(path)?));
-        decoder.set_transformations(png::Transformations::EXPAND);
+        // ALPHA: a logo that fills its square is saved without an alpha channel.
+        decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
         let mut reader = decoder.read_info()?;
         let mut buf = vec![0; reader.output_buffer_size().ok_or("logo too large")?];
         let info = reader.next_frame(&mut buf)?;

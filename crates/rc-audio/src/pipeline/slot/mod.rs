@@ -265,13 +265,6 @@ impl Placer {
         }
     }
 
-    /// Forgets the previous capture. The next packet starts a new segment
-    /// at its own position: after a gap, or crossfaded into what the
-    /// previous capture wrote there.
-    pub(super) fn reset(&mut self, placement: Placement) {
-        *self = Self::new(placement);
-    }
-
     pub(super) fn placement(&self) -> Placement {
         self.placement
     }
@@ -421,10 +414,6 @@ fn peak(data: PacketData<'_>) -> f32 {
     }
 }
 
-fn frames_f64(frames: u32) -> f64 {
-    f64::from(frames)
-}
-
 impl Track {
     pub(super) fn new(placement: Placement) -> Self {
         Self {
@@ -445,7 +434,7 @@ impl Track {
     /// the previous capture's audio ends, so the new one is joined to it
     /// cleanly, and it keeps the learned clock drift.
     pub(super) fn restart(&mut self, placement: Placement) {
-        self.placer.reset(placement);
+        self.placer = Placer::new(placement);
         self.grid.clear();
         self.gate.reset();
         self.owed_packets = 0;
@@ -454,6 +443,12 @@ impl Track {
 
     /// Makes the next packet start a new segment at its own position.
     pub(super) fn reanchor(&mut self) {
+        self.pass_held();
+        self.restart(self.placer.placement());
+    }
+
+    /// Appends the zero frames the gate still withholds; returns how many.
+    fn pass_held(&mut self) -> u32 {
         let held = self.gate.take_held();
         if held > 0 {
             self.aligner.push_untimed(
@@ -461,7 +456,7 @@ impl Track {
                 &mut self.ring,
             );
         }
-        self.restart(self.placer.placement());
+        held
     }
 
     /// Places one packet. `grid` is the endpoint stream's packet grid, for
@@ -543,7 +538,7 @@ impl Track {
                 // stamps advance at the nominal rate, the audio at the
                 // device's, so this grows until the capture has caught up
                 // with the engine and Windows inserts silence.
-                start = pred + frames_f64(self.gate.held());
+                start = pred + f64::from(self.gate.held());
                 let lead = start - p.stamp;
                 self.stats.stamp_lead_ms = lead / f64::from(RATE) * 1000.0;
                 if lead >= limit - INSERTION_WINDOW_FRAMES {
@@ -572,14 +567,8 @@ impl Track {
                         // No digital silence came: skip the frames with a
                         // crossfade, at a quiet moment if there was one.
                         let owed = self.gate.take_owed();
-                        let held = self.gate.take_held();
-                        if held > 0 {
-                            self.aligner.push_untimed(
-                                PacketData::Silence(usize::try_from(held).unwrap_or(0)),
-                                &mut self.ring,
-                            );
-                        }
-                        start = pred + frames_f64(held) - frames_f64(owed);
+                        let held = self.pass_held();
+                        start = pred + f64::from(held) - f64::from(owed);
                         t0 = start;
                         continuity = Continuity::Discontinuity;
                         self.stats.forced_skips += 1;
@@ -591,13 +580,7 @@ impl Track {
             }
             Some(_) => {
                 // A new segment: what the gate holds belongs to the old.
-                let held = self.gate.take_held();
-                if held > 0 {
-                    self.aligner.push_untimed(
-                        PacketData::Silence(usize::try_from(held).unwrap_or(0)),
-                        &mut self.ring,
-                    );
-                }
+                self.pass_held();
             }
             None => {}
         }

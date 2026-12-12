@@ -13,8 +13,7 @@ use crate::common::{
     decode_errors, decode_luma, ffprobe_warnings, get, getf, out_dir, probe, require_ffmpeg,
 };
 use crate::fixtures::{
-    ALIGN_H, ALIGN_W, SAMPLES_PER_FRAME, Stream, alignment_stream, normalized_sample,
-    realistic_stream,
+    ALIGN_H, ALIGN_W, SAMPLES_PER_FRAME, alignment_stream, normalized_sample, realistic_stream,
 };
 use crate::mp4read;
 
@@ -51,31 +50,26 @@ pub fn check_structure(path: &Path, video: &[Packet]) -> mp4read::Mp4 {
     mp4
 }
 
-fn clip_of(stream: &Stream, from: usize, to: usize) -> (Vec<Packet>, Vec<Packet>) {
-    let v = stream.video_packets[from..to].to_vec();
-    (v, stream.audio_packets.clone())
-}
-
 #[test]
 fn realistic_clip_probes_clean_and_matches_parameters() {
     require_ffmpeg!();
     let (stream, encoder) = realistic_stream();
     let path = out_dir("clip").join("realistic.mp4");
-    let (video, audio) = clip_of(&stream, 0, stream.video_packets.len());
+    let (video, audio) = (&stream.video_packets, &stream.audio_packets);
     let summary = write_clip_file(
         &path,
         &stream.video,
-        &video,
+        video,
         Some(ClipAudio {
             config: &stream.audio,
-            packets: &audio,
+            packets: audio,
         }),
     )
     .unwrap();
     println!("realistic clip ({encoder}): {summary:?}");
     let frames = video.len();
 
-    let mp4 = check_structure(&path, &video);
+    let mp4 = check_structure(&path, video);
     assert_eq!(mp4.top_kinds(), ["ftyp", "moov", "mdat"]);
 
     assert_eq!(ffprobe_warnings(&path), "");
@@ -178,8 +172,9 @@ fn obu_stream_variants() {
 
 #[test]
 fn rejects_bad_input() {
-    let stream = alignment_stream_or_skip();
-    let Some(stream) = stream else { return };
+    let Some(stream) = crate::common::tool("ffmpeg").map(|_| alignment_stream()) else {
+        return;
+    };
     let mut sink = Vec::new();
     // Must start on a key frame.
     let r = write_clip(&mut sink, &stream.video, &stream.video_packets[1..10], None);
@@ -199,11 +194,6 @@ fn rejects_bad_input() {
     back[3].pts = 1000;
     let r = write_clip(&mut sink, &stream.video, &back, None);
     assert!(matches!(r, Err(Error::NonMonotonic(Track::Video))), "{r:?}");
-}
-
-fn alignment_stream_or_skip() -> Option<Stream> {
-    crate::common::tool("ffmpeg")?;
-    Some(alignment_stream())
 }
 
 /// Cuts clips out of a replay buffer at several points (most of them land

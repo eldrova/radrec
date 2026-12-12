@@ -2,7 +2,7 @@
 //! built from them. Nothing else in the window names a colour.
 //!
 //! Dark mode on neutral near-black surfaces, so the logo's crimson is the only colour that
-//! stands out. Crimson has two roles: the logo's dark fold (`CRIMSON`) fills controls that carry
+//! stands out. Crimson has two roles: a deeper crimson (`CRIMSON`) fills controls that carry
 //! white text (6.1:1), the logo's bright face (`CRIMSON_BRIGHT`) draws marks, indicators and the
 //! selection bar (4.5:1 on a card), and a lighter tint (`FOCUS`) draws the keyboard focus ring.
 //! Every text colour below meets 4.5:1 on the surfaces it is used on.
@@ -32,7 +32,7 @@ pub const BORDER_STRONG: Color32 = Color32::from_rgb(0x45, 0x45, 0x4F);
 pub const TEXT: Color32 = Color32::from_rgb(0xED, 0xED, 0xF0);
 /// Secondary text: 6.9:1 on a card.
 pub const TEXT_MUTED: Color32 = Color32::from_rgb(0xA1, 0xA1, 0xAA);
-/// The logo's dark fold: fills that carry white text.
+/// A deeper crimson than the logo's bright face: fills that carry white text.
 pub const CRIMSON: Color32 = Color32::from_rgb(0xC5, 0x07, 0x1F);
 pub const CRIMSON_HOVER: Color32 = Color32::from_rgb(0xD6, 0x0A, 0x24);
 pub const CRIMSON_PRESSED: Color32 = Color32::from_rgb(0xA8, 0x05, 0x1A);

@@ -2,3 +2,5 @@
 /out
 *.log
 /.worktrees
+/.claude
+/skills-lock.json

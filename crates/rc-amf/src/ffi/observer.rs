@@ -370,14 +370,5 @@ unsafe extern "system" fn on_surface_data_release(
     // alive by the thread started above.
 }
 
-impl core::fmt::Debug for SurfaceTracker {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("SurfaceTracker")
-            .field("counts", &self.counts())
-            .field("guard_panics", &self.guard_panics())
-            .finish_non_exhaustive()
-    }
-}
-
 #[cfg(test)]
 mod tests;

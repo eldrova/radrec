@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, PostMessageW, WM_CONTEXTMENU, WM_USER,
+    AllowSetForegroundWindow, KillTimer, PostMessageW, SetTimer, WM_CONTEXTMENU, WM_USER,
 };
 
 use crate::autostart;
@@ -16,6 +16,7 @@ use crate::config::{self, Config};
 use crate::engine::{EngineEvent, EngineSettings, ErrorSeverity, RecordingState, ReplayState};
 use crate::feedback;
 use crate::ipc::{self, Command};
+use crate::notice;
 use crate::paths;
 use crate::sound::Cue;
 
@@ -32,6 +33,8 @@ const ASFW_ANY: u32 = u32::MAX;
 /// Most time between a clip's key press and the event that it was saved, for telling whether
 /// the game's picture was missing from it.
 const CLIP_EVENT_DELAY: Duration = Duration::from_secs(3);
+/// Timer on the background window: the next reminder of the running recording.
+pub const REMINDER_TIMER: usize = 0x5300;
 
 pub struct App {
     pub hwnd: HWND,
@@ -44,6 +47,8 @@ pub struct App {
     pub events: Receiver<EngineEvent>,
     pub status: Status,
     pub settings_child: Option<Child>,
+    /// When the running recording started, for its reminders.
+    pub recording_since: Option<Instant>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,6 +84,12 @@ impl App {
                 }
             }
             Event::Engine => self.drain_engine_events(),
+            Event::Reminder => {
+                if let Some(since) = self.recording_since {
+                    notice::show_recording_time(since.elapsed());
+                }
+                self.arm_reminder();
+            }
             Event::Tray { wparam, lparam } => return self.on_tray(wparam, lparam),
             Event::Menu(id) => self.on_menu_command(id),
             Event::Command(code) => self.on_command(code),
@@ -122,6 +133,12 @@ impl App {
                         self.tray.notify(paths::PRODUCT_NAME, notice);
                     }
                     let was = self.status.engine.recording;
+                    if was != state.recording {
+                        ipc::publish_recording(self.hwnd, state.recording);
+                        self.recording_since =
+                            (state.recording == RecordingState::Recording).then(Instant::now);
+                        self.arm_reminder();
+                    }
                     if was != state.recording && self.config.feedback_sounds {
                         let cue = match state.recording {
                             RecordingState::Recording => Cue::RecordingStarted,
@@ -275,6 +292,12 @@ impl App {
                 self.hotkeys_resumed(resumed);
             }
             Command::Quit => quit(),
+            Command::StartRecording | Command::StopRecording => {
+                let recording = self.status.engine.recording == RecordingState::Recording;
+                if recording != (command == Command::StartRecording) {
+                    Self::perform(Action::ToggleRecording);
+                }
+            }
         }
     }
 
@@ -307,6 +330,28 @@ impl App {
         self.refresh_tray();
     }
 
+    /// Sets the timer for the running recording's next reminder, or stops it: no recording,
+    /// or reminders are off. A timer message already queued finds no recording and does nothing.
+    fn arm_reminder(&self) {
+        let interval = Duration::from_secs(u64::from(self.config.recording_reminder_minutes) * 60);
+        let next = self
+            .recording_since
+            .filter(|_| self.config.recording_reminder)
+            .map(|since| feedback::next_reminder(since.elapsed(), interval));
+        // SAFETY: a timer on this thread's own window; setting it again replaces it.
+        unsafe {
+            match next {
+                Some(wait) => {
+                    let ms = u32::try_from(wait.as_millis()).unwrap_or(u32::MAX);
+                    SetTimer(Some(self.hwnd), REMINDER_TIMER, ms, None);
+                }
+                None => {
+                    let _ = KillTimer(Some(self.hwnd), REMINDER_TIMER);
+                }
+            }
+        }
+    }
+
     fn reload_config(&mut self) {
         let defaults = Config::with_defaults(self.default_output.clone());
         let outcome = config::load(&self.config_path, &defaults);
@@ -317,6 +362,7 @@ impl App {
         self.config = outcome.config;
         tracing::info!(config = ?self.config, "config reloaded");
         self.apply_config(ApplyWhen::Reload);
+        self.arm_reminder();
     }
 
     fn open_output_folder(&self) {

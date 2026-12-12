@@ -13,7 +13,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_NV12, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM, DXGI_SAMPLE_DESC,
 };
 
-use crate::{Context, Error};
+use crate::{Context, Error, missing};
 
 /// One pooled NV12 texture with the two render-target views that address its
 /// planes. Lives as long as the pool or any handle refers to it.
@@ -22,18 +22,8 @@ pub(crate) struct PoolSlot {
     texture: ID3D11Texture2D,
     // Stored as one-element arrays because that is the shape
     // `OMSetRenderTargets` takes; no per-frame AddRef/Release.
-    luma: [Option<ID3D11RenderTargetView>; 1],
-    chroma: [Option<ID3D11RenderTargetView>; 1],
-}
-
-impl PoolSlot {
-    pub(crate) fn luma_target(&self) -> &[Option<ID3D11RenderTargetView>; 1] {
-        &self.luma
-    }
-
-    pub(crate) fn chroma_target(&self) -> &[Option<ID3D11RenderTargetView>; 1] {
-        &self.chroma
-    }
+    pub(crate) luma: [Option<ID3D11RenderTargetView>; 1],
+    pub(crate) chroma: [Option<ID3D11RenderTargetView>; 1],
 }
 
 /// A shared handle to a pooled NV12 output texture.
@@ -158,10 +148,8 @@ impl TexturePool {
                 .CreateTexture2D(&raw const desc, None, Some(&raw mut texture))
         }
         .context("CreateTexture2D(NV12 output)")?;
-        let texture = texture.ok_or(Error::Windows {
-            context: "CreateTexture2D(NV12 output) returned no texture",
-            source: windows::core::Error::empty(),
-        })?;
+        let texture =
+            texture.ok_or_else(|| missing("CreateTexture2D(NV12 output) returned no texture"))?;
         let luma = self.plane_view(&texture, DXGI_FORMAT_R8_UNORM)?;
         let chroma = self.plane_view(&texture, DXGI_FORMAT_R8G8_UNORM)?;
         Ok(PoolSlot {
@@ -193,9 +181,6 @@ impl TexturePool {
                 .CreateRenderTargetView(texture, Some(&raw const desc), Some(&raw mut view))
         }
         .context("CreateRenderTargetView(NV12 plane)")?;
-        view.ok_or(Error::Windows {
-            context: "CreateRenderTargetView(NV12 plane) returned no view",
-            source: windows::core::Error::empty(),
-        })
+        view.ok_or_else(|| missing("CreateRenderTargetView(NV12 plane) returned no view"))
     }
 }

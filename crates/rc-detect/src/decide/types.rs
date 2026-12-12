@@ -121,7 +121,7 @@ pub enum AudioState {
 }
 
 /// GPU engine use of one process over the last poll, in percent.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(crate) struct GpuObs {
     pub three_d: f32,
     pub video: f32,

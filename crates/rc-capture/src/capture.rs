@@ -12,7 +12,7 @@ use crate::device::GraphicsDevice;
 use crate::pacing::{Pacer, SlotWork, first_slot_at_or_after};
 use crate::pool::{SharedTexture, TexturePool};
 use crate::priority::{RaisedThread, raised_during};
-use crate::session::{Session, SessionOptions, close_frame, request_borderless_access};
+use crate::session::{Session, close_frame, request_borderless_access};
 use crate::{Context, Error};
 
 mod types;
@@ -412,7 +412,7 @@ impl MonitorCapture {
     }
 
     fn restart_session(&mut self, now: i64) -> Result<(), Error> {
-        match Session::start(&self.gpu.graphics, &session_options(&self.config)) {
+        match Session::start(&self.gpu.graphics, &self.config) {
             Ok(session) => {
                 self.gpu.session = Some(session);
                 self.stats.session_restarts += 1;
@@ -436,7 +436,7 @@ impl MonitorCapture {
     /// compositor has no reason to change how it presents (a game would
     /// show that as a hitch).
     fn replace_silent_session(&mut self, now: i64, silent: i64) -> Result<(), Error> {
-        match Session::start(&self.gpu.graphics, &session_options(&self.config)) {
+        match Session::start(&self.gpu.graphics, &self.config) {
             Ok(session) => {
                 self.gpu.end_session();
                 self.gpu.session = Some(session);
@@ -483,15 +483,6 @@ fn validate(format: OutputFormat) -> Result<(), Error> {
         return reject("NV12 needs even dimensions");
     }
     Ok(())
-}
-
-fn session_options(config: &CaptureConfig) -> SessionOptions {
-    SessionOptions {
-        cursor: config.cursor,
-        border: config.tuning.border,
-        min_update_interval: config.tuning.min_update_interval,
-        buffers: config.tuning.frame_pool_buffers,
-    }
 }
 
 /// Everything that lives on one Direct3D device.
@@ -545,7 +536,7 @@ impl Gpu {
             .acquire()?
             .ok_or(Error::UnexpectedTexture("the output pool has no capacity"))?;
         converter.clear_black(black.slot());
-        let session = match Session::start(graphics, &session_options(config)) {
+        let session = match Session::start(graphics, config) {
             Ok(session) => Some(session),
             Err(error) if error.is_device_lost() => return Err(error),
             Err(error) => {

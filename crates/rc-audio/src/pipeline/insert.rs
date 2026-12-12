@@ -124,24 +124,21 @@ impl InsertionGate {
     }
 
     fn zeros(&mut self, n: u32, out: &mut Vec<f32>) -> u32 {
-        if !self.heard || self.passing {
-            // Ordinary digital silence: the place to drop what is owed.
-            let dropped = n.min(self.owed);
-            self.owed -= dropped;
-            push_zeros(out, n - dropped);
-            return dropped;
+        let mut n = n;
+        if self.heard && !self.passing {
+            n = self.held.saturating_add(n);
+            if n <= INSERT_FRAMES {
+                self.held = n;
+                return 0;
+            }
+            // Longer than an insertion: the game is silent.
+            self.held = 0;
+            self.passing = true;
         }
-        let total = self.held.saturating_add(n);
-        if total <= INSERT_FRAMES {
-            self.held = total;
-            return 0;
-        }
-        // Longer than an insertion: the game is silent.
-        self.held = 0;
-        self.passing = true;
-        let dropped = total.min(self.owed);
+        // Ordinary digital silence: the place to drop what is owed.
+        let dropped = n.min(self.owed);
         self.owed -= dropped;
-        push_zeros(out, total - dropped);
+        push_zeros(out, n - dropped);
         dropped
     }
 

@@ -2,15 +2,6 @@
 
 use crate::error::Error;
 
-pub(super) fn f64_from_i64(v: i64) -> f64 {
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "frame positions stay far below 2^52"
-    )]
-    let f = v as f64;
-    f
-}
-
 /// Hands the start-up result to `AudioPipeline::start_with`, which may have
 /// stopped waiting.
 pub(super) fn report_ready(

@@ -5,7 +5,7 @@ use super::{Candidate, Engine, Poll, Veto};
 impl Engine {
     pub(super) fn candidates(&self, poll: &Poll<'_>) -> Vec<Candidate> {
         let obs = poll.obs;
-        let active_pid = self.active.as_ref().map(|a| a.pid);
+        let active_pid = self.active_pid();
         let since = obs.now.saturating_sub(self.gpu_window());
         let mut rows = Vec::new();
         for p in &obs.processes {

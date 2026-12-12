@@ -31,7 +31,6 @@ pub(crate) struct GpuSampler {
     video: Option<PDH_HCOUNTER>,
     last_collect: Option<Instant>,
     buffer: Vec<u64>,
-    pub(crate) last_cost: Duration,
 }
 
 impl GpuSampler {
@@ -50,7 +49,6 @@ impl GpuSampler {
             video: None,
             last_collect: None,
             buffer: Vec::new(),
-            last_cost: Duration::ZERO,
         };
         sampler.three_d = sampler.add(COUNTER_3D)?;
         sampler.video = sampler.add(COUNTER_VIDEO);
@@ -73,40 +71,27 @@ impl GpuSampler {
     /// Collects one sample. Returns per-process use, or `None` when this
     /// collection only re-established the baseline.
     pub(crate) fn sample(&mut self, max_gap: Duration) -> Option<HashMap<u32, GpuObs>> {
-        let started = Instant::now();
         // SAFETY: `self.query` is an open query owned by this sampler.
         let status = unsafe { PdhCollectQueryData(self.query) };
         let fresh = self.last_collect.is_some_and(|t| t.elapsed() <= max_gap);
         self.last_collect = Some(Instant::now());
         if status != 0 || !fresh {
-            self.last_cost = started.elapsed();
             return None;
         }
         let mut out: HashMap<u32, GpuObs> = HashMap::new();
         let three_d = self.three_d;
         self.read(three_d, |pid, v| {
-            out.entry(pid)
-                .or_insert(GpuObs {
-                    three_d: 0.0,
-                    video: 0.0,
-                })
-                .three_d += v;
+            out.entry(pid).or_default().three_d += v;
         });
         if let Some(video) = self.video {
             self.read(video, |pid, v| {
-                out.entry(pid)
-                    .or_insert(GpuObs {
-                        three_d: 0.0,
-                        video: 0.0,
-                    })
-                    .video += v;
+                out.entry(pid).or_default().video += v;
             });
         }
         for g in out.values_mut() {
             g.three_d = g.three_d.min(100.0);
             g.video = g.video.min(100.0);
         }
-        self.last_cost = started.elapsed();
         Some(out)
     }
 

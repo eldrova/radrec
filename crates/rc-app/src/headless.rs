@@ -17,7 +17,8 @@
 //! one line per command, event and statistics sample to `DIR/events.txt` (and standard output
 //! when it is redirected). Without `--script`, commands are read from standard input.
 //!
-//! Commands: `wait SECONDS`, `clip`, `rec` (toggle), `stats`, `quit`,
+//! Commands: `wait SECONDS`, `clip`, `rec` (toggle), `stats`, `quit`, `reminder SECONDS` (shows
+//! the recording reminder for a recording of that length),
 //! `set replay SECONDS | quality LEVEL | cursor on|off | always A,B | never A,B`,
 //! `fault device-lost | session | item-closed | encoder | video-panic | audio-panic | controller-panic
 //! | disk-low | disk-ok` (`disk-low` makes the engine believe the disk is nearly full),
@@ -388,6 +389,7 @@ impl Session {
             Command::Clip => self.engine.save_clip(),
             Command::ToggleRecording => self.engine.toggle_recording(),
             Command::Stats => self.print_stats(),
+            Command::Reminder(elapsed) => crate::notice::show_recording_time(elapsed),
             Command::Set(setting) => {
                 apply_setting(&mut self.settings, setting);
                 self.engine.apply_settings(&self.settings);

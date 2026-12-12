@@ -12,7 +12,7 @@ use rc_core::{Packet, SyncPoint, Track};
 use rc_mux::{ClipAudio, RecordingOptions, RecordingWriter, write_clip_file};
 
 use crate::common::{decode_errors, get, out_dir, probe, require_ffmpeg};
-use crate::fixtures::{Stream, alignment_stream, normalized_sample};
+use crate::fixtures::{Stream, alignment_stream, normalized_sample, push_leb128};
 use crate::mp4read;
 
 const FRAMES: i64 = 4_200; // 70 s, about 4.4 GB
@@ -24,16 +24,7 @@ pub fn padded_gop(stream: &Stream) -> Vec<Arc<[u8]>> {
             let mut d = p.data.to_vec();
             let pad = 1_048_000usize;
             d.push((15 << 3) | 2); // OBU_PADDING with size field
-            let mut len = pad;
-            loop {
-                let b = u8::try_from(len & 0x7F).unwrap();
-                len >>= 7;
-                if len == 0 {
-                    d.push(b);
-                    break;
-                }
-                d.push(b | 0x80);
-            }
+            push_leb128(&mut d, pad);
             d.extend(std::iter::repeat_n(0xA5, pad));
             Arc::from(d)
         })

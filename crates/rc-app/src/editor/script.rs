@@ -10,7 +10,7 @@
 //! press grip-start        press the button on a target: grip-start, grip-end, strip:0.25
 //! move strip:0.40         move the pointer (the button stays as it is)
 //! release                 release the button where the pointer is
-//! key space               a key: space, left, right, home, end, escape, ctrl+s
+//! key space               a key: space, left, right, home, end, escape, a letter, ctrl+s
 //! shot 1-initial          save <name>.png
 //! close                   close the window
 //! ```
@@ -244,8 +244,8 @@ fn parse(line: &str) -> anyhow::Result<Step> {
                 "home" => Key::Home,
                 "end" => Key::End,
                 "escape" => Key::Escape,
-                "s" => Key::S,
-                _ => bail!("unknown key {arg:?}"),
+                letter => Key::from_name(&letter.to_uppercase())
+                    .with_context(|| format!("unknown key {arg:?}"))?,
             };
             Step::Key(key, modifiers)
         }

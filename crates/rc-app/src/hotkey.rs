@@ -30,6 +30,10 @@ impl Modifiers {
         Self(self.0 | other.0)
     }
 
+    pub const fn without(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
+
     pub const fn is_empty(self) -> bool {
         self.0 == 0
     }
@@ -292,19 +296,6 @@ impl fmt::Display for Hotkey {
             }
         }
         f.write_str(self.key.name())
-    }
-}
-
-impl TryFrom<String> for Hotkey {
-    type Error = ParseError;
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        value.parse()
-    }
-}
-
-impl From<Hotkey> for String {
-    fn from(value: Hotkey) -> Self {
-        value.to_string()
     }
 }
 

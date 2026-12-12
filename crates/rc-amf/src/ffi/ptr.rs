@@ -98,9 +98,3 @@ impl<V: InterfaceVtable> Drop for AmfPtr<V> {
         unsafe { (self.interface().release)(self.as_void()) };
     }
 }
-
-impl<V: InterfaceVtable> core::fmt::Debug for AmfPtr<V> {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_tuple("AmfPtr").field(&self.0).finish()
-    }
-}
