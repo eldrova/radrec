@@ -84,6 +84,21 @@ pub fn is_reserved_name(name: &str) -> bool {
         .any(|reserved| base.eq_ignore_ascii_case(reserved))
 }
 
+/// Whether files are sorted into a folder per game (and [`DESKTOP_NAME`] without a game).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GameFolders {
+    PerGame,
+    Off,
+}
+
+/// The folder a file goes in: `base`, or the game's folder inside it.
+pub fn output_dir(base: &Path, folders: GameFolders, game: Option<&str>) -> PathBuf {
+    match folders {
+        GameFolders::PerGame => base.join(game_folder(game)),
+        GameFolders::Off => base.to_owned(),
+    }
+}
+
 /// The name of the subfolder a clip or recording goes in, and the start of its file name: the
 /// game's name made safe for a folder, or [`DESKTOP_NAME`] when no game is running.
 pub fn game_folder(game: Option<&str>) -> String {
@@ -338,12 +353,11 @@ pub fn replay_retention(replay_length: Duration) -> Duration {
     replay_length.saturating_add(REPLAY_MARGIN)
 }
 
-/// The replay buffer's byte cap: room for 150 Mbit/s, several times what constant-QP 1440p60
-/// produces, so it only ever acts as a safety net. Never below 256 MiB.
-pub fn replay_byte_cap(replay_length: Duration) -> u64 {
-    const BYTES_PER_SECOND: u64 = 150_000_000 / 8;
-    let seconds = replay_retention(replay_length).as_secs().saturating_add(1);
-    seconds.saturating_mul(BYTES_PER_SECOND).max(256 * MIB)
+/// The replay buffer's byte cap: the memory limit the user chose. When the buffer would grow
+/// past it, its oldest seconds go, so a clip can be shorter than the replay length (the settings
+/// window says when that is to be expected). Never below 256 MiB.
+pub fn replay_byte_cap(memory_limit: u64) -> u64 {
+    memory_limit.max(256 * MIB)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -395,6 +409,19 @@ mod tests {
     #[test]
     fn folders_are_named_after_the_game() {
         assert_eq!(game_folder(None), "Desktop");
+        let base = Path::new(r"D:\Videos\Clips");
+        assert_eq!(
+            output_dir(base, GameFolders::PerGame, Some("Cyberpunk 2077")),
+            base.join("Cyberpunk 2077")
+        );
+        assert_eq!(
+            output_dir(base, GameFolders::PerGame, None),
+            base.join("Desktop")
+        );
+        assert_eq!(
+            output_dir(base, GameFolders::Off, Some("Cyberpunk 2077")),
+            base
+        );
         assert_eq!(game_folder(Some("Cyberpunk 2077")), "Cyberpunk 2077");
         assert_eq!(game_folder(Some("Tom: Clancy?")), "Tom Clancy");
         assert_eq!(game_folder(Some("???")), "Game");
@@ -536,8 +563,8 @@ mod tests {
             replay_retention(Duration::from_secs(60)),
             Duration::from_secs(62)
         );
-        assert_eq!(replay_byte_cap(Duration::from_secs(5)), 256 * MIB);
-        assert_eq!(replay_byte_cap(Duration::from_secs(600)), 603 * 18_750_000);
+        assert_eq!(replay_byte_cap(MIB), 256 * MIB);
+        assert_eq!(replay_byte_cap(4096 * MIB), 4096 * MIB);
     }
 
     #[test]

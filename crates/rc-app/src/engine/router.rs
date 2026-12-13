@@ -251,16 +251,24 @@ impl std::fmt::Debug for Router {
     }
 }
 
+/// How much the replay buffer keeps: the user's replay length, within their memory limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplaySize {
+    pub length: Duration,
+    /// Bytes.
+    pub memory_limit: u64,
+}
+
 /// The replay buffer's timing parameters. They are fixed by the output format, so the buffer
 /// can exist before (and outlive) the audio and video stages.
-fn replay_config(replay_length: Duration) -> ReplayConfig {
+fn replay_config(size: ReplaySize) -> ReplayConfig {
     ReplayConfig {
         video_timescale: VIDEO_TIMESCALE,
         audio_sample_rate: AUDIO_SAMPLE_RATE,
         audio_encoder_delay: 0,
         audio_preroll: 1024,
-        duration: policy::replay_retention(replay_length),
-        max_bytes: policy::replay_byte_cap(replay_length),
+        duration: policy::replay_retention(size.length),
+        max_bytes: policy::replay_byte_cap(size.memory_limit),
     }
 }
 
@@ -269,10 +277,10 @@ fn len_u64(len: usize) -> u64 {
 }
 
 impl Router {
-    pub fn new(replay_length: Duration) -> Result<Self, rc_replay::Error> {
+    pub fn new(replay_size: ReplaySize) -> Result<Self, rc_replay::Error> {
         Ok(Self {
             sink: Mutex::new(Sink {
-                replay: ReplayBuffer::new(&replay_config(replay_length))?,
+                replay: ReplayBuffer::new(&replay_config(replay_size))?,
                 tracks: Tracks::default(),
                 audio_source: 0,
                 recordings: Vec::with_capacity(4),
@@ -532,8 +540,8 @@ impl Router {
 
     // ----- replay buffer ----------------------------------------------------------------------
 
-    pub fn set_replay_length(&self, replay_length: Duration) {
-        let config = replay_config(replay_length);
+    pub fn set_replay_size(&self, replay_size: ReplaySize) {
+        let config = replay_config(replay_size);
         let sink = self.lock();
         sink.replay.set_max_bytes(config.max_bytes);
         // Shrinking frees what no longer fits, here, on the caller's thread. The real-time

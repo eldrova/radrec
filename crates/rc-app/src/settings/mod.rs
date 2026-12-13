@@ -3,6 +3,7 @@
 //! toolkit (eframe/egui with the glow renderer). The look lives in [`theme`].
 
 mod capture;
+mod estimate;
 mod keys;
 mod programs;
 mod sections;
@@ -112,6 +113,8 @@ struct SettingsApp {
     screenshots_error: Option<String>,
     keys: KeyEditor,
     custom_replay: bool,
+    /// The sound volume when the slider was last grabbed: what a drag to 0 goes back to.
+    volume_before_drag: u8,
     new_entry: [String; 2],
     running: Option<Vec<RunningProgram>>,
     status: Option<(String, Tone)>,
@@ -127,6 +130,7 @@ impl SettingsApp {
         Self {
             config_path,
             keys: KeyEditor::new(&outcome.config),
+            volume_before_drag: outcome.config.feedback_volume,
             saved: outcome.config.clone(),
             draft: outcome.config,
             needs_rewrite: !outcome.issues.is_empty(),
@@ -413,7 +417,7 @@ mod tests {
 
     #[test]
     fn a_file_that_loaded_with_problems_can_be_saved_at_once() {
-        let (config, issues) = config::parse_lenient("quality = \"ultra\"\n", &defaults());
+        let (config, issues) = config::parse_lenient("quality = \"ultimate\"\n", &defaults());
         assert_eq!(issues.len(), 1);
         let a = app(config::LoadOutcome {
             config,

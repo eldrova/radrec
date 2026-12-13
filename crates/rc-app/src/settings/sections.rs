@@ -6,12 +6,14 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, RichText};
 
+use super::estimate;
 use super::keys::{self, HotkeyField};
 use super::programs::running_programs;
 use super::theme::{self, Icon, Press, Tone};
 use super::{COUNTDOWN, GameList, START_RECORDING, SettingsApp, win};
 use crate::config::{
-    self, Quality, REMINDER_PRESETS, REPLAY_MAX_SECONDS, REPLAY_MIN_SECONDS, REPLAY_PRESETS,
+    self, Quality, REMINDER_PRESETS, REPLAY_MAX_SECONDS, REPLAY_MEMORY_PRESETS, REPLAY_MIN_SECONDS,
+    REPLAY_PRESETS,
 };
 use crate::engine::sys::local_time;
 use crate::feedback;
@@ -74,6 +76,33 @@ impl SettingsApp {
                         );
                     }
                 });
+                theme::divider(ui);
+                ui.label(RichText::new("Memory limit").color(theme::TEXT));
+                let labels = REPLAY_MEMORY_PRESETS.map(|gb| format!("{gb} GB"));
+                let selected = REPLAY_MEMORY_PRESETS
+                    .iter()
+                    .position(|&gb| gb == self.draft.replay_memory_gb);
+                if let Some(&gb) = theme::segmented(ui, &labels, selected)
+                    .and_then(|i| REPLAY_MEMORY_PRESETS.get(i))
+                {
+                    self.draft.replay_memory_gb = gb;
+                }
+                let (quality, seconds, gb) = (
+                    self.draft.quality,
+                    self.draft.replay_seconds,
+                    self.draft.replay_memory_gb,
+                );
+                match estimate::memory_warning(quality, seconds, gb) {
+                    Some(warning) => theme::status(ui, &warning, Tone::Warn),
+                    None => {
+                        ui.add(
+                            egui::Label::new(theme::muted(&estimate::memory_note(
+                                quality, seconds, gb,
+                            )))
+                            .wrap(),
+                        );
+                    }
+                }
             },
         );
     }
@@ -192,15 +221,15 @@ impl SettingsApp {
                 &mut self.folder_error,
                 &mut self.status,
             );
-            ui.add(
-                egui::Label::new(theme::muted(&format!(
-                    "Clips go to {}\\<game>\\ and recordings to {}\\<game>\\ inside it; Desktop \
-                     when no game runs.",
-                    config::CLIPS_SUBFOLDER,
-                    config::RECORDINGS_SUBFOLDER
-                )))
-                .wrap(),
-            );
+            let video_note = video_folders_note(&self.draft);
+            ui.add(egui::Label::new(theme::muted(&video_note)).wrap());
+            theme::row(ui, "A folder for each game", None, |ui| {
+                theme::toggle(
+                    ui,
+                    &mut self.draft.game_folders_videos,
+                    "A folder for each game (clips and recordings)",
+                )
+            });
             theme::divider(ui);
             ui.label(RichText::new("Screenshots").color(theme::TEXT));
             folder_row(
@@ -209,13 +238,15 @@ impl SettingsApp {
                 &mut self.screenshots_error,
                 &mut self.status,
             );
-            ui.add(
-                egui::Label::new(theme::muted(
-                    "Lossless PNG at full resolution, in <game>\\ inside it; Desktop when no game \
-                     runs.",
-                ))
-                .wrap(),
-            );
+            let shots_note = screenshot_folders_note(&self.draft);
+            ui.add(egui::Label::new(theme::muted(shots_note)).wrap());
+            theme::row(ui, "A folder for each game", None, |ui| {
+                theme::toggle(
+                    ui,
+                    &mut self.draft.game_folders_screenshots,
+                    "A folder for each game (screenshots)",
+                )
+            });
         });
     }
 
@@ -224,8 +255,8 @@ impl SettingsApp {
             ui,
             "File names",
             Some(
-                "Used for clips, recordings and screenshots. The game's folder stays even \
-                 without %GAME.",
+                "Used for clips, recordings and screenshots. A folder for each game, when it is \
+                 on, is made even without %GAME.",
             ),
             |ui| self.file_name_rows(ui),
         );
@@ -298,7 +329,17 @@ impl SettingsApp {
                 self.draft.quality = *q;
             }
             ui.add_space(-4.0);
-            ui.label(theme::muted(quality_caption(self.draft.quality)));
+            ui.add(egui::Label::new(theme::muted(&estimate::caption(self.draft.quality))).wrap());
+            if let Some(warning) = estimate::size_warning(self.draft.quality) {
+                theme::status(ui, &warning, Tone::Warn);
+            }
+            if let Some(warning) = estimate::memory_warning(
+                self.draft.quality,
+                self.draft.replay_seconds,
+                self.draft.replay_memory_gb,
+            ) {
+                theme::status(ui, &warning, Tone::Warn);
+            }
             if self.draft.quality != self.saved.quality {
                 ui.add(
                     egui::Label::new(theme::muted(
@@ -328,6 +369,8 @@ impl SettingsApp {
             theme::divider(ui);
             let sounds = self.draft.feedback_sounds;
             let volume = &mut self.draft.feedback_volume;
+            let volume_before_drag = &mut self.volume_before_drag;
+            let mut turned_off = false;
             theme::row(
                 ui,
                 "Sound volume",
@@ -345,14 +388,31 @@ impl SettingsApp {
                             sound::play(Cue::ClipSaved, *volume);
                         }
                         ui.spacing_mut().slider_width = 140.0;
-                        ui.add(
+                        let before = *volume;
+                        let slider = ui.add(
                             egui::Slider::new(volume, 0..=config::MAX_FEEDBACK_VOLUME)
                                 .suffix(" %")
                                 .trailing_fill(true),
                         );
+                        if slider.drag_started() || (slider.changed() && !slider.dragged()) {
+                            *volume_before_drag = before;
+                        }
+                        // Zero means no sound: switch the notifications off instead, and keep
+                        // the last audible volume for when they are switched on again.
+                        if *volume == 0 {
+                            *volume = if *volume_before_drag > 0 {
+                                *volume_before_drag
+                            } else {
+                                config::DEFAULT_FEEDBACK_VOLUME
+                            };
+                            turned_off = true;
+                        }
                     });
                 },
             );
+            if turned_off {
+                self.draft.feedback_sounds = false;
+            }
             theme::divider(ui);
             theme::row(
                 ui,
@@ -539,13 +599,30 @@ impl SettingsApp {
     }
 }
 
-/// What a quality level costs on disk (measured on a Cyberpunk 2077 reference, 2026-12-12): video
-/// 8.8 / 12.5 / 20.7 Mbit/s plus 192 kbit/s AAC, for a 30 second clip.
-fn quality_caption(quality: Quality) -> &'static str {
-    match quality {
-        Quality::Low => "Small files: about 9 Mbit/s, 34 MB per 30 sec clip.",
-        Quality::Medium => "Recommended: about 12.5 Mbit/s, 48 MB per 30 sec clip.",
-        Quality::High => "Best picture: about 21 Mbit/s, 78 MB per 30 sec clip.",
+/// Where clips and recordings go inside the output folder.
+pub(super) fn video_folders_note(config: &config::Config) -> String {
+    if config.game_folders_videos {
+        format!(
+            "Clips go to {}\\<game>\\ and recordings to {}\\<game>\\ inside it; Desktop when \
+             no game runs.",
+            config::CLIPS_SUBFOLDER,
+            config::RECORDINGS_SUBFOLDER
+        )
+    } else {
+        format!(
+            "Clips go to {}\\ and recordings to {}\\ inside it, with no folder per game.",
+            config::CLIPS_SUBFOLDER,
+            config::RECORDINGS_SUBFOLDER
+        )
+    }
+}
+
+/// Where screenshots go inside their folder.
+pub(super) fn screenshot_folders_note(config: &config::Config) -> &'static str {
+    if config.game_folders_screenshots {
+        "Lossless PNG at full resolution, in <game>\\ inside it; Desktop when no game runs."
+    } else {
+        "Lossless PNG at full resolution, straight into this folder."
     }
 }
 

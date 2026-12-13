@@ -16,6 +16,7 @@ use std::path::PathBuf;
 use eframe::egui::{self, CornerRadius, Margin, RichText, Stroke, Vec2};
 
 use super::keys::{self, HotkeyField, KeyEditor};
+use super::sections;
 use super::theme::{self, Press, Tone};
 use super::{WINDOW_ICON, native_options, win};
 use crate::autostart;
@@ -280,20 +281,20 @@ impl WelcomeApp {
                 length_text(self.draft.replay_seconds)
             ),
         );
-        let clip_text = format!(
-            "Saves the last {} as a clip. Press it right after something worth keeping \
-             happens. There is nothing to start first.",
-            length_text(self.draft.replay_seconds)
-        );
-        self.hotkey_card(ui, HotkeyField::SaveClip, "Save a clip", &clip_text);
+        // Same order as the settings window: recording, clip, screenshot.
         self.hotkey_card(
             ui,
             HotkeyField::ToggleRecording,
             "Start or stop a recording",
-            "A recording is something else: it keeps everything from the moment you start it \
-             until you stop it. You do not need it for clips, and the replay buffer keeps \
-             running while you record.",
+            "Keeps everything from the moment you start it until you stop it. The replay \
+             buffer keeps running while you record.",
         );
+        let clip_text = format!(
+            "Saves the last {} as a clip, with no recording needed: press it right after \
+             something worth keeping happens. There is nothing to start first.",
+            length_text(self.draft.replay_seconds)
+        );
+        self.hotkey_card(ui, HotkeyField::SaveClip, "Save a clip", &clip_text);
         self.hotkey_card(
             ui,
             HotkeyField::Screenshot,
@@ -376,15 +377,15 @@ impl WelcomeApp {
             if let Some(error) = &self.folder_error {
                 theme::status(ui, error, Tone::Bad);
             }
-            ui.add(
-                egui::Label::new(theme::muted(&format!(
-                    "Clips go to {}\\<game>\\ and recordings to {}\\<game>\\ inside it; Desktop \
-                     when no game runs.",
-                    config::CLIPS_SUBFOLDER,
-                    config::RECORDINGS_SUBFOLDER
-                )))
-                .wrap(),
-            );
+            let note = sections::video_folders_note(&self.draft);
+            ui.add(egui::Label::new(theme::muted(&note)).wrap());
+            theme::row(ui, "A folder for each game", None, |ui| {
+                theme::toggle(
+                    ui,
+                    &mut self.draft.game_folders_videos,
+                    "A folder for each game (clips and recordings)",
+                )
+            });
         });
         theme::card(ui, "Screenshots", None, |ui| {
             ui.horizontal(|ui| {
@@ -416,12 +417,15 @@ impl WelcomeApp {
             if let Some(error) = &self.screenshots_error {
                 theme::status(ui, error, Tone::Bad);
             }
-            ui.add(
-                egui::Label::new(theme::muted(
-                    "Screenshots go to <game>\\ inside it; Desktop when no game runs.",
-                ))
-                .wrap(),
-            );
+            let note = sections::screenshot_folders_note(&self.draft);
+            ui.add(egui::Label::new(theme::muted(note)).wrap());
+            theme::row(ui, "A folder for each game", None, |ui| {
+                theme::toggle(
+                    ui,
+                    &mut self.draft.game_folders_screenshots,
+                    "A folder for each game (screenshots)",
+                )
+            });
         });
         ui.label(theme::muted("You can change these later in the settings."));
     }

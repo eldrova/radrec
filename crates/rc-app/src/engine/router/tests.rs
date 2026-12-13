@@ -67,7 +67,13 @@ const AUDIO_SOURCE: u64 = 1;
 
 /// A router with both streams announced, and a feed for each.
 fn running() -> (Arc<Router>, Feed, Feed) {
-    let router = Arc::new(Router::new(Duration::from_secs(10)).unwrap());
+    let router = Arc::new(
+        Router::new(ReplaySize {
+            length: Duration::from_secs(10),
+            memory_limit: 1 << 30,
+        })
+        .unwrap(),
+    );
     router.set_video_track(video_track(&AMF_SEQUENCE_HEADER));
     router.set_audio_track(audio_track(), AUDIO_SOURCE);
     router.set_audio_flow(AudioFlow::Running);
@@ -123,7 +129,13 @@ fn cut_after(frame: i64) -> Cut {
 
 #[test]
 fn packets_reach_the_replay_buffer_and_the_counters() {
-    let router = Arc::new(Router::new(Duration::from_secs(10)).unwrap());
+    let router = Arc::new(
+        Router::new(ReplaySize {
+            length: Duration::from_secs(10),
+            memory_limit: 1 << 30,
+        })
+        .unwrap(),
+    );
     assert!(matches!(
         router.snapshot(Duration::from_secs(5), cut_after(100)),
         Err(SnapshotError::NoVideoTrack)
@@ -161,7 +173,13 @@ fn packets_reach_the_replay_buffer_and_the_counters() {
 
 #[test]
 fn a_new_sequence_header_empties_the_buffer() {
-    let router = Arc::new(Router::new(Duration::from_secs(10)).unwrap());
+    let router = Arc::new(
+        Router::new(ReplaySize {
+            length: Duration::from_secs(10),
+            memory_limit: 1 << 30,
+        })
+        .unwrap(),
+    );
     let mut feed = Feed::video(Arc::clone(&router));
     router.set_video_track(video_track(&[1, 2, 3]));
     feed.packet(video(0, SyncPoint::Yes));

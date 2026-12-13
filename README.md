@@ -38,11 +38,13 @@
   engine, a hardware block separate from the one that renders your game. RadREC never runs
   encoder analysis on the rendering side; the only work done there is one colour conversion per
   frame. Measured in the Cyberpunk 2077 benchmark (1440p, ray tracing, FSR 4 Quality, no frame
-  cap) with the replay buffer running: **93.95 → 93.14 fps, under 1 %**.
+  cap) with the replay buffer running: **93.95 → 93.14 fps, under 1 %**. Repeated with every
+  level: off 94.2 fps, Medium 93.2, Extreme 93.4, and RAW 93.4 with a full 4 GB replay buffer
+  and a recording on top: about 1 % whatever the level, with no frame skipped by the encoder.
 - **Best picture for the smallest file at 1440p60.** AV1 at constant quality instead of constant
   bitrate: easy scenes cost almost nothing, hard scenes get the bits they need. The recommended
-  level averages about **12.5 Mbit/s (48 MB per 30-second clip) at VMAF 92**; the highest about
-  21 Mbit/s at VMAF 96.6.
+  level averages about **12.5 Mbit/s (48 MB per 30-second clip) at VMAF 92**. For the picture
+  first there are Ultra (VMAF 99), Extreme (99.7) and RAW, the encoder's lowest-loss setting.
 - **Almost no CPU.** About 3 % of one CPU core while recording a moving picture, about 1.5 % on a
   still screen, and about 130 MB of memory besides the replay buffer.
 - **Safe with anti-cheat.** The screen is captured through Windows' own capture interface. No DLL
@@ -104,22 +106,27 @@ settings and its logs. Your clips, recordings and screenshots are never touched.
 </p>
 
 - **Replay buffer**: always on while RadREC runs. Press the hotkey (default `Alt+F10`) and the
-  last 15 seconds to 5 minutes (or a custom length) are saved as a clip.
+  last 15 seconds to 5 minutes (or a custom length) are saved as a clip. A memory limit (1 to
+  16 GB, default 4 GB) caps the RAM it may use; the settings say when a clip length does not fit
+  in it at the chosen quality.
 - **Recording**: start and stop with a hotkey (default `Alt+F9`) or from the settings window,
   which counts down from 3 and gets out of the picture first. The replay buffer keeps running
   during a recording.
 - **Screenshots**: a hotkey (default `Alt+F11`) saves the picture on screen as a lossless PNG at
   full resolution, copied from the frame RadREC already captures. Nothing extra runs until the
   key is pressed; the file is written on a low-priority thread. Screenshots go to their own
-  folder (default `Pictures\RadREC Screenshots`), in `<game>\` or `Desktop`.
+  folder (default `Pictures\RadREC Screenshots`), in `<game>\` or `Desktop`, or straight into
+  the folder with the folder per game turned off.
 - **Hotkeys you can change**: in the welcome window or the settings. A key another program
   already uses (for example Steam's screenshot key) gets a yellow warning but is allowed.
 - **Files**: MP4 with AV1 video (2560x1440, 60 fps, 8-bit 4:2:0, BT.709) and one stereo AAC
   track at 48 kHz. Clips go to `Clips\<game>\`, recordings to `Recordings\<game>\`, and to
-  `Desktop` when no game is running.
+  `Desktop` when no game is running. With the folder per game turned off they go straight into
+  `Clips\` and `Recordings\`.
 - **Feedback that never ends up in the video**: a short sound in games and a small notice on the
   desktop when a clip is saved or a recording starts or stops. While recording, a reminder with
   the running time can appear every 15, 30 or 60 minutes. Notices are hidden from the capture.
+  Pulling the sound volume to zero turns the sounds off.
 - **Tray icon**: shows a green badge while a recording runs. Its menu saves a screenshot and
   opens the editor, the latest clip, the videos folder, the screenshots folder and the settings.
 - **No microphone, no webcam, no streaming.** RadREC records the game and its sound.
@@ -129,6 +136,13 @@ settings and its logs. Your clips, recordings and screenshots are never touched.
 | Low | about 9 Mbit/s | 34 MB | 88.3 |
 | Medium (default) | about 12.5 Mbit/s | 48 MB | 92.3 |
 | High | about 21 Mbit/s | 78 MB | 96.6 |
+| Ultra | about 38 Mbit/s | 142 MB | 99.1 |
+| Extreme | about 70 Mbit/s | 263 MB | 99.7 |
+| RAW | about 574 Mbit/s | 2.2 GB | 99.98 |
+
+VMAF against a near-lossless reference of the same benchmark; RAW against the uncompressed
+frames. Extreme and RAW are for short, picture-first clips: at RAW one minute is 4.3 GB, and the
+settings warn about the size and about what fits in the replay buffer's memory limit.
 
 ## RadREC Editor
 

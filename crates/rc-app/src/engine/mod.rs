@@ -69,9 +69,13 @@ use crate::config::{Config, Quality};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineSettings {
     pub replay_length: Duration,
+    /// Bytes; see [`policy::replay_byte_cap`].
+    pub replay_memory_limit: u64,
     pub clips_folder: PathBuf,
     pub recordings_folder: PathBuf,
     pub screenshots_folder: PathBuf,
+    pub video_folders: policy::GameFolders,
+    pub screenshot_folders: policy::GameFolders,
     pub capture_cursor: bool,
     pub quality: Quality,
     /// See [`crate::file_name`].
@@ -84,9 +88,20 @@ impl From<&Config> for EngineSettings {
     fn from(c: &Config) -> Self {
         Self {
             replay_length: Duration::from_secs(u64::from(c.replay_seconds)),
+            replay_memory_limit: c.replay_memory_limit(),
             clips_folder: c.clips_folder(),
             recordings_folder: c.recordings_folder(),
             screenshots_folder: c.screenshots_folder.clone(),
+            video_folders: if c.game_folders_videos {
+                policy::GameFolders::PerGame
+            } else {
+                policy::GameFolders::Off
+            },
+            screenshot_folders: if c.game_folders_screenshots {
+                policy::GameFolders::PerGame
+            } else {
+                policy::GameFolders::Off
+            },
             capture_cursor: c.capture_cursor,
             quality: c.quality,
             file_name_format: c.file_name_format.clone(),

@@ -2,7 +2,8 @@
 //! build with the `diagnostics` feature.
 //!
 //! ```text
-//! RadREC.exe --headless --out DIR [--replay SECONDS] [--quality low|medium|high]
+//! RadREC.exe --headless --out DIR [--replay SECONDS] [--replay-memory-gb GB] [--game-folders on|off]
+//!     [--quality low|medium|high|ultra|extreme|raw]
 //!     [--no-cursor] [--always-game NAME]... [--never-game NAME]... [--feedback]
 //!     [--stats-every SECONDS] [--rec-queue-packets N] [--rec-queue-bytes N]
 //!     [--q-index N | --q-index INTRA,INTER,B] [--name-format FORMAT]
@@ -58,6 +59,7 @@ use crate::config;
 use crate::engine::controller::EngineStats;
 use crate::engine::diag::DebugOptions;
 use crate::engine::phases::Phase;
+use crate::engine::policy::GameFolders;
 use crate::engine::real::RealEngine;
 use crate::engine::{
     AudioCapture, Engine as _, EngineEvent, EngineSettings, EventSink, RecordingState,
@@ -423,11 +425,19 @@ pub fn run(args: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
         lines.write("Q", &format!("intra,inter,b={q_indexes:?}"));
     }
 
+    let game_folders = if options.game_folders {
+        GameFolders::PerGame
+    } else {
+        GameFolders::Off
+    };
     let settings = EngineSettings {
         replay_length: options.replay,
+        replay_memory_limit: options.replay_memory,
         clips_folder: options.out.join("clips"),
         recordings_folder: options.out.join("recordings"),
         screenshots_folder: options.out.join("screenshots"),
+        video_folders: game_folders,
+        screenshot_folders: game_folders,
         capture_cursor: options.cursor,
         quality: options.quality,
         file_name_format: options.name_format,

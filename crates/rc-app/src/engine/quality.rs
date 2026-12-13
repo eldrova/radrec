@@ -1,6 +1,16 @@
 //! The one place that decides what a quality level means for the encoder.
 //!
-//! Only the q indexes below differ between the three levels. They were chosen on 2026-12-12 by
+//! Only the q indexes below differ between the levels.
+//!
+//! Ultra, Extreme and RAW (2026-12-13) put the picture first. They were chosen against 20 s of
+//! raw (uncompressed) frames of the same benchmark, the truth rather than a reference: each
+//! takes about twice the bits of the level below it, spacing 16/16 like the others (8/8 measured
+//! the same at equal rate). Ultra VMAF 98.7 mean / 95.0 1st percentile, PSNR-Y 43.9 dB; Extreme
+//! 99.7 / 97.5, 46.4 dB; RAW is the lowest q index the encoder takes, 99.98 / 99.8, 58.2 dB,
+//! and still encodes at 179 fps unpaced (High: 184). See `estimate.rs` in the settings for what
+//! each costs on disk and in memory.
+//!
+//! The three original levels were chosen on 2026-12-12 by
 //! the rule in `tools/quality/rc_quality.py` from one 55 s reference of Cyberpunk 2077's built-in
 //! benchmark (2560x1440, ray tracing, FSR 4 Quality), spacing 16/16 between frame types:
 //! High 20.7 Mbit/s, VMAF 96.6 mean / 90.9 1st percentile; Medium 12.5 Mbit/s, 92.3 / 84.2;
@@ -30,6 +40,9 @@ const fn q_indexes(quality: Quality) -> (u8, u8, u8) {
         Quality::Low => (128, 144, 160),
         Quality::Medium => (112, 128, 144),
         Quality::High => (88, 104, 120),
+        Quality::Ultra => (48, 64, 80),
+        Quality::Extreme => (16, 32, 48),
+        Quality::Raw => (1, 1, 1),
     }
 }
 
@@ -122,11 +135,12 @@ mod tests {
     #[test]
     fn higher_quality_means_lower_q_index() {
         let q = |quality| q_indexes(quality).1;
-        assert!(q(Quality::High) < q(Quality::Medium));
-        assert!(q(Quality::Medium) < q(Quality::Low));
+        for pair in Quality::ALL.windows(2) {
+            assert!(q(pair[1]) < q(pair[0]), "{pair:?}");
+        }
         for quality in Quality::ALL {
             let (intra, inter, b) = q_indexes(quality);
-            assert!(intra < inter && inter < b);
+            assert!(intra <= inter && inter <= b);
         }
     }
 }

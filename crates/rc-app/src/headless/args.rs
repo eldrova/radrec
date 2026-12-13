@@ -22,6 +22,10 @@ pub(super) enum Feedback {
 pub(super) struct Options {
     pub(super) out: PathBuf,
     pub(super) replay: Duration,
+    /// Bytes.
+    pub(super) replay_memory: u64,
+    /// A folder per game for clips, recordings and screenshots.
+    pub(super) game_folders: bool,
     pub(super) quality: Quality,
     pub(super) cursor: bool,
     pub(super) always_game: Vec<String>,
@@ -71,6 +75,9 @@ pub(super) fn parse_quality(text: &str) -> anyhow::Result<Quality> {
         "low" => Quality::Low,
         "medium" => Quality::Medium,
         "high" => Quality::High,
+        "ultra" => Quality::Ultra,
+        "extreme" => Quality::Extreme,
+        "raw" => Quality::Raw,
         _ => bail!("unknown quality: {text}"),
     })
 }
@@ -114,6 +121,8 @@ pub(super) fn parse_options(args: impl IntoIterator<Item = String>) -> anyhow::R
     let mut options = Options {
         out: PathBuf::new(),
         replay: Duration::from_secs(30),
+        replay_memory: u64::from(crate::config::DEFAULT_REPLAY_MEMORY_GB) << 30,
+        game_folders: true,
         quality: Quality::default(),
         cursor: true,
         always_game: Vec::new(),
@@ -134,6 +143,14 @@ pub(super) fn parse_options(args: impl IntoIterator<Item = String>) -> anyhow::R
             "--out" => options.out = PathBuf::from(value()?),
             "--replay" => options.replay = parse_seconds(&value()?)?,
             "--quality" => options.quality = parse_quality(&value()?)?,
+            "--game-folders" => options.game_folders = parse_switch(&value()?)?,
+            "--replay-memory-gb" => {
+                let text = value()?;
+                let gb: u64 = text
+                    .parse()
+                    .with_context(|| format!("not a number of GB: {text}"))?;
+                options.replay_memory = gb << 30;
+            }
             "--no-cursor" => options.cursor = false,
             "--always-game" => options.always_game.push(value()?),
             "--never-game" => options.never_game.push(value()?),

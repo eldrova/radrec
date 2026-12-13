@@ -43,7 +43,7 @@ use super::diag::{self, DebugCommand};
 use super::policy::{self, Cut, LocalTime};
 use super::real::{Host, JOBS_WAIT, Msg, next_id, reap_then};
 use super::recording::{self, Continued, Stop, StopCause};
-use super::router::{Ended, Router, RouterStats};
+use super::router::{Ended, ReplaySize, Router, RouterStats};
 use super::screenshots::ShotJob;
 use super::sight::Sight;
 use super::stages::{DetectorStage, VideoStage, VideoView};
@@ -150,6 +150,13 @@ pub struct Controller<'a> {
     last_health_log: Instant,
 }
 
+fn replay_size(settings: &EngineSettings) -> ReplaySize {
+    ReplaySize {
+        length: settings.replay_length,
+        memory_limit: settings.replay_memory_limit,
+    }
+}
+
 fn video_settings(settings: &EngineSettings) -> VideoSettings {
     VideoSettings {
         cursor: if settings.capture_cursor {
@@ -178,7 +185,7 @@ impl<'a> Controller<'a> {
             lag_ticks = timeline.stamp(timeline.video_epoch().qpc_ticks),
             "engine timeline"
         );
-        let router = Arc::new(Router::new(settings.replay_length)?);
+        let router = Arc::new(Router::new(replay_size(settings))?);
         let video = VideoStage::start(
             timeline,
             video_settings(settings),
@@ -352,10 +359,11 @@ impl<'a> Controller<'a> {
             return;
         }
         let job = ShotJob {
-            dir: self
-                .settings
-                .screenshots_folder
-                .join(policy::game_folder(self.game_name())),
+            dir: policy::output_dir(
+                &self.settings.screenshots_folder,
+                self.settings.screenshot_folders,
+                self.game_name(),
+            ),
             stem: file_name::render(&self.settings.file_name_format, self.game_name(), time),
         };
         if !self.video.screenshot(job, self.host.shots.sender()) {
@@ -384,10 +392,11 @@ impl<'a> Controller<'a> {
             cut: Cut::at(self.timeline.stamp(press_qpc)),
             press,
             deadline: press + policy::clip_wait(self.audio.delivery_latency()),
-            dir: self
-                .settings
-                .clips_folder
-                .join(policy::game_folder(self.game_name())),
+            dir: policy::output_dir(
+                &self.settings.clips_folder,
+                self.settings.video_folders,
+                self.game_name(),
+            ),
             stem: file_name::render(&self.settings.file_name_format, self.game_name(), time),
             replay_length: self.settings.replay_length,
         });
@@ -460,10 +469,11 @@ impl<'a> Controller<'a> {
         let (stop, stop_requests) = mpsc::sync_channel(1);
         let job = recording::Job {
             id,
-            dir: self
-                .settings
-                .recordings_folder
-                .join(policy::game_folder(self.game_name())),
+            dir: policy::output_dir(
+                &self.settings.recordings_folder,
+                self.settings.video_folders,
+                self.game_name(),
+            ),
             stem: file_name::render(&self.settings.file_name_format, self.game_name(), time),
             timeline: self.timeline,
             router: Arc::clone(&self.router),
@@ -539,8 +549,8 @@ impl<'a> Controller<'a> {
     }
 
     fn apply(&mut self, new: EngineSettings) {
-        if new.replay_length != self.settings.replay_length {
-            self.router.set_replay_length(new.replay_length);
+        if replay_size(&new) != replay_size(self.settings) {
+            self.router.set_replay_size(replay_size(&new));
         }
         if new.always_game != self.settings.always_game
             || new.never_game != self.settings.never_game
