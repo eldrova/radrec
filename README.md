@@ -39,12 +39,13 @@
   encoder analysis on the rendering side; the only work done there is one colour conversion per
   frame. Measured in the Cyberpunk 2077 benchmark (1440p, ray tracing, FSR 4 Quality, no frame
   cap) with the replay buffer running: **93.95 → 93.14 fps, under 1 %**. Repeated with every
-  level: off 94.2 fps, Medium 93.2, Extreme 93.4, and RAW 93.4 with a full 4 GB replay buffer
-  and a recording on top: about 1 % whatever the level, with no frame skipped by the encoder.
+  level: off 94.2 fps, Medium 93.2, Extreme 93.4, and 93.4 at the encoder's lowest-loss setting
+  (574 Mbit/s, more than RAW now uses) with a full 4 GB replay buffer and a recording on top:
+  about 1 % whatever the level, with no frame skipped by the encoder.
 - **Best picture for the smallest file at 1440p60.** AV1 at constant quality instead of constant
   bitrate: easy scenes cost almost nothing, hard scenes get the bits they need. The recommended
   level averages about **12.5 Mbit/s (48 MB per 30-second clip) at VMAF 92**. For the picture
-  first there are Ultra (VMAF 99), Extreme (99.7) and RAW, the encoder's lowest-loss setting.
+  first there are Ultra (VMAF 99), Extreme (99.7) and RAW (99.97).
 - **Almost no CPU.** About 3 % of one CPU core while recording a moving picture, about 1.5 % on a
   still screen, and about 130 MB of memory besides the replay buffer.
 - **Safe with anti-cheat.** The screen is captured through Windows' own capture interface. No DLL
@@ -138,11 +139,12 @@ settings and its logs. Your clips, recordings and screenshots are never touched.
 | High | about 21 Mbit/s | 78 MB | 96.6 |
 | Ultra | about 38 Mbit/s | 142 MB | 99.1 |
 | Extreme | about 70 Mbit/s | 263 MB | 99.7 |
-| RAW | about 574 Mbit/s | 2.2 GB | 99.98 |
+| RAW | about 210 Mbit/s | 790 MB | 99.97 |
 
 VMAF against a near-lossless reference of the same benchmark; RAW against the uncompressed
-frames. Extreme and RAW are for short, picture-first clips: at RAW one minute is 4.3 GB, and the
-settings warn about the size and about what fits in the replay buffer's memory limit.
+frames. Extreme and RAW are for short, picture-first clips: at RAW one minute is about 1.6 GB, and
+the settings warn about the size and about what fits in the replay buffer's memory limit. RAW
+stops at the highest bit rate that still plays back at 60 fps in ordinary players.
 
 ## RadREC Editor
 

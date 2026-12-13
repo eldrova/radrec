@@ -6,9 +6,13 @@
 //! raw (uncompressed) frames of the same benchmark, the truth rather than a reference: each
 //! takes about twice the bits of the level below it, spacing 16/16 like the others (8/8 measured
 //! the same at equal rate). Ultra VMAF 98.7 mean / 95.0 1st percentile, PSNR-Y 43.9 dB; Extreme
-//! 99.7 / 97.5, 46.4 dB; RAW is the lowest q index the encoder takes, 99.98 / 99.8, 58.2 dB,
-//! and still encodes at 179 fps unpaced (High: 184). See `estimate.rs` in the settings for what
-//! each costs on disk and in memory.
+//! 99.7 / 97.5, 46.4 dB; RAW 99.97 / 99.4, 51.5 dB, encoding at 181 fps unpaced (High: 184).
+//! RAW was first q 1 (the lowest the encoder takes, 99.98 / 99.8, 58.2 dB), but its 574 Mbit/s
+//! do not play back at 60 fps: dav1d (VLC's AV1 decoder) managed about 40 fps at 530 Mbit/s and
+//! the GPU's D3D11VA decoder about 62. q 8 is the middle between Extreme and q 1 on the bit
+//! rate's log scale (70, 210, 574 Mbit/s) and decodes at about 63 and 137 fps; the arithmetic
+//! middle (about 320 Mbit/s) still drops below 60 in dav1d. See `estimate.rs` in the settings
+//! for what each costs on disk and in memory.
 //!
 //! The three original levels were chosen on 2026-12-12 by
 //! the rule in `tools/quality/rc_quality.py` from one 55 s reference of Cyberpunk 2077's built-in
@@ -42,7 +46,7 @@ const fn q_indexes(quality: Quality) -> (u8, u8, u8) {
         Quality::High => (88, 104, 120),
         Quality::Ultra => (48, 64, 80),
         Quality::Extreme => (16, 32, 48),
-        Quality::Raw => (1, 1, 1),
+        Quality::Raw => (8, 8, 8),
     }
 }
 

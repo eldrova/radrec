@@ -9,8 +9,8 @@ const AUDIO_MBPS: f64 = 0.192;
 
 /// Average video bit rate of a level, in Mbit/s, measured on the Cyberpunk reference: Low,
 /// Medium, High on 2026-12-12; Ultra and Extreme encoded from the same kind of 55 s reference
-/// on 2026-12-13 (High measured 20.1 there); RAW from a live 60 s recording during the
-/// benchmark (3601 frames, 4.3 GB).
+/// on 2026-12-13 (High measured 20.1 there). RAW: 223 Mbit/s on 20 s of raw benchmark frames,
+/// scaled by live / raw-clip of q 1 (574 / 611).
 pub fn video_mbps(quality: Quality) -> f64 {
     match quality {
         Quality::Low => 8.8,
@@ -18,7 +18,7 @@ pub fn video_mbps(quality: Quality) -> f64 {
         Quality::High => 20.7,
         Quality::Ultra => 37.8,
         Quality::Extreme => 70.2,
-        Quality::Raw => 574.0,
+        Quality::Raw => 210.0,
     }
 }
 
@@ -97,7 +97,7 @@ pub fn caption(quality: Quality) -> String {
         Quality::High => "Best picture for its size",
         Quality::Ultra => "Picture first",
         Quality::Extreme => "Close to the source",
-        Quality::Raw => "The source, as far as AV1 goes",
+        Quality::Raw => "Practically the source",
     };
     format!(
         "{lead}: about {} Mbit/s, {} per 30 sec clip.",
@@ -160,7 +160,8 @@ mod tests {
         assert_eq!(size_text(megabytes(Quality::Medium, 30)), "48 MB");
         assert_eq!(size_text(1900.0), "1.9 GB");
         let raw = gigabytes_per_hour(Quality::Raw);
-        assert!(raw > 100.0, "{raw}");
+        // 210.2 Mbit/s for an hour = 94.6 GB.
+        assert!((94.0..95.0).contains(&raw), "{raw}");
     }
 
     #[test]
