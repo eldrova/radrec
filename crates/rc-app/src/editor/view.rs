@@ -19,6 +19,10 @@ pub struct Actions {
     pub open: bool,
     pub open_latest: bool,
     pub save: bool,
+    pub add_part: bool,
+    pub remove_part: bool,
+    pub start_here: bool,
+    pub end_here: bool,
     pub cancel_save: bool,
     pub show_in_folder: bool,
     pub sound: Option<Sound>,
@@ -88,24 +92,29 @@ pub fn show(ui: &mut egui::Ui, app: &mut EditorApp) -> Actions {
             }
         });
 
-    drop_overlay(ui.ctx());
+    theme::drop_overlay(ui.ctx());
     actions
 }
 
 /// What the keyboard does (handled in `EditorApp::keyboard`), as the header's menu lists it.
-pub const SHORTCUTS: [(&str, &str); 12] = [
+pub const SHORTCUTS: [(&str, &str); 14] = [
     ("Space", "Play or pause"),
-    ("R", "Go to the start of the selection"),
-    ("T", "Go to the end of the selection"),
-    ("Z", "Start the selection here (nearest key frame)"),
-    ("C", "End the selection here"),
+    ("R", "Go to the start of the selected part"),
+    ("T", "Go to the end of the selected part"),
+    (
+        "Z",
+        "Start a part here (nearest key frame); behind the selected part, a new one",
+    ),
+    ("C", "End the part here"),
+    ("A", "Keep another part from here on"),
+    ("Delete", "Remove the selected part"),
     ("Left / Right", "One frame back or forward"),
-    ("Home / End", "Start or end of the selection"),
+    ("Home / End", "Start or end of the selected part"),
     (
         "On a clicked grip",
         "Left / Right, Home and End move that grip",
     ),
-    ("Ctrl+S", "Save the selection as a new clip"),
+    ("Ctrl+S", "Save the kept parts as a new clip"),
     ("Esc", "Cancel saving"),
     ("Ctrl+L", "Open the latest clip"),
     ("Ctrl+O", "Play the last saved clip in the default player"),
@@ -210,10 +219,10 @@ fn preview(ui: &mut egui::Ui, s: &Session) {
             );
         }
     }
-    if let Some(grip) = s.dragging {
+    if let Some((grip, sel)) = s.dragging.zip(s.sel()) {
         let (what, frame) = match grip {
-            Grip::Start => ("New start", s.sel.first),
-            Grip::End => ("New end", s.sel.last),
+            Grip::Start => ("New start", sel.first),
+            Grip::End => ("New end", sel.last),
         };
         let t = match grip {
             Grip::Start => s.frames.start(frame),
@@ -237,8 +246,10 @@ fn controls(ui: &mut egui::Ui, s: &mut Session, sound: Sound, actions: &mut Acti
     ui.horizontal(|ui| {
         let (icon, label) = if playing {
             (Glyph::Pause, "Pause (Space)")
+        } else if s.sel().is_some() {
+            (Glyph::Play, "Play the selected part (Space)")
         } else {
-            (Glyph::Play, "Play the selection (Space)")
+            (Glyph::Play, "Play (Space)")
         };
         if glyph_button(ui, icon, label, Fill::Crimson).clicked() {
             s.toggle_play();
@@ -262,17 +273,51 @@ fn controls(ui: &mut egui::Ui, s: &mut Session, sound: Sound, actions: &mut Acti
                 actions.sound = Some(next);
             }
             ui.add_space(8.0);
-            if theme::button(ui, "End here", Press::Allowed)
-                .on_hover_text("End the selection on the frame at the playhead (C)")
+            let several = s.parts.len() > 1;
+            let (press, hint) = if s.sel().is_some() {
+                (
+                    Press::Allowed,
+                    "Leave the selected part out of the new clip (Delete)",
+                )
+            } else {
+                (Press::Blocked, "Click a part to select it first")
+            };
+            if several
+                && theme::button(ui, "Remove part", press)
+                    .on_hover_text(hint)
+                    .on_disabled_hover_text(hint)
+                    .clicked()
+            {
+                actions.remove_part = true;
+            }
+            if theme::button(ui, "Add part", Press::Allowed)
+                .on_hover_text(
+                    "Keep another part of the video, from the playhead on (A). Its left grip \
+                     puts it anywhere that is free, its right grip sets its end. The new clip \
+                     holds all parts, one after the other.",
+                )
                 .clicked()
             {
-                s.end_at_playhead();
+                actions.add_part = true;
+            }
+            ui.add_space(8.0);
+            if theme::button(ui, "End here", Press::Allowed)
+                .on_hover_text(
+                    "End a part on the frame at the playhead (C): the part under the playhead, \
+                     or the one in front of it",
+                )
+                .clicked()
+            {
+                actions.end_here = true;
             }
             if theme::button(ui, "Start here", Press::Allowed)
-                .on_hover_text("Start the selection on the key frame nearest the playhead (Z)")
+                .on_hover_text(
+                    "Start a part on the key frame nearest the playhead (Z). Behind the \
+                     selected part, a new part starts here",
+                )
                 .clicked()
             {
-                s.start_at_playhead();
+                actions.start_here = true;
             }
         });
     });
@@ -280,7 +325,7 @@ fn controls(ui: &mut egui::Ui, s: &mut Session, sound: Sound, actions: &mut Acti
     let outcome = timeline::show(
         ui,
         &s.frames,
-        &mut s.sel,
+        &mut s.parts,
         s.playhead,
         &s.thumb_textures,
         &mut s.drag,
@@ -289,8 +334,20 @@ fn controls(ui: &mut egui::Ui, s: &mut Session, sound: Sound, actions: &mut Acti
     s.layout = outcome.layout;
     match outcome.change {
         Some(Change::Grip(grip)) => s.grip_moved(grip),
-        Some(Change::Playhead(frame)) => s.seek(frame),
+        Some(Change::Playhead(frame)) => {
+            // A click in a kept part selects it; one between the parts selects none.
+            if outcome.picked {
+                s.parts.select_at(frame);
+            }
+            s.seek(frame);
+        }
         None => {}
+    }
+    // A press on nothing, like the picture or the empty space of the window, selects no
+    // part. A press on a button or on the timeline is taken by that widget and is not one.
+    let ctx = ui.ctx();
+    if ctx.input(|i| i.pointer.primary_pressed()) && !ctx.egui_is_using_pointer() {
+        s.parts.deselect();
     }
     ui.add_space(8.0);
     numbers(ui, s);
@@ -307,19 +364,37 @@ fn numbers(ui: &mut egui::Ui, s: &Session) {
         );
         ui.add_space(14.0);
     };
+    let several = s.parts.len() > 1;
     ui.horizontal(|ui| {
-        value(ui, "Start", format_time(f.start(s.sel.first), s.style));
-        value(ui, "End", format_time(f.end(s.sel.last), s.style));
+        match s.parts.active_index().zip(s.sel()) {
+            Some((i, sel)) => {
+                if several {
+                    value(ui, "Part", format!("{} of {}", i + 1, s.parts.len()));
+                }
+                value(ui, "Start", format_time(f.start(sel.first), s.style));
+                value(ui, "End", format_time(f.end(sel.last), s.style));
+            }
+            None => {
+                if several {
+                    value(ui, "Parts", s.parts.len().to_string());
+                }
+            }
+        }
         value(
             ui,
-            "Selected",
+            "Kept",
             format!(
                 "{} of {}",
-                format_time(f.span(s.sel), s.style),
+                format_time(s.parts.span(f), s.style),
                 format_time(f.duration(), s.style)
             ),
         );
-        value(ui, "New file", format_size(f.estimate_bytes(s.sel)));
+        value(ui, "New file", format_size(s.parts.estimate_bytes(f)));
+        if s.sel().is_none() {
+            ui.label(theme::muted(
+                "No part selected: click a part to move its grips.",
+            ));
+        }
     });
 }
 
@@ -360,14 +435,14 @@ fn action_bar(
             SaveState::Idle | SaveState::Saved { .. } => {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if theme::primary_button(ui, "Save as new clip", Press::Allowed)
-                        .on_hover_text("Write the selection to a new file next to this one. The original is not changed.")
+                        .on_hover_text("Write what is kept to a new file next to this one. The original is not changed.")
                         .clicked()
                     {
                         actions.save = true;
                     }
-                    let full = s.sel == s.frames.all();
+                    let full = s.parts.is_whole(&s.frames);
                     if theme::button(ui, "Reset", if full { Press::Blocked } else { Press::Allowed })
-                        .on_hover_text("Select the whole clip again")
+                        .on_hover_text("Keep the whole clip again, as one part")
                         .clicked()
                     {
                         s.reset();
@@ -382,7 +457,7 @@ fn action_bar(
                             theme::status(ui, text, *tone);
                         } else {
                             ui.label(theme::muted(
-                                "Drag the grips to trim. The start snaps to key frames; nothing is re-encoded. Ctrl+S saves.",
+                                "Drag the grips to trim; the start snaps to key frames. Add part keeps another part: its left grip puts it anywhere. Nothing is re-encoded.",
                             ));
                         }
                     });
@@ -411,7 +486,7 @@ fn empty(
                     Some(text) => theme::status(ui, text, Tone::Bad),
                     None => {
                         ui.label(theme::muted(
-                            "Open a clip, then drag the grips to cut its start and end. The new file is saved next to the original, which stays as it is.",
+                            "Open a clip, then drag the grips to cut its start and end, or keep several parts of it as one clip. The new file is saved next to the original, which stays as it is.",
                         ));
                     }
                 }
@@ -428,32 +503,6 @@ fn empty(
             },
         );
     });
-}
-
-/// While files are dragged over the window.
-fn drop_overlay(ctx: &egui::Context) {
-    if ctx.input(|i| i.raw.hovered_files.is_empty()) {
-        return;
-    }
-    let rect = ctx.content_rect();
-    let painter = ctx.layer_painter(egui::LayerId::new(
-        egui::Order::Foreground,
-        egui::Id::unique("rc-drop"),
-    ));
-    painter.rect_filled(rect, 0.0, Color32::from_black_alpha(200));
-    painter.rect_stroke(
-        rect.shrink(12.0),
-        CornerRadius::same(12),
-        Stroke::new(2.0, theme::CRIMSON_BRIGHT),
-        StrokeKind::Inside,
-    );
-    painter.text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        "Drop an .mp4 file to open it",
-        theme::semibold(theme::TEXT_HEADER),
-        theme::TEXT,
-    );
 }
 
 // ----- drawn transport icons ------------------------------------------------------------------

@@ -14,7 +14,7 @@ use rc_core::{AudioTrackConfig, Packet, SyncPoint, Track, VideoTrackConfig};
 use crate::aac::{self, AacRates};
 use crate::av1::{self, SampleData};
 use crate::boxes::{BoxBuf, len64, u32_field};
-use crate::mp4::{self, Edit, MoovKind, SampleEntry, TrackDesc, TrackIndex};
+use crate::mp4::{self, Created, Edit, MoovKind, SampleEntry, TrackDesc, TrackIndex};
 use crate::timing::{self, AudioWindow};
 use crate::{Error, share_read_only, ticks_to_duration, video_sequence_header};
 
@@ -252,6 +252,7 @@ pub fn write_clip<W: Write>(
         &plan,
         &v_samples,
         a_samples,
+        Created::Now,
     )?;
 
     out.write_all(&head)?;
@@ -338,6 +339,7 @@ pub(crate) fn fast_start_head(
     plan: &[PlanChunk],
     v_samples: &[Sample],
     a_samples: &[Sample],
+    created: Created,
 ) -> Result<Vec<u8>, Error> {
     let payload: u64 = v_samples
         .iter()
@@ -345,7 +347,11 @@ pub(crate) fn fast_start_head(
         .map(|s| u64::from(s.size))
         .sum();
     let mut ftyp = BoxBuf::new();
-    mp4::write_ftyp(&mut ftyp, &mp4::CLIP_BRANDS)?;
+    let brands = match video.entry {
+        SampleEntry::Avc { .. } => &mp4::AVC_BRANDS,
+        _ => &mp4::CLIP_BRANDS,
+    };
+    mp4::write_ftyp(&mut ftyp, brands)?;
     let mut mdat_header = BoxBuf::new();
     let header_len = mdat_header.mdat_header(payload);
 
@@ -361,7 +367,13 @@ pub(crate) fn fast_start_head(
             tracks.push(a.describe(&a_index));
         }
         moov.clear();
-        mp4::write_moov(&mut moov, movie_timescale, &tracks, MoovKind::Regular)?;
+        mp4::write_moov(
+            &mut moov,
+            movie_timescale,
+            &tracks,
+            MoovKind::Regular,
+            created,
+        )?;
         if len64(moov.len()) == moov_len {
             break;
         }

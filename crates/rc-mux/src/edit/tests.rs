@@ -203,7 +203,7 @@ fn go_on(_: f32) -> Flow {
 }
 
 fn trim(src: &Path, dst: &Path, first: usize, last: usize) -> Result<TrimSummary, Error> {
-    trim_file(src, dst, TrimRange { first, last }, &mut go_on)
+    trim_file(src, dst, &[TrimRange { first, last }], &mut go_on)
 }
 
 /// The bytes of every sample of a track.
@@ -416,6 +416,189 @@ fn rejects_bad_ranges_and_existing_destinations() {
     ));
 }
 
+fn trim_ranges(src: &Path, dst: &Path, ranges: &[(usize, usize)]) -> Result<TrimSummary, Error> {
+    let ranges: Vec<TrimRange> = ranges
+        .iter()
+        .map(|&(first, last)| TrimRange { first, last })
+        .collect();
+    trim_file(src, dst, &ranges, &mut go_on)
+}
+
+/// Where a packet of `dst` is in `src`: every test packet is different.
+fn source_packets(src: &Path, dst: &Path) -> Vec<usize> {
+    let a = source::open(src).unwrap();
+    let b = source::open(dst).unwrap();
+    let all = payloads(src, &a.audio.as_ref().unwrap().track.samples);
+    payloads(dst, &b.audio.as_ref().unwrap().track.samples)
+        .iter()
+        .map(|p| all.iter().position(|q| q == p).unwrap())
+        .collect()
+}
+
+#[test]
+fn several_ranges_are_joined_in_order() {
+    for kind in ["clip", "recording"] {
+        let dir = dir(&format!("join-{kind}"));
+        let src = if kind == "clip" {
+            clip(&dir, Sound::Included)
+        } else {
+            recording(&dir)
+        };
+        let before = fs::read(&src).unwrap();
+        let ranges = [(0, 3), (10, 20), (37, 59)];
+        let dst = dir.join("joined.mp4");
+        let summary = trim_ranges(&src, &dst, &ranges).unwrap();
+        assert_eq!(fs::read(&src).unwrap(), before, "the source changed");
+        assert_eq!(top_boxes(&dst), ["ftyp", "moov", "mdat"]);
+        assert_eq!(summary.frames, 4 + 11 + 23);
+        assert_eq!(summary.duration, ticks_to_duration(38_000, 60_000));
+        assert_eq!(summary.bytes, fs::metadata(&dst).unwrap().len());
+
+        // Video: the frames of the ranges, one range after the other.
+        let a = source::open(&src).unwrap();
+        let b = source::open(&dst).unwrap();
+        let kept: Vec<SourceSample> = ranges
+            .iter()
+            .flat_map(|&(first, last)| a.video.samples[first..=last].to_vec())
+            .collect();
+        assert_eq!(payloads(&dst, &b.video.samples), payloads(&src, &kept));
+        assert_eq!(b.video.stsd, a.video.stsd);
+        let index = read_index(&dst).unwrap();
+        assert_eq!(index.frames.len(), 38);
+        assert_eq!(index.duration, summary.duration);
+        let keys: Vec<usize> = (0..38).filter(|i| index.frames[*i].sync).collect();
+        assert_eq!(keys, [0, 4, 15]);
+
+        // Audio: packets of the source in its order, as long as the video,
+        // and each range's sound within half a packet of its picture.
+        let a_audio = a.audio.as_ref().unwrap();
+        let b_audio = b.audio.as_ref().unwrap();
+        assert_eq!(b_audio.track.stsd, a_audio.track.stsd);
+        assert_eq!(b_audio.presentation_end, 38_000);
+        let packets = source_packets(&src, &dst);
+        assert!(packets.windows(2).all(|w| w[0] < w[1]), "{packets:?}");
+        assert!((0..1024).contains(&b_audio.media_at_zero));
+        let samples = i64::try_from(packets.len()).unwrap() * 1024 - b_audio.media_at_zero;
+        assert!((30_400..30_400 + 1024).contains(&samples), "{samples}");
+        let spans: Vec<(u64, u64)> = ranges
+            .iter()
+            .map(|&(first, last)| {
+                let ticks = |n: usize| u64::try_from(n).unwrap() * 1_000;
+                (ticks(first), ticks(last - first + 1))
+            })
+            .collect();
+        let errors = sync_errors(
+            &packets,
+            b_audio.media_at_zero,
+            a_audio.media_at_zero,
+            &spans,
+        );
+        assert_eq!(errors.len(), 3);
+        assert_eq!(errors[0], 0);
+        assert!(errors.iter().all(|e| e.abs() <= 512), "{errors:?}");
+
+        // The joined file is one of ours: it can be cut again.
+        let again = dir.join("again.mp4");
+        let summary = trim(&dst, &again, 4, 30).unwrap();
+        check(&dst, &again, 4, 30, summary);
+    }
+}
+
+#[test]
+fn ranges_that_touch_give_the_file_of_one_range() {
+    let dir = dir("join-touching");
+    let src = clip(&dir, Sound::Included);
+    let whole = dir.join("whole.mp4");
+    let parts = dir.join("parts.mp4");
+    trim(&src, &whole, 4, 59).unwrap();
+    trim_ranges(&src, &parts, &[(4, 9), (10, 36), (37, 59)]).unwrap();
+    let a = source::open(&whole).unwrap();
+    let b = source::open(&parts).unwrap();
+    assert_eq!(
+        payloads(&parts, &b.video.samples),
+        payloads(&whole, &a.video.samples)
+    );
+    let sound = |s: &Source| {
+        let audio = s.audio.as_ref().unwrap();
+        (audio.media_at_zero, audio.presentation_end)
+    };
+    assert_eq!(sound(&b), sound(&a));
+    assert_eq!(source_packets(&src, &parts), source_packets(&src, &whole));
+
+    // Without sound there is nothing to join but the pictures.
+    let silent = dir.join("silent");
+    fs::create_dir_all(&silent).unwrap();
+    let src = clip(&silent, Sound::Absent);
+    let dst = silent.join("joined.mp4");
+    let summary = trim_ranges(&src, &dst, &[(0, 0), (37, 40)]).unwrap();
+    assert_eq!(summary.frames, 5);
+    assert!(source::open(&dst).unwrap().audio.is_none());
+}
+
+#[test]
+fn rejects_range_lists_that_are_empty_or_out_of_order() {
+    let dir = dir("join-refuse");
+    let src = clip(&dir, Sound::Included);
+    let dst = dir.join("out.mp4");
+    let lists: [&[(usize, usize)]; 6] = [
+        &[],
+        // Overlapping, repeated, backwards.
+        &[(0, 10), (10, 20)],
+        &[(4, 9), (4, 9)],
+        &[(10, 20), (0, 3)],
+        // The second range does not start on a key frame, or ends too late.
+        &[(0, 3), (5, 9)],
+        &[(0, 3), (37, FRAMES)],
+    ];
+    for ranges in lists {
+        let result = trim_ranges(&src, &dst, ranges);
+        assert!(
+            matches!(result, Err(Error::InvalidRange(_))),
+            "{ranges:?}: {result:?}"
+        );
+        assert!(!dst.exists() && !clip_part_path(&dst).exists());
+    }
+}
+
+/// The creation and modification times of the movie header of a file.
+fn movie_times(path: &Path) -> (u32, u32) {
+    let data = fs::read(path).unwrap();
+    let at = find(&data, b"mvhd").unwrap();
+    let field = |n: usize| u32::from_be_bytes(data[at + n..at + n + 4].try_into().unwrap());
+    // Version 0: these tests are not run after the year 2040.
+    assert_eq!(field(4), 0);
+    (field(8), field(12))
+}
+
+#[test]
+fn a_copy_keeps_the_time_the_source_was_made() {
+    let dir = dir("created");
+    let new = clip(&dir, Sound::Included);
+    let (made, _) = movie_times(&new);
+    // The same clip, made on 2000-01-01.
+    let then = 3_029_529_600u32;
+    let mut data = fs::read(&new).unwrap();
+    let at = find(&data, b"mvhd").unwrap() + 8;
+    data[at..at + 4].copy_from_slice(&then.to_be_bytes());
+    let src = dir.join("old.mp4");
+    fs::write(&src, data).unwrap();
+    assert_eq!(source::open(&src).unwrap().created, u64::from(then));
+
+    let trimmed = dir.join("trimmed.mp4");
+    trim(&src, &trimmed, 4, 30).unwrap();
+    let joined = dir.join("joined.mp4");
+    trim_ranges(&src, &joined, &[(0, 3), (37, 59)]).unwrap();
+    let encoded = dir.join("encoded.mp4");
+    replace(&src, &encoded).unwrap();
+    for copy in [&trimmed, &joined, &encoded] {
+        let (created, modified) = movie_times(copy);
+        assert_eq!(created, then, "{}", copy.display());
+        // Written now, which the header also says.
+        assert!(modified >= made, "{}", copy.display());
+        assert_eq!(source::open(copy).unwrap().created, u64::from(then));
+    }
+}
+
 #[test]
 fn rejects_unfinished_recordings() {
     let dir = dir("unfinished");
@@ -556,7 +739,7 @@ fn cancelling_removes_the_part_file() {
     // Before anything is written, in the middle, and after the last byte.
     for stop_at in [0.0f32, 0.5, 1.0] {
         let mut seen = Vec::new();
-        let result = trim_file(&src, &dst, range, &mut |p| {
+        let result = trim_file(&src, &dst, &[range], &mut |p| {
             seen.push(p);
             if p >= stop_at {
                 Flow::Stop
@@ -570,7 +753,7 @@ fn cancelling_removes_the_part_file() {
     }
 
     let mut seen = Vec::new();
-    trim_file(&src, &dst, range, &mut |p| {
+    trim_file(&src, &dst, &[range], &mut |p| {
         seen.push(p);
         Flow::Continue
     })
@@ -593,19 +776,171 @@ fn cut(media_at_zero: i64, presentation_end: u64, start: u64, duration: u64) -> 
             presentation_end,
             rate: 48_000,
         },
-        VideoSpan {
+        &[VideoSpan {
             start,
             duration,
             timescale: 60_000,
-        },
+        }],
     )
     .unwrap()
+}
+
+/// The same audio cut for several spans: `(start, duration)` of each.
+fn cut_spans(media_at_zero: i64, presentation_end: u64, spans: &[(u64, u64)]) -> Option<AudioCut> {
+    let spans: Vec<VideoSpan> = spans
+        .iter()
+        .map(|&(start, duration)| VideoSpan {
+            start,
+            duration,
+            timescale: 60_000,
+        })
+        .collect();
+    cut_audio(
+        std::iter::repeat_n(1024u32, 200),
+        AudioSource {
+            media_at_zero,
+            presentation_end,
+            rate: 48_000,
+        },
+        &spans,
+    )
+    .unwrap()
+}
+
+/// For every span: how many samples the sound is away from its picture in
+/// the new file, taken in the middle of the span (the packets change within
+/// half a packet of a joint, on either side of it). `packets` are the kept
+/// packets as indices of the source's, `first_at_zero` the position inside
+/// the first one that plays at time zero.
+fn sync_errors(
+    packets: &[usize],
+    first_at_zero: i64,
+    media_at_zero: i64,
+    spans: &[(u64, u64)],
+) -> Vec<i64> {
+    let mut start = 0u64;
+    let mut errors = Vec::new();
+    for &(source_start, duration) in spans {
+        // 48 000 samples a second against 60 000 ticks.
+        let middle = duration / 2;
+        let plays = first_at_zero + i64::try_from((start + middle) * 4 / 5).unwrap();
+        let slot = usize::try_from(plays / 1024).unwrap();
+        let Some(packet) = packets.get(slot) else {
+            break;
+        };
+        let heard = i64::try_from(*packet).unwrap() * 1024 + plays % 1024;
+        let wanted = media_at_zero + i64::try_from((source_start + middle) * 4 / 5).unwrap();
+        errors.push(heard - wanted);
+        start += duration;
+    }
+    errors
+}
+
+fn packets_of(cut: &AudioCut) -> Vec<usize> {
+    cut.runs
+        .iter()
+        .flat_map(|run| run.first..run.first + run.count)
+        .collect()
+}
+
+#[test]
+fn spans_that_touch_are_cut_like_one() {
+    let whole = cut(640, 600_000, 30_000, 120_000).unwrap();
+    for split in [1_000, 37_000, 60_000, 119_000] {
+        let parts = cut_spans(
+            640,
+            600_000,
+            &[(30_000, split), (30_000 + split, 120_000 - split)],
+        );
+        assert_eq!(parts.as_ref(), Some(&whole), "split at {split}");
+    }
+}
+
+#[test]
+fn every_joined_span_is_within_half_a_packet_of_its_picture() {
+    // Nine spans of odd lengths from odd places, some as short as a few
+    // frames: shorter than that, a span has no packet of its own to measure.
+    let spans = [
+        (7_000, 4_000),
+        (19_000, 23_000),
+        (61_000, 3_000),
+        (65_000, 5_000),
+        (90_000, 31_000),
+        (140_000, 17_000),
+        (158_000, 3_000),
+        (170_000, 29_000),
+        (201_000, 13_000),
+    ];
+    let total: u64 = spans.iter().map(|s| s.1).sum();
+    for media_at_zero in [0, 640, 1023] {
+        let c = cut_spans(media_at_zero, 600_000, &spans).unwrap();
+        // One edit: the whole video, from inside the first packet.
+        assert_eq!(c.edits.len(), 1);
+        assert_eq!(c.edits[0].duration, total);
+        let first_at_zero = c.edits[0].media_time;
+        assert!((0..1024).contains(&first_at_zero));
+        let packets = packets_of(&c);
+        assert!(packets.windows(2).all(|w| w[0] < w[1]), "{packets:?}");
+        let errors = sync_errors(&packets, first_at_zero, media_at_zero, &spans);
+        assert_eq!(errors.len(), spans.len());
+        assert_eq!(errors[0], 0);
+        assert!(errors.iter().all(|e| e.abs() <= 512), "{errors:?}");
+        // The audio covers the video, with no packet that cannot be heard.
+        let samples = i64::try_from(packets.len()).unwrap() * 1024 - first_at_zero;
+        let needed = i64::try_from(total * 4 / 5).unwrap();
+        assert!((needed..needed + 1024).contains(&samples), "{samples}");
+    }
+}
+
+#[test]
+fn audio_that_stops_in_a_later_span_ends_the_track_there() {
+    // The source's audio stops 0.25 s into the second span.
+    let spans = [(0, 30_000), (60_000, 30_000), (120_000, 30_000)];
+    let c = cut_spans(640, 75_000, &spans).unwrap();
+    assert_eq!(c.edits.len(), 1);
+    assert_eq!(c.edits[0].duration, 45_000);
+    let errors = sync_errors(&packets_of(&c), c.edits[0].media_time, 640, &spans[..2]);
+    assert!(errors.iter().all(|e| e.abs() <= 512), "{errors:?}");
+    // Nothing of the third span, and nothing past the end of the sound.
+    let last = *packets_of(&c).last().unwrap();
+    assert!(last * 1024 < 640 + 75_000 * 4 / 5, "{last}");
+
+    // Stopped before the second span: only the first has sound.
+    let c = cut_spans(640, 45_000, &spans).unwrap();
+    assert_eq!(c, cut(640, 45_000, 0, 30_000).unwrap());
+}
+
+#[test]
+fn audio_that_starts_after_the_first_span_keeps_its_gap() {
+    // The sound starts 0.1 s after frame zero of the source; the first span
+    // is over by then.
+    let spans = [(0, 3_000), (30_000, 30_000)];
+    let c = cut_spans(-4_800, 600_000, &spans).unwrap();
+    // The second span starts 0.4 s into the sound, in packet 18, and 0.05 s
+    // into the new file: that packet starts 1632 samples (2040 ticks) in.
+    assert_eq!(packets_of(&c)[0], 18);
+    assert_eq!(c.target - c.media_position, -1_632);
+    assert_eq!(
+        c.edits,
+        [
+            Edit {
+                duration: 2_040,
+                media_time: -1
+            },
+            Edit {
+                duration: 30_960,
+                media_time: 0
+            }
+        ]
+    );
+    let errors = sync_errors(&packets_of(&c), -1_632, -4_800, &spans);
+    assert_eq!(errors.get(1), Some(&0), "{errors:?}");
 }
 
 #[test]
 fn audio_offset_of_the_whole_file_is_the_source_one() {
     let c = cut(640, 60_000, 0, 60_000).unwrap();
-    assert_eq!((c.first, c.media_position, c.target), (0, 0, 640));
+    assert_eq!((c.runs[0].first, c.media_position, c.target), (0, 0, 640));
     assert_eq!(
         c.edits,
         [Edit {
@@ -614,7 +949,7 @@ fn audio_offset_of_the_whole_file_is_the_source_one() {
         }]
     );
     // 640 + 48 000 samples are needed: 47.5 packets.
-    assert_eq!(c.count, 48);
+    assert_eq!(c.runs[0].count, 48);
 }
 
 #[test]
@@ -622,20 +957,23 @@ fn audio_offset_follows_a_later_start() {
     // 2 s later: 96 000 samples after the source's 640.
     let c = cut(640, 600_000, 120_000, 60_000).unwrap();
     assert_eq!(c.target, 96_640);
-    assert_eq!((c.first, c.media_position), (94, 96_256));
+    assert_eq!((c.runs[0].first, c.media_position), (94, 96_256));
     assert_eq!(c.edits[0].media_time, 384);
     assert_eq!(c.edits[0].duration, 60_000);
     // Up to sample 144 640, which falls in packet 141.
-    assert_eq!(c.count, 48);
+    assert_eq!(c.runs[0].count, 48);
 }
 
 #[test]
 fn audio_offset_on_a_packet_boundary() {
     // Video frame 64 is at 51 200 samples, a multiple of 1024.
     let c = cut(0, 600_000, 64_000, 1_000).unwrap();
-    assert_eq!((c.first, c.media_position, c.target), (50, 51_200, 51_200));
+    assert_eq!(
+        (c.runs[0].first, c.media_position, c.target),
+        (50, 51_200, 51_200)
+    );
     assert_eq!(c.edits[0].media_time, 0);
-    assert_eq!(c.count, 1);
+    assert_eq!(c.runs[0].count, 1);
 }
 
 #[test]
@@ -647,7 +985,7 @@ fn audio_that_stops_early_stays_short() {
     assert!(cut(640, 30_000, 45_000, 45_000).is_none());
     // Media (204 800 samples) that ends before the video does.
     let c = cut(640, 600_000, 230_000, 60_000).unwrap();
-    assert_eq!((c.first, c.count), (180, 20));
+    assert_eq!((c.runs[0].first, c.runs[0].count), (180, 20));
     assert_eq!(c.edits[0].duration, 25_200);
 }
 
@@ -655,7 +993,7 @@ fn audio_that_stops_early_stays_short() {
 fn audio_that_starts_late_keeps_its_gap() {
     // Sound starts 4800 samples (0.1 s, 6000 ticks) after the video.
     let c = cut(-4_800, 60_000, 0, 60_000).unwrap();
-    assert_eq!((c.first, c.media_position), (0, 0));
+    assert_eq!((c.runs[0].first, c.media_position), (0, 0));
     assert_eq!(
         c.edits,
         [
@@ -675,4 +1013,358 @@ fn audio_that_starts_late_keeps_its_gap() {
     assert_eq!(c.edits[1].duration, 27_000);
     // The range ends before the sound starts.
     assert!(cut(-4_800, 60_000, 0, 6_000).is_none());
+}
+
+// ---------------------------------------------------------------------------
+// VideoReplacement
+// ---------------------------------------------------------------------------
+
+/// Key frames of the new "encode": elsewhere than in the source.
+const NEW_KEYS: [usize; 2] = [0, 30];
+
+/// The frame of the new encode for source frame `i`: another size and content.
+fn new_frame(i: usize) -> Vec<u8> {
+    obu(6, &vec![0xA0 ^ u8::try_from(i).unwrap(); 30 + i * 3])
+}
+
+/// The temporal unit an encoder emits for it: a temporal delimiter in front.
+fn new_unit(i: usize) -> Vec<u8> {
+    let mut unit = obu(2, &[]);
+    unit.extend(new_frame(i));
+    unit
+}
+
+fn new_sync(i: usize) -> SyncPoint {
+    if NEW_KEYS.contains(&i) {
+        SyncPoint::Yes
+    } else {
+        SyncPoint::No
+    }
+}
+
+fn replace(src: &Path, dst: &Path) -> Result<ReplaceSummary, Error> {
+    let mut replacement = VideoReplacement::start(src, dst)?;
+    for i in 0..replacement.frames() {
+        replacement.push(&new_unit(i), new_sync(i))?;
+    }
+    replacement.finish(&video_config(), &mut go_on)
+}
+
+fn leftovers(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".part") || n.ends_with(".tmp"))
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn replaced_video_keeps_the_audio_and_the_timing() {
+    for kind in ["clip", "recording"] {
+        let dir = dir(&format!("replace-{kind}"));
+        let src = if kind == "clip" {
+            clip(&dir, Sound::Included)
+        } else {
+            recording(&dir)
+        };
+        let dst = dir.join("new.mp4");
+        let summary = replace(&src, &dst).unwrap();
+        assert_eq!(leftovers(&dir), Vec::<String>::new());
+        assert_eq!(top_boxes(&dst), ["ftyp", "moov", "mdat"]);
+        assert_eq!(summary.frames, FRAMES);
+        assert_eq!(summary.bytes, fs::metadata(&dst).unwrap().len());
+        assert_eq!(summary.source_bytes, fs::metadata(&src).unwrap().len());
+
+        let a = source::open(&src).unwrap();
+        let b = source::open(&dst).unwrap();
+        assert_eq!((b.width, b.height), (a.width, a.height));
+        assert_eq!(b.video.timescale, a.video.timescale);
+        // Video: the new frames without their delimiters, the source's durations.
+        let frames: Vec<Vec<u8>> = (0..FRAMES).map(new_frame).collect();
+        assert_eq!(payloads(&dst, &b.video.samples), frames);
+        let durations = |s: &[SourceSample]| -> Vec<u32> { s.iter().map(|s| s.duration).collect() };
+        assert_eq!(durations(&b.video.samples), durations(&a.video.samples));
+        let sync: Vec<SyncPoint> = b.video.samples.iter().map(|s| s.sync).collect();
+        assert_eq!(sync, (0..FRAMES).map(new_sync).collect::<Vec<_>>());
+
+        // Audio: what a trim of the whole file keeps, byte for byte.
+        let whole = dir.join("whole.mp4");
+        trim(&src, &whole, 0, FRAMES - 1).unwrap();
+        let w = source::open(&whole).unwrap();
+        let (wa, ba) = (w.audio.unwrap(), b.audio.unwrap());
+        assert_eq!(ba.track.stsd, wa.track.stsd);
+        assert_eq!(ba.track.timescale, wa.track.timescale);
+        assert_eq!(ba.media_at_zero, wa.media_at_zero);
+        assert_eq!(ba.presentation_end, wa.presentation_end);
+        assert_eq!(
+            payloads(&dst, &ba.track.samples),
+            payloads(&whole, &wa.track.samples)
+        );
+        assert_eq!(durations(&ba.track.samples), durations(&wa.track.samples));
+
+        // The result is a file like any other: it can be indexed and trimmed.
+        let index = read_index(&dst).unwrap();
+        assert_eq!(index.frames.len(), FRAMES);
+        assert_eq!(index.duration, summary.duration);
+        assert!(index.has_audio);
+        trim(&dst, &dir.join("cut.mp4"), 30, FRAMES - 1).unwrap();
+    }
+}
+
+#[test]
+fn replaced_video_without_sound() {
+    let dir = dir("replace-silent");
+    let src = clip(&dir, Sound::Absent);
+    let dst = dir.join("new.mp4");
+    replace(&src, &dst).unwrap();
+    let b = source::open(&dst).unwrap();
+    assert!(b.audio.is_none());
+    assert_eq!(b.video.samples.len(), FRAMES);
+}
+
+#[test]
+fn a_unit_without_a_frame_lengthens_the_frame_before() {
+    let dir = dir("replace-dropped");
+    let src = clip(&dir, Sound::Included);
+    let dst = dir.join("new.mp4");
+    let mut replacement = VideoReplacement::start(&src, &dst).unwrap();
+    for i in 0..replacement.frames() {
+        if i == 7 {
+            // A temporal delimiter only.
+            replacement.push(&obu(2, &[]), SyncPoint::No).unwrap();
+        } else {
+            replacement.push(&new_unit(i), new_sync(i)).unwrap();
+        }
+    }
+    let summary = replacement.finish(&video_config(), &mut go_on).unwrap();
+    assert_eq!(summary.frames, FRAMES - 1);
+    let (a, b) = (source::open(&src).unwrap(), source::open(&dst).unwrap());
+    assert_eq!(b.video.samples[6].duration, 2_000);
+    let total = |s: &Source| -> u64 { s.video.samples.iter().map(|s| u64::from(s.duration)).sum() };
+    assert_eq!(total(&b), total(&a));
+}
+
+#[test]
+fn wrong_frame_counts_are_refused_and_leave_nothing() {
+    let dir = dir("replace-count");
+    let src = clip(&dir, Sound::Included);
+    let dst = dir.join("new.mp4");
+
+    let mut short = VideoReplacement::start(&src, &dst).unwrap();
+    for i in 0..FRAMES - 1 {
+        short.push(&new_unit(i), new_sync(i)).unwrap();
+    }
+    assert_eq!(short.pushed(), FRAMES - 1);
+    assert!(matches!(
+        short.finish(&video_config(), &mut go_on),
+        Err(Error::FrameCount { expected: FRAMES, got }) if got == FRAMES - 1
+    ));
+
+    let mut long = VideoReplacement::start(&src, &dst).unwrap();
+    for i in 0..FRAMES {
+        long.push(&new_unit(i), new_sync(i)).unwrap();
+    }
+    assert!(matches!(
+        long.push(&new_unit(0), SyncPoint::No),
+        Err(Error::FrameCount { .. })
+    ));
+    drop(long);
+
+    let mut not_key = VideoReplacement::start(&src, &dst).unwrap();
+    assert!(matches!(
+        not_key.push(&new_unit(1), SyncPoint::No),
+        Err(Error::FirstNotKeyFrame)
+    ));
+    drop(not_key);
+
+    assert!(!dst.exists());
+    assert_eq!(leftovers(&dir), Vec::<String>::new());
+}
+
+#[test]
+fn replace_never_overwrites_and_cancel_cleans_up() {
+    let dir = dir("replace-refuse");
+    let src = clip(&dir, Sound::Included);
+    assert!(matches!(
+        VideoReplacement::start(&src, &src),
+        Err(Error::Exists(_))
+    ));
+    assert_eq!(leftovers(&dir), Vec::<String>::new());
+
+    let dst = dir.join("new.mp4");
+    let mut replacement = VideoReplacement::start(&src, &dst).unwrap();
+    for i in 0..FRAMES {
+        replacement.push(&new_unit(i), new_sync(i)).unwrap();
+    }
+    let mut stop = |_: f32| Flow::Stop;
+    assert!(matches!(
+        replacement.finish(&video_config(), &mut stop),
+        Err(Error::Cancelled)
+    ));
+    assert!(!dst.exists());
+    assert_eq!(leftovers(&dir), Vec::<String>::new());
+    // The source is untouched and still a valid file.
+    assert_eq!(read_index(&src).unwrap().frames.len(), FRAMES);
+}
+
+// ---------------------------------------------------------------------------
+// VideoReplacement with H.264
+// ---------------------------------------------------------------------------
+
+const H264_SPS: [u8; 6] = [0x67, 0x64, 0x00, 0x2A, 0xAC, 0x2B];
+const H264_PPS: [u8; 3] = [0x68, 0xEE, 0x3C];
+const H264_SIZE: H264Video = H264Video {
+    width: 1920,
+    height: 1080,
+    color: ColorInfo::BT709_LIMITED,
+};
+
+/// The slice NAL unit of the new H.264 encode for source frame `i`.
+fn h264_slice(i: usize) -> Vec<u8> {
+    let header = if NEW_KEYS.contains(&i) { 0x65 } else { 0x41 };
+    let mut nal = vec![header];
+    nal.extend(vec![0xB0 ^ u8::try_from(i).unwrap(); 20 + i * 2]);
+    // A NAL unit never ends in a zero byte.
+    nal.push(0x80);
+    nal
+}
+
+/// The access unit an encoder emits for it: Annex B, parameter sets in front
+/// of every key frame.
+fn h264_unit(i: usize) -> Vec<u8> {
+    let mut unit = Vec::new();
+    if NEW_KEYS.contains(&i) {
+        for set in [&H264_SPS[..], &H264_PPS] {
+            unit.extend([0, 0, 0, 1]);
+            unit.extend(set);
+        }
+    }
+    unit.extend([0, 0, 0, 1]);
+    unit.extend(h264_slice(i));
+    unit
+}
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+#[test]
+fn an_h264_replacement_is_an_avc1_file_of_its_own_size() {
+    let dir = dir("replace-h264");
+    let src = clip(&dir, Sound::Included);
+    let dst = dir.join("x.mp4");
+    let mut replacement = VideoReplacement::start(&src, &dst).unwrap();
+    for i in 0..replacement.frames() {
+        if i == 7 {
+            replacement.skip().unwrap();
+        } else {
+            replacement.push_h264(&h264_unit(i), new_sync(i)).unwrap();
+        }
+    }
+    assert_eq!(replacement.pushed(), FRAMES);
+    let summary = replacement.finish_h264(&H264_SIZE, &mut go_on).unwrap();
+    assert_eq!(leftovers(&dir), Vec::<String>::new());
+    assert_eq!(top_boxes(&dst), ["ftyp", "moov", "mdat"]);
+    // The skipped frame left no sample; the whole duration is the source's.
+    assert_eq!(summary.frames, FRAMES - 1);
+    assert_eq!(summary.duration, read_index(&src).unwrap().duration);
+    let bytes = fs::read(&dst).unwrap();
+    assert_eq!(summary.bytes, len64(bytes.len()));
+
+    // An H.264 brand, an avc1 entry of the new size with the parameter sets.
+    assert_eq!(&bytes[4..8], b"ftyp");
+    assert_eq!(&bytes[16..32], b"isomiso2avc1mp41");
+    let entry = find(&bytes, b"avc1\0\0\0\0\0\0\0\x01").unwrap();
+    assert_eq!(&bytes[entry + 28..entry + 32], [0x07, 0x80, 0x04, 0x38]);
+    let record = [
+        &[1u8, 0x64, 0x00, 0x2A, 0xFF, 0xE1, 0, 6][..],
+        &H264_SPS,
+        &[1, 0, 3],
+        &H264_PPS,
+        &[0xFD, 0xF8, 0xF8, 0],
+    ]
+    .concat();
+    let avcc = find(&bytes, b"avcC").unwrap();
+    assert_eq!(&bytes[avcc + 4..avcc + 4 + record.len()], record);
+    assert!(find(&bytes, b"av01").is_none());
+
+    // Samples: each slice behind its length, no parameter sets, in order.
+    let mut at = find(&bytes, b"mdat").unwrap();
+    for i in [0usize, 1, 30] {
+        let slice = h264_slice(i);
+        let sample = [
+            &u32::try_from(slice.len()).unwrap().to_be_bytes()[..],
+            &slice,
+        ]
+        .concat();
+        at += find(&bytes[at..], &sample).unwrap();
+    }
+    assert_eq!(find(&bytes[at..], &H264_SPS), None);
+
+    // The sound is the source's, byte for byte.
+    let a = source::open(&src).unwrap();
+    let first_audio = payloads(&src, &a.audio.unwrap().track.samples).swap_remove(3);
+    assert!(find(&bytes, &first_audio).is_some());
+
+    // An end product: this crate does not read it back.
+    assert!(matches!(read_index(&dst), Err(Error::Unsupported(_))));
+}
+
+#[test]
+fn h264_and_av1_frames_do_not_mix_and_the_first_frame_needs_its_parameter_sets() {
+    let dir = dir("replace-h264-refuse");
+    let src = clip(&dir, Sound::Included);
+    let dst = dir.join("x.mp4");
+
+    let mut h264 = VideoReplacement::start(&src, &dst).unwrap();
+    for i in 0..FRAMES {
+        h264.push_h264(&h264_unit(i), new_sync(i)).unwrap();
+    }
+    assert!(matches!(
+        h264.push_h264(&h264_unit(1), SyncPoint::No),
+        Err(Error::FrameCount { .. })
+    ));
+    assert!(matches!(
+        h264.finish(&video_config(), &mut go_on),
+        Err(Error::InvalidConfig(_))
+    ));
+
+    let mut av1 = VideoReplacement::start(&src, &dst).unwrap();
+    for i in 0..FRAMES {
+        av1.push(&new_unit(i), new_sync(i)).unwrap();
+    }
+    assert!(matches!(
+        av1.finish_h264(&H264_SIZE, &mut go_on),
+        Err(Error::InvalidConfig(_))
+    ));
+
+    let mut bare = VideoReplacement::start(&src, &dst).unwrap();
+    assert!(matches!(bare.skip(), Err(Error::FirstNotKeyFrame)));
+    assert!(matches!(
+        bare.push_h264(&h264_unit(1), SyncPoint::No),
+        Err(Error::FirstNotKeyFrame)
+    ));
+    // A key frame without SPS and PPS cannot describe the stream.
+    let slice_only = [&[0u8, 0, 0, 1][..], &h264_slice(0)].concat();
+    assert!(matches!(
+        bare.push_h264(&slice_only, SyncPoint::Yes),
+        Err(Error::H264(_))
+    ));
+    assert_eq!(bare.pushed(), 0);
+    drop(bare);
+
+    let mut short = VideoReplacement::start(&src, &dst).unwrap();
+    short.push_h264(&h264_unit(0), SyncPoint::Yes).unwrap();
+    assert!(matches!(
+        short.finish_h264(&H264_SIZE, &mut go_on),
+        Err(Error::FrameCount {
+            expected: FRAMES,
+            got: 1
+        })
+    ));
+
+    assert!(!dst.exists());
+    assert_eq!(leftovers(&dir), Vec::<String>::new());
 }

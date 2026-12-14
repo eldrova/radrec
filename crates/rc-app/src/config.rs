@@ -50,19 +50,20 @@ pub enum Quality {
     Medium,
     High,
     Ultra,
+    /// The highest level. There was a RAW level above it until 2026-12-13: its files reached
+    /// 700 Mbit/s in a fast game, which no player decodes at 60 fps. A settings file that still
+    /// says `raw` loads as this level.
+    #[serde(alias = "raw")]
     Extreme,
-    /// The lowest-loss AV1 the encoder sustains in real time.
-    Raw,
 }
 
 impl Quality {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 5] = [
         Self::Low,
         Self::Medium,
         Self::High,
         Self::Ultra,
         Self::Extreme,
-        Self::Raw,
     ];
 
     /// User-facing name.
@@ -73,7 +74,6 @@ impl Quality {
             Self::High => "High",
             Self::Ultra => "Ultra",
             Self::Extreme => "Extreme",
-            Self::Raw => "RAW",
         }
     }
 }

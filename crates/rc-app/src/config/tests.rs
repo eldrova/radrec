@@ -108,7 +108,10 @@ fn tonight_s_settings_load_and_repair() {
     assert!(issues.is_empty(), "{issues:?}");
     assert!(!c.game_folders_videos && c.game_folders_screenshots);
     assert_eq!(c.replay_memory_gb, 16);
-    assert_eq!(c.quality, Quality::Raw);
+    // The RAW level is gone: a file that still asks for it gets the highest level there is,
+    // without a complaint, and is saved with that level's name.
+    assert_eq!(c.quality, Quality::Extreme);
+    assert!(c.to_toml().unwrap().contains("quality = \"extreme\""));
 
     let (c, issues) = parse_lenient("replay_memory_gb = 3\n", &defaults());
     assert_eq!(issues.len(), 1, "{issues:?}");

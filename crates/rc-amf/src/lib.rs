@@ -1,5 +1,9 @@
 //! AMD AMF runtime bindings and the AV1 hardware encoder wrapper.
 //!
+//! (A second, small wrapper, [`H264Encoder`], makes H.264 for copies meant
+//! for services that take no AV1. The recorder never creates it; everything
+//! below is about AV1.)
+//!
 //! NV12 Direct3D 11 textures go in, [`rc_core::Packet`]s holding AV1 come
 //! out. The crate loads `amfrt64.dll` at run time (it ships with the Radeon
 //! driver) and talks to it through hand-written bindings of AMF's C ABI.
@@ -194,6 +198,7 @@ mod config;
 mod encoder;
 mod error;
 mod ffi;
+mod h264;
 pub mod obu;
 mod props;
 mod runtime;
@@ -208,4 +213,5 @@ pub use error::{AmfResult, Error};
 pub use ffi::objects::PropertyDescription;
 pub use ffi::observer::SurfaceCounts;
 pub use ffi::variant::PropertyValue;
+pub use h264::{H264Encoder, H264EncoderConfig};
 pub use runtime::{AmfRuntime, AmfVersion, TraceLevel};

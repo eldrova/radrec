@@ -73,6 +73,8 @@ pub const AMF_NEED_MORE_INPUT: RawResult = 44;
 
 /// `AMF_MEMORY_TYPE::AMF_MEMORY_HOST` (Data.h): plain process memory.
 pub const AMF_MEMORY_HOST: i32 = 1;
+/// `AMF_MEMORY_TYPE::AMF_MEMORY_DX11`: a Direct3D 11 texture.
+pub const AMF_MEMORY_DX11: i32 = 3;
 /// `AMF_SURFACE_FORMAT::AMF_SURFACE_NV12`.
 pub const AMF_SURFACE_NV12: i32 = 1;
 /// `AMF_DX_VERSION::AMF_DX11_1`.

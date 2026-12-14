@@ -108,12 +108,45 @@ impl Frames {
             .unwrap_or_default()
     }
 
+    /// The first key frame that is not before frame `i`.
+    pub fn key_at_or_after(&self, i: usize) -> Option<usize> {
+        self.keys
+            .get(self.keys.partition_point(|&k| k < i))
+            .copied()
+    }
+
+    /// The longest time from one key frame to the next (or to the end of the file).
+    pub fn longest_key_distance(&self) -> Duration {
+        let ends = self.keys.iter().skip(1).map(|&k| self.start(k));
+        self.keys
+            .iter()
+            .map(|&k| self.start(k))
+            .zip(ends.chain([self.duration()]))
+            .map(|(from, to)| to.saturating_sub(from))
+            .max()
+            .unwrap_or_default()
+    }
+
+    pub fn is_key(&self, i: usize) -> bool {
+        self.keys.binary_search(&i).is_ok()
+    }
+
     /// The key frame nearest in time to `t` that is not after frame `limit`: the left grip's
     /// magnet. Ties go to the earlier key frame.
+    #[cfg(test)]
     pub fn snap_start(&self, t: Duration, limit: usize) -> usize {
+        self.snap_start_in(t, 0, limit)
+    }
+
+    /// [`snap_start`](Self::snap_start) among the key frames from frame `low` on. If there is
+    /// none up to `limit`, the first one after it.
+    pub fn snap_start_in(&self, t: Duration, low: usize, limit: usize) -> usize {
+        let from = self.keys.partition_point(|&k| k < low);
+        let to = self.keys.partition_point(|&k| k <= limit).max(from + 1);
         let allowed = self
             .keys
-            .get(..self.keys.partition_point(|&k| k <= limit).max(1))
+            .get(from..to.min(self.keys.len()))
+            .filter(|keys| !keys.is_empty())
             .unwrap_or(&self.keys);
         let after = allowed.partition_point(|&k| self.start(k) <= t);
         let before = after.checked_sub(1).and_then(|i| allowed.get(i));
@@ -187,6 +220,12 @@ pub struct Selection {
     pub last: usize,
 }
 
+impl Selection {
+    pub(super) fn holds(self, frame: usize) -> bool {
+        (self.first..=self.last).contains(&frame)
+    }
+}
+
 /// How times are written: with hundredths for normal clips, without for files of an hour or
 /// more.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -235,9 +274,9 @@ pub fn format_size(bytes: u64) -> String {
     format!("about {bytes} bytes")
 }
 
-/// The stem without an earlier ` (trimmed)` / ` (trimmed N)`, so trimming a trimmed copy
-/// counts on instead of stacking suffixes.
-fn base_stem(stem: &str) -> &str {
+/// The stem without an earlier ` (<tag>)` / ` (<tag> N)`, so trimming a trimmed copy counts on
+/// instead of stacking suffixes.
+pub fn base_stem<'a>(stem: &'a str, tag: &str) -> &'a str {
     let Some(rest) = stem.strip_suffix(')') else {
         return stem;
     };
@@ -247,7 +286,7 @@ fn base_stem(stem: &str) -> &str {
     let (base, inner) = rest.split_at(open);
     let inner = inner.trim_start_matches(" (");
     let numbered = inner
-        .strip_prefix(TRIMMED)
+        .strip_prefix(tag)
         .is_some_and(|n| n.is_empty() || n.strip_prefix(' ').is_some_and(is_number));
     if numbered && !base.is_empty() {
         base
@@ -263,15 +302,20 @@ fn is_number(s: &str) -> bool {
 /// `<stem> (trimmed).mp4` next to `source`, or `(trimmed 2)`, `(trimmed 3)`, … if that name is
 /// taken. `None` if every name up to [`MAX_NAME_NUMBER`] is taken.
 pub fn output_path(source: &Path, exists: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+    tagged_path(source, TRIMMED, exists)
+}
+
+/// `<stem> (<tag>).mp4` next to `source`, or `(<tag> 2)`, `(<tag> 3)`, … if that name is taken.
+pub fn tagged_path(source: &Path, tag: &str, exists: impl Fn(&Path) -> bool) -> Option<PathBuf> {
     let dir = source.parent().unwrap_or_else(|| Path::new(""));
     let stem = source.file_stem()?.to_string_lossy();
-    let base = base_stem(&stem);
+    let base = base_stem(&stem, tag);
     (1..=MAX_NAME_NUMBER)
         .map(|n| {
             let name = if n == 1 {
-                format!("{base} ({TRIMMED}).mp4")
+                format!("{base} ({tag}).mp4")
             } else {
-                format!("{base} ({TRIMMED} {n}).mp4")
+                format!("{base} ({tag} {n}).mp4")
             };
             dir.join(name)
         })
@@ -279,12 +323,12 @@ pub fn output_path(source: &Path, exists: impl Fn(&Path) -> bool) -> Option<Path
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use rc_mux::FrameInfo;
 
     /// `n` frames at 60 fps with a key frame every `gop` frames, 1000 bytes each.
-    fn index(n: usize, gop: usize) -> MediaIndex {
+    pub fn index(n: usize, gop: usize) -> MediaIndex {
         let frames = (0..n)
             .map(|i| FrameInfo {
                 start: Duration::from_micros(u64::try_from(i).unwrap() * 1_000_000 / 60),
@@ -302,7 +346,7 @@ mod tests {
         }
     }
 
-    fn ms(v: u64) -> Duration {
+    pub fn ms(v: u64) -> Duration {
         Duration::from_millis(v)
     }
 
@@ -335,6 +379,21 @@ mod tests {
         assert_eq!(f.snap_start(ms(5_000), 10), 0);
         assert_eq!(f.key_at_or_before(359), 240);
         assert_eq!(f.key_at_or_before(360), 360);
+    }
+
+    #[test]
+    fn the_start_can_be_kept_behind_a_frame() {
+        let f = Frames::new(&index(600, 120)).unwrap();
+        // Key frames at 0, 120, 240, 360, 480; nothing before frame 200.
+        assert_eq!(f.snap_start_in(ms(900), 200, 599), 240);
+        assert_eq!(f.snap_start_in(ms(5_100), 200, 599), 360);
+        assert_eq!(f.snap_start_in(ms(9_900), 200, 300), 240);
+        assert_eq!(f.snap_start_in(ms(900), 0, 599), f.snap_start(ms(900), 599));
+        assert!(f.is_key(240) && !f.is_key(241));
+        assert_eq!(f.key_at_or_after(0), Some(0));
+        assert_eq!(f.key_at_or_after(241), Some(360));
+        assert_eq!(f.key_at_or_after(481), None);
+        assert_eq!(f.longest_key_distance(), ms(2_000));
     }
 
     #[test]

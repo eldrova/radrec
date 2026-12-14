@@ -16,7 +16,9 @@ use super::{LogLimiter, RecordingEnd, RecordingState, RecordingSummary, Shared};
 use crate::aac::{self, AacRates};
 use crate::av1::{self, SampleData, SequenceHeader};
 use crate::boxes::{BoxBuf, len64, u32_field};
-use crate::mp4::{self, Edit, FragSample, MoovKind, SampleEntry, TrackDesc, TrackIndex, Traf};
+use crate::mp4::{
+    self, Created, Edit, FragSample, MoovKind, SampleEntry, TrackDesc, TrackIndex, Traf,
+};
 use crate::timing::{self, AudioWindow};
 use crate::{Error, ticks_to_duration};
 
@@ -610,6 +612,7 @@ impl Recorder {
             self.video.timescale,
             &tracks,
             MoovKind::Fragmented,
+            Created::Now,
         )?;
         drop(tracks);
         self.write(buf.as_slice());

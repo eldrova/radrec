@@ -3,8 +3,9 @@
 //! Every AV1 encoder name and enum value is taken from `VideoEncoderAV1.h`,
 //! every pre-analysis one from `PreAnalysis.h`. The H.264 and HEVC encoders
 //! use different names *and different enum values* for the same concepts, so
-//! nothing here may be copied from `VideoEncoderVCE.h` or
-//! `VideoEncoderHEVC.h`.
+//! nothing AV1 may be copied from `VideoEncoderVCE.h` or
+//! `VideoEncoderHEVC.h`. The H.264 names and values, all prefixed `H264_`
+//! or in [`h264`], are from `VideoEncoderVCE.h`.
 
 use windows::core::PCWSTR;
 
@@ -131,6 +132,85 @@ pub(crate) const COLOR_BIT_DEPTH_8: i64 = 8;
 pub(crate) const AV1_FORCE_FRAME_TYPE_KEY: i64 = 1;
 /// `AMF_VIDEO_ENCODER_AV1_OUTPUT_FRAME_TYPE_KEY`.
 pub(crate) const AV1_OUTPUT_FRAME_TYPE_KEY: i64 = 0;
+
+/// `AMFVideoEncoderVCE_AVC`: the component id of the hardware H.264 encoder.
+pub(crate) const ENCODER_H264_ID: PCWSTR = windows::core::w!("AMFVideoEncoderVCE_AVC");
+
+props! {
+    // Static properties (set before Init).
+    H264_USAGE = "Usage";
+    H264_FRAMESIZE = "FrameSize";
+    H264_PROFILE = "Profile";
+    H264_PROFILE_LEVEL = "ProfileLevel";
+    H264_QUALITY_PRESET = "QualityPreset";
+    H264_QUERY_TIMEOUT = "QueryTimeout";
+    H264_RATE_CONTROL_METHOD = "RateControlMethod";
+    H264_PRE_ANALYSIS_ENABLE = "EnablePreAnalysis";
+    H264_LOWLATENCY_MODE = "LowLatencyInternal";
+    H264_CABAC_ENABLE = "CABACEnable";
+
+    // Dynamic properties.
+    H264_FRAMERATE = "FrameRate";
+    H264_ENFORCE_HRD = "EnforceHRD";
+    H264_FILLER_DATA_ENABLE = "FillerDataEnable";
+    H264_ENABLE_VBAQ = "EnableVBAQ";
+    H264_VBV_BUFFER_SIZE = "VBVBufferSize";
+    H264_MAX_AU_SIZE = "MaxAUSize";
+    H264_TARGET_BITRATE = "TargetBitrate";
+    H264_PEAK_BITRATE = "PeakBitrate";
+    H264_RATE_CONTROL_SKIP_FRAME = "RateControlSkipFrameEnable";
+    H264_HEADER_INSERTION_SPACING = "HeaderInsertionSpacing";
+    H264_B_PIC_PATTERN = "BPicturesPattern";
+    H264_DE_BLOCKING_FILTER = "DeBlockingFilter";
+    H264_IDR_PERIOD = "IDRPeriod";
+
+    // Colour signalling.
+    H264_OUTPUT_COLOR_PROFILE = "OutColorProfile";
+    H264_OUTPUT_TRANSFER_CHARACTERISTIC = "OutColorTransferChar";
+    H264_OUTPUT_COLOR_PRIMARIES = "OutColorPrimaries";
+    /// `AMF_VIDEO_ENCODER_OUTPUT_FULL_RANGE_COLOR`.
+    H264_OUTPUT_FULL_RANGE_COLOR = "FullRangeColor";
+
+    // Per-buffer output property.
+    H264_OUTPUT_DATA_TYPE = "OutputDataType";
+}
+
+/// `AMFVideoConverter`: the component id of AMF's scaler and colour
+/// converter. Used only to scale the input of the H.264 encoder.
+pub(crate) const VIDEO_CONVERTER_ID: PCWSTR = windows::core::w!("AMFVideoConverter");
+
+props! {
+    // `VideoConverter.h`; all set before Init.
+    CONVERTER_OUTPUT_FORMAT = "OutputFormat";
+    CONVERTER_MEMORY_TYPE = "MemoryType";
+    CONVERTER_OUTPUT_SIZE = "OutputSize";
+    CONVERTER_SCALE = "ScaleType";
+}
+
+/// `AMF_VIDEO_CONVERTER_SCALE_BICUBIC`.
+pub(crate) const CONVERTER_SCALE_BICUBIC: i64 = 1;
+
+/// Enum values of the H.264 encoder, all from `VideoEncoderVCE.h`.
+pub(crate) mod h264 {
+    /// `AMF_VIDEO_ENCODER_USAGE_TRANSCODING`.
+    pub(crate) const USAGE_TRANSCODING: i64 = 0;
+    /// `AMF_VIDEO_ENCODER_PROFILE_HIGH`.
+    pub(crate) const PROFILE_HIGH: i64 = 100;
+    /// `AMF_H264_LEVEL__4_2`: enough for 1920x1080 at 60 fps.
+    pub(crate) const LEVEL_4_2: i64 = 42;
+    /// `AMF_H264_LEVEL__5_1`: enough for 2560x1440 at 60 fps.
+    pub(crate) const LEVEL_5_1: i64 = 51;
+    /// `AMF_H264_LEVEL__5_2`: the highest level there is a use for here.
+    pub(crate) const LEVEL_5_2: i64 = 52;
+    /// `AMF_VIDEO_ENCODER_QUALITY_PRESET_QUALITY`.
+    pub(crate) const QUALITY_PRESET_QUALITY: i64 = 2;
+    /// `AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_PEAK_CONSTRAINED_VBR`.
+    pub(crate) const RATE_CONTROL_PEAK_CONSTRAINED_VBR: i64 = 2;
+    /// `AMF_VIDEO_ENCODER_CABAC`.
+    pub(crate) const CODING_CABAC: i64 = 1;
+    /// `AMF_VIDEO_ENCODER_OUTPUT_DATA_TYPE_IDR`.
+    pub(crate) const OUTPUT_DATA_TYPE_IDR: i64 = 0;
+}
 
 /// `AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_METHOD_ENUM`.
 pub(crate) mod rate_control {

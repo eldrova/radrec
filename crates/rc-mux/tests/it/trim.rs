@@ -59,7 +59,7 @@ fn pictures(path: &Path) -> Vec<String> {
 
 fn trim(src: &Path, name: &str, first: usize, last: usize) -> (PathBuf, TrimSummary) {
     let dst = fresh("trim", name);
-    let summary = trim_file(src, &dst, TrimRange { first, last }, &mut |_| {
+    let summary = trim_file(src, &dst, &[TrimRange { first, last }], &mut |_| {
         Flow::Continue
     })
     .unwrap();
@@ -225,10 +225,10 @@ fn large_trim_over_4gb() {
     trim_file(
         &source,
         &big,
-        TrimRange {
+        &[TrimRange {
             first: 0,
             last: 4_198,
-        },
+        }],
         &mut |_| Flow::Continue,
     )
     .unwrap();
@@ -242,10 +242,10 @@ fn large_trim_over_4gb() {
     trim_file(
         &big,
         &tail,
-        TrimRange {
+        &[TrimRange {
             first: 4_050,
             last: 4_198,
-        },
+        }],
         &mut |_| Flow::Continue,
     )
     .unwrap();

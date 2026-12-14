@@ -35,7 +35,11 @@ pub fn lower_priority() {
 }
 
 /// Shows the system file picker for an .mp4, starting in `start`. `Ok(None)` if cancelled.
-pub fn pick_video(owner: Option<HWND>, start: &Path) -> anyhow::Result<Option<PathBuf>> {
+pub fn pick_video(
+    owner: Option<HWND>,
+    start: &Path,
+    title: &str,
+) -> anyhow::Result<Option<PathBuf>> {
     // SAFETY: COM calls on the UI thread, which winit initialised for OLE (STA), so
     // CoInitializeEx returns S_FALSE or RPC_E_CHANGED_MODE, both fine to ignore. Interfaces are
     // released by the `windows` smart pointers; the returned path buffer is freed below. The
@@ -46,7 +50,7 @@ pub fn pick_video(owner: Option<HWND>, start: &Path) -> anyhow::Result<Option<Pa
             CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
         let options = dialog.GetOptions()?;
         dialog.SetOptions(options | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST)?;
-        dialog.SetTitle(&HSTRING::from("Open a clip to edit"))?;
+        dialog.SetTitle(&HSTRING::from(title))?;
         dialog.SetFileTypes(&[COMDLG_FILTERSPEC {
             pszName: w!("MP4 video (*.mp4)"),
             pszSpec: w!("*.mp4"),
@@ -134,8 +138,9 @@ fn reveal(file: &Path) -> anyhow::Result<()> {
     }
 }
 
-/// The most recently written .mp4 in `dir` or one folder below it (`Clips\<game>\`).
-pub fn newest_video(dir: &Path) -> Option<PathBuf> {
+/// The most recently written .mp4 in `dir` or one folder below it (`Clips\<game>\`), of the
+/// files `wanted` accepts.
+pub fn newest_video_where(dir: &Path, wanted: impl Fn(&Path) -> bool) -> Option<PathBuf> {
     let mut best: Option<(SystemTime, PathBuf)> = None;
     let mut consider = |path: PathBuf, modified: SystemTime| {
         if best.as_ref().is_none_or(|(t, _)| modified > *t) {
@@ -160,7 +165,7 @@ pub fn newest_video(dir: &Path) -> Option<PathBuf> {
             let is_mp4 = path
                 .extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case("mp4"));
-            if !is_mp4 {
+            if !is_mp4 || !wanted(&path) {
                 continue;
             }
             if let Ok(meta) = entry.metadata()
@@ -180,6 +185,7 @@ mod tests {
 
     #[test]
     fn the_newest_video_is_found_one_folder_deep() {
+        let newest_video = |dir: &Path| newest_video_where(dir, |_| true);
         let dir = std::env::temp_dir().join(format!("rc-editor-newest-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("Game")).unwrap();

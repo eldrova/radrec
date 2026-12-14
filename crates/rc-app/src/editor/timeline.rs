@@ -1,6 +1,8 @@
-//! The trim timeline: a thumbnail strip inside a crimson frame with a grip at each end, the
-//! parts outside the selection dimmed, and a playhead. The left grip snaps to key frames (their
-//! ticks show while it is held or focused); the right grip moves by single frames.
+//! The trim timeline: a thumbnail strip with a playhead, everything that is not kept dimmed,
+//! and a crimson frame with a grip at each end around the active part. The left grip snaps to
+//! key frames (their ticks show while it is held or focused); the right grip moves by single
+//! frames. Other kept parts have a thin frame and no grips: a click in one makes it the active
+//! part.
 
 use std::time::Duration;
 
@@ -10,6 +12,7 @@ use eframe::egui::{
 };
 
 use super::model::{Frames, Selection};
+use super::parts::Parts;
 use crate::settings::theme;
 
 /// Width of a grip as drawn; it is grabbed over [`GRIP_HIT`].
@@ -20,6 +23,8 @@ const STRIP_H: f32 = 64.0;
 /// Room above the strip for the key-frame ticks and the playhead's knob.
 const TICK_H: f32 = 12.0;
 const FRAME_STROKE: f32 = 3.0;
+/// Frame of a kept part that is not the active one.
+const PART_STROKE: f32 = 2.0;
 const RADIUS: u8 = 8;
 const DIM: Color32 = Color32::from_black_alpha(176);
 
@@ -59,6 +64,9 @@ pub enum Change {
 #[derive(Debug, Default)]
 pub struct Outcome {
     pub change: Option<Change>,
+    /// The playhead was put somewhere by a click or the start of a drag, not by a drag that
+    /// passes over the place.
+    pub picked: bool,
     /// The grip being dragged, if any.
     pub dragging: Option<Grip>,
     pub layout: Option<Layout>,
@@ -68,8 +76,8 @@ pub struct Outcome {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Layout {
     pub strip: Rect,
-    pub start_x: f32,
-    pub end_x: f32,
+    /// The edges of the selected part, where its grips are; `None` while no part is selected.
+    pub grips: Option<(f32, f32)>,
 }
 
 /// State kept between frames: where in a grip it was grabbed.
@@ -99,11 +107,12 @@ impl Geometry {
     }
 }
 
-/// Draws the timeline and applies drags to `sel`. `thumbs` has one entry per slot.
+/// Draws the timeline and applies drags to the active part of `parts`, which alone has
+/// grips. `thumbs` has one entry per slot.
 pub fn show(
     ui: &mut egui::Ui,
     frames: &Frames,
-    sel: &mut Selection,
+    parts: &mut Parts,
     playhead: usize,
     thumbs: &[Option<TextureHandle>],
     drag: &mut Drag,
@@ -131,20 +140,29 @@ pub fn show(
     {
         let frame = frames.frame_at(geo.time(p.x));
         outcome.change = Some(Change::Playhead(frame));
+        outcome.picked = track.clicked() || track.drag_started();
     }
 
-    let start_x = geo.x(frames.start(sel.first));
-    let end_x = geo.x(frames.end(sel.last));
-    let start = grip_response(ui, Grip::Start, start_x, strip);
-    let end = grip_response(ui, Grip::End, end_x, strip);
+    let edges = |sel: Selection| (geo.x(frames.start(sel.first)), geo.x(frames.end(sel.last)));
+    // The grips of the selected part, as they were before this frame's drag.
+    let grips = parts.active().map(edges).map(|(start_x, end_x)| {
+        [
+            (
+                Grip::Start,
+                start_x,
+                grip_response(ui, Grip::Start, start_x, strip),
+            ),
+            (Grip::End, end_x, grip_response(ui, Grip::End, end_x, strip)),
+        ]
+    });
 
-    for (grip, response) in [(Grip::Start, &start), (Grip::End, &end)] {
+    for (grip, edge, response) in grips.iter().flatten() {
+        let (grip, edge) = (*grip, *edge);
         if response.drag_started()
             && let Some(p) = ui.input(|i| i.pointer.press_origin())
         {
             // Where the button went down, not where the drag was recognised: the grip has
             // not moved since the press.
-            let edge = if grip == Grip::Start { start_x } else { end_x };
             drag.grab_offset = p.x - edge;
             response.request_focus();
         }
@@ -156,28 +174,17 @@ pub fn show(
             if let Some(p) = response.interact_pointer_pos() {
                 let t = geo.time(p.x - drag.grab_offset);
                 let moved = match grip {
-                    Grip::Start => {
-                        let first = frames.snap_start(t, sel.last);
-                        std::mem::replace(&mut sel.first, first) != first
-                    }
+                    Grip::Start => parts.start_near(frames, t),
                     Grip::End => {
                         // The frame whose end is nearest the edge.
                         let at = frames.frame_at(t);
                         let mid = frames.start(at) + (frames.end(at) - frames.start(at)) / 2;
                         let last = if t < mid { at.saturating_sub(1) } else { at };
-                        let last = last.max(sel.first);
-                        std::mem::replace(&mut sel.last, last) != last
+                        parts.set_last(frames, last)
                     }
                 };
                 if moved || response.drag_started() {
-                    tracing::debug!(
-                        ?grip,
-                        x = p.x,
-                        ?t,
-                        first = sel.first,
-                        last = sel.last,
-                        "grip dragged"
-                    );
+                    tracing::debug!(?grip, x = p.x, ?t, part = ?parts.active(), "grip dragged");
                     outcome.change = Some(Change::Grip(grip));
                 }
             }
@@ -189,56 +196,73 @@ pub fn show(
     let radius = CornerRadius::same(RADIUS);
     painter.rect_filled(strip, radius, theme::SUNKEN);
     paint_thumbs(&painter, strip, thumbs);
-    // Outside the selection: dimmed.
-    let start_x = geo.x(frames.start(sel.first));
-    let end_x = geo.x(frames.end(sel.last));
-    if start_x > strip.left() {
-        painter.rect_filled(
-            Rect::from_min_max(strip.min, pos2(start_x, strip.bottom())),
-            CornerRadius {
-                nw: RADIUS,
-                sw: RADIUS,
-                ..CornerRadius::ZERO
-            },
-            DIM,
-        );
+    // What is not kept: dimmed.
+    let mut left = strip.left();
+    for part in parts.list() {
+        paint_dim(&painter, strip, left, geo.x(frames.start(part.first)));
+        left = geo.x(frames.end(part.last));
     }
-    if end_x < strip.right() {
-        painter.rect_filled(
-            Rect::from_min_max(pos2(end_x, strip.top()), strip.max),
-            CornerRadius {
-                ne: RADIUS,
-                se: RADIUS,
-                ..CornerRadius::ZERO
-            },
-            DIM,
-        );
+    paint_dim(&painter, strip, left, strip.right());
+    for (i, part) in parts.list().iter().enumerate() {
+        if Some(i) != parts.active_index() {
+            let (from, to) = edges(*part);
+            painter.rect_stroke(
+                Rect::from_min_max(pos2(from, strip.top()), pos2(to, strip.bottom())),
+                0.0,
+                Stroke::new(PART_STROKE, theme::CRIMSON),
+                StrokeKind::Inside,
+            );
+        }
     }
-    let start_focus = start.has_focus();
+    let start_focus = grips
+        .iter()
+        .flatten()
+        .any(|(grip, _, response)| *grip == Grip::Start && response.has_focus());
     if outcome.dragging == Some(Grip::Start) || start_focus {
         paint_key_ticks(&painter, frames, &geo, outer.top());
     }
-    // The frame: top and bottom bars between the grips.
-    let bar = theme::CRIMSON_BRIGHT;
-    let top = Rect::from_min_max(
-        pos2(start_x, strip.top()),
-        pos2(end_x, strip.top() + FRAME_STROKE),
-    );
-    let bottom = Rect::from_min_max(
-        pos2(start_x, strip.bottom() - FRAME_STROKE),
-        pos2(end_x, strip.bottom()),
-    );
-    painter.rect_filled(top, 0.0, bar);
-    painter.rect_filled(bottom, 0.0, bar);
-    paint_grip(&painter, Grip::Start, start_x, strip, &start);
-    paint_grip(&painter, Grip::End, end_x, strip, &end);
+    // The selected part, where it is after this frame's drag.
+    let now = parts.active().map(edges);
+    if let Some((start_x, end_x)) = now {
+        // The frame: top and bottom bars between the grips.
+        let bar = theme::CRIMSON_BRIGHT;
+        let top = Rect::from_min_max(
+            pos2(start_x, strip.top()),
+            pos2(end_x, strip.top() + FRAME_STROKE),
+        );
+        let bottom = Rect::from_min_max(
+            pos2(start_x, strip.bottom() - FRAME_STROKE),
+            pos2(end_x, strip.bottom()),
+        );
+        painter.rect_filled(top, 0.0, bar);
+        painter.rect_filled(bottom, 0.0, bar);
+        for (grip, _, response) in grips.iter().flatten() {
+            let edge = if *grip == Grip::Start { start_x } else { end_x };
+            paint_grip(&painter, *grip, edge, strip, response);
+        }
+    }
     paint_playhead(&painter, geo.x(frames.start(playhead)), strip);
-    outcome.layout = Some(Layout {
-        strip,
-        start_x,
-        end_x,
-    });
+    outcome.layout = Some(Layout { strip, grips: now });
     outcome
+}
+
+/// Dims the strip from `left` to `right`, with the strip's round corners at its ends.
+fn paint_dim(painter: &egui::Painter, strip: Rect, left: f32, right: f32) {
+    if right <= left {
+        return;
+    }
+    let round = |at_end: bool| if at_end { RADIUS } else { 0 };
+    let (west, east) = (round(left <= strip.left()), round(right >= strip.right()));
+    painter.rect_filled(
+        Rect::from_min_max(pos2(left, strip.top()), pos2(right, strip.bottom())),
+        CornerRadius {
+            nw: west,
+            sw: west,
+            ne: east,
+            se: east,
+        },
+        DIM,
+    );
 }
 
 fn grip_rect(grip: Grip, edge: f32, strip: Rect, width: f32) -> Rect {

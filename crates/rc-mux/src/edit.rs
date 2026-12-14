@@ -1,21 +1,34 @@
 //! Lossless trimming of finished clips and recordings.
 //!
-//! [`read_index`] lists the frames of a file and [`trim_file`] writes a range
-//! of them to a new file. Nothing is re-encoded: every kept video and audio
-//! sample is copied byte for byte, with its duration, and both sample
-//! descriptions are copied as they are. The result is a fast-start MP4
-//! (`ftyp`, `moov`, `mdat`), laid out like a clip.
+//! [`read_index`] lists the frames of a file and [`trim_file`] writes one or
+//! more ranges of them, joined in order, to a new file. Nothing is re-encoded:
+//! every kept video and audio sample is copied byte for byte, with its
+//! duration, and both sample descriptions are copied as they are. The result
+//! is a fast-start MP4 (`ftyp`, `moov`, `mdat`), laid out like a clip, that
+//! carries the creation time of the source: a copy still says when it was
+//! recorded.
 //!
-//! The range starts on a key frame and ends on any frame. No edit list hides
-//! video, so every player shows the same frames, including the ones that
-//! ignore edit lists.
+//! Every range starts on a key frame and ends on any frame. A key frame
+//! refers to nothing before it and nothing after the end of a range is
+//! needed by the frames in it, so the ranges join without a seam in the
+//! picture. No edit list hides video, so every player shows the same frames,
+//! including the ones that ignore edit lists.
 //!
 //! Audio follows the rule of the writers (see the crate docs, "Timing"): the
 //! track starts with the AAC packet that holds the sound of the first kept
 //! frame, its edit list starts the presentation at exactly that sample, and it
 //! ends with the video. The position of that sound is taken from the edit list
 //! of the source, so a trimmed file is as well aligned as the source was.
+//!
+//! Where two ranges join, the audio is cut between whole packets (the track
+//! stays one run of packets under one edit, which is all that every player
+//! handles). The packet boundary nearest to the joint is used on both sides,
+//! each time measured from the start of the file, so the sound of every range
+//! is within half a packet of its picture (10.7 ms at 48 kHz) however many
+//! ranges there are. The first packet after a joint is decoded without the
+//! one that preceded it in the source, as the first packet of any file is.
 
+mod replace;
 mod source;
 
 #[cfg(test)]
@@ -28,10 +41,12 @@ use std::time::Duration;
 
 use rc_core::{SyncPoint, Track, rescale};
 
-use self::source::{Source, SourceSample};
+pub use self::replace::{H264Video, ReplaceSummary, VideoReplacement};
+
+use self::source::{Source, SourceSample, SourceTrack};
 use crate::boxes::len64;
 use crate::clip::{self, PlanChunk, Sample, TrackSpec};
-use crate::mp4::{self, Edit, SampleEntry};
+use crate::mp4::{self, Created, Edit, SampleEntry};
 use crate::{Error, clip_part_path, share_read_only, ticks_to_duration, timing};
 
 /// What [`read_index`] found in a file.
@@ -59,7 +74,8 @@ pub struct FrameInfo {
 }
 
 /// Inclusive frame indices into [`MediaIndex::frames`]. `first` must be a sync
-/// frame.
+/// frame. Several ranges are given in the order of the source and must not
+/// overlap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TrimRange {
     pub first: usize,
@@ -119,8 +135,8 @@ pub fn read_index(path: &Path) -> Result<MediaIndex, Error> {
     })
 }
 
-/// Writes the frames of `range`, with their audio, to `dst`. `src` is only
-/// read.
+/// Writes the frames of `ranges`, one range after the other, with their
+/// audio, to `dst`. `src` is only read.
 ///
 /// The file is written as `<dst>.part`, synced and renamed, and the sample
 /// data is streamed, so the source may be of any size. `progress` is called
@@ -129,8 +145,9 @@ pub fn read_index(path: &Path) -> Result<MediaIndex, Error> {
 ///
 /// # Errors
 /// * Everything [`read_index`] reports about `src`.
-/// * [`Error::InvalidRange`]: `last` before `first`, past the last frame, or
-///   `first` is not a key frame.
+/// * [`Error::InvalidRange`]: no range, `last` before `first`, past the last
+///   frame, `first` is not a key frame, or a range starts before the end of
+///   the one in front of it.
 /// * [`Error::Exists`]: `dst` or its `.part` file is already there (so `dst`
 ///   can never be `src`). Nothing was overwritten.
 /// * [`Error::Cancelled`], [`Error::Io`]: the `.part` file is removed.
@@ -139,11 +156,11 @@ pub fn read_index(path: &Path) -> Result<MediaIndex, Error> {
 pub fn trim_file(
     src: &Path,
     dst: &Path,
-    range: TrimRange,
+    ranges: &[TrimRange],
     progress: &mut dyn FnMut(f32) -> Flow,
 ) -> Result<TrimSummary, Error> {
     let mut source = source::open(src)?;
-    let plan = plan(&source, range)?;
+    let plan = plan(&source, ranges)?;
     refuse_existing(dst)?;
 
     let part = clip_part_path(dst);
@@ -180,8 +197,7 @@ pub fn trim_file(
     };
     tracing::info!(
         path = %dst.display(),
-        first = range.first,
-        last = range.last,
+        ranges = ranges.len(),
         frames = summary.frames,
         bytes = summary.bytes,
         "trim written"
@@ -233,25 +249,60 @@ struct Run {
     len: u64,
 }
 
-fn plan(source: &Source, range: TrimRange) -> Result<Plan, Error> {
+/// The frames of `ranges` in the order they are written, and where each range
+/// is in the source.
+fn kept_video(
+    video: &SourceTrack,
+    ranges: &[TrimRange],
+) -> Result<(Vec<SourceSample>, Vec<VideoSpan>), Error> {
+    fn ticks(samples: &[SourceSample]) -> u64 {
+        samples.iter().map(|s| u64::from(s.duration)).sum()
+    }
+    if ranges.is_empty() {
+        return Err(Error::InvalidRange("no range"));
+    }
+    let mut frames = Vec::new();
+    let mut spans = Vec::with_capacity(ranges.len());
+    // The first frame after the previous range, and its time in the source.
+    let mut next = 0usize;
+    let mut time = 0u64;
+    for range in ranges {
+        if range.last < range.first {
+            return Err(Error::InvalidRange("the end is before the start"));
+        }
+        let skipped = video.samples.get(next..range.first).ok_or({
+            if range.first < next {
+                Error::InvalidRange("a range starts before the end of the one in front of it")
+            } else {
+                Error::InvalidRange("past the last frame")
+            }
+        })?;
+        let kept = video
+            .samples
+            .get(range.first..=range.last)
+            .ok_or(Error::InvalidRange("past the last frame"))?;
+        if kept.first().map(|s| s.sync) != Some(SyncPoint::Yes) {
+            return Err(Error::InvalidRange("the start is not a key frame"));
+        }
+        time += ticks(skipped);
+        let duration = ticks(kept);
+        spans.push(VideoSpan {
+            start: time,
+            duration,
+            timescale: video.timescale,
+        });
+        time += duration;
+        next = range.first + kept.len();
+        frames.extend_from_slice(kept);
+    }
+    Ok((frames, spans))
+}
+
+fn plan(source: &Source, ranges: &[TrimRange]) -> Result<Plan, Error> {
     let video = &source.video;
-    if range.last < range.first {
-        return Err(Error::InvalidRange("the end is before the start"));
-    }
-    let frames = video
-        .samples
-        .get(range.first..=range.last)
-        .ok_or(Error::InvalidRange("past the last frame"))?;
-    if frames.first().map(|s| s.sync) != Some(SyncPoint::Yes) {
-        return Err(Error::InvalidRange("the start is not a key frame"));
-    }
+    let (frames, spans) = kept_video(video, ranges)?;
+    let frames = &frames[..];
     let timescale = video.timescale;
-    let video_start: u64 = video
-        .samples
-        .iter()
-        .take(range.first)
-        .map(|s| u64::from(s.duration))
-        .sum();
     let mut time = 0i64;
     let mut v_samples = Vec::with_capacity(frames.len());
     for s in frames {
@@ -265,49 +316,10 @@ fn plan(source: &Source, range: TrimRange) -> Result<Plan, Error> {
     }
     let video_duration = u64::try_from(time).map_err(|_| Error::Overflow("duration"))?;
 
-    let mut a_samples = Vec::new();
-    let mut audio = None;
-    if let Some(a) = &source.audio {
-        let cut = cut_audio(
-            a.track.samples.iter().map(|s| s.duration),
-            AudioSource {
-                media_at_zero: a.media_at_zero,
-                presentation_end: a.presentation_end,
-                rate: a.track.timescale,
-            },
-            VideoSpan {
-                start: video_start,
-                duration: video_duration,
-                timescale,
-            },
-        )?;
-        match cut {
-            Some(cut) => {
-                let kept = a
-                    .track
-                    .samples
-                    .get(cut.first..cut.first + cut.count)
-                    .ok_or(Error::Internal("audio cut out of range"))?;
-                // Chunk by the time the sound plays relative to frame zero.
-                let mut position = cut.media_position;
-                for s in kept {
-                    let rel = rescale(position - cut.target, a.track.timescale, timescale)
-                        .ok_or(Error::Overflow("timestamp"))?;
-                    a_samples.push(Sample {
-                        size: s.size,
-                        duration: s.duration,
-                        sync: SyncPoint::Yes,
-                        chunk: clip::chunk_index(rel, timescale),
-                    });
-                    position += i64::from(s.duration);
-                }
-                audio = Some((&a.track, kept, cut.edits));
-            }
-            None => tracing::warn!("trim: no audio overlaps the range; writing video only"),
-        }
-    }
+    let audio = keep_audio(source, &spans)?;
+    let a_samples = audio.as_ref().map_or(&[][..], |a| &a.samples[..]);
 
-    let chunks = clip::chunk_plan(&v_samples, &a_samples);
+    let chunks = clip::chunk_plan(&v_samples, a_samples);
     let video_spec = TrackSpec {
         track_id: mp4::VIDEO_TRACK_ID,
         timescale,
@@ -321,25 +333,17 @@ fn plan(source: &Source, range: TrimRange) -> Result<Plan, Error> {
             media_time: 0,
         }],
     };
-    let audio_spec = audio.as_ref().map(|(track, _, edits)| TrackSpec {
-        track_id: mp4::AUDIO_TRACK_ID,
-        timescale: track.timescale,
-        entry: SampleEntry::Copied {
-            track: Track::Audio,
-            stsd: &track.stsd,
-            tkhd_size: track.tkhd_size,
-        },
-        edits: edits.clone(),
-    });
+    let audio_spec = audio.as_ref().map(KeptAudio::spec);
     let head = clip::fast_start_head(
         timescale,
         &video_spec,
         audio_spec.as_ref(),
         &chunks,
         &v_samples,
-        &a_samples,
+        a_samples,
+        Created::At(source.created),
     )?;
-    let kept_audio = audio.as_ref().map_or(&[][..], |(_, kept, _)| *kept);
+    let kept_audio = audio.as_ref().map_or(&[][..], |a| &a.kept[..]);
     let runs = source_runs(&chunks, frames, kept_audio)?;
     Ok(Plan {
         head,
@@ -348,6 +352,88 @@ fn plan(source: &Source, range: TrimRange) -> Result<Plan, Error> {
         frames: frames.len(),
         video_duration,
     })
+}
+
+/// The audio of the source that plays during the kept spans of its video,
+/// laid out for the new file.
+#[derive(Debug)]
+struct KeptAudio<'a> {
+    track: &'a SourceTrack,
+    /// The kept packets, in the source.
+    kept: Vec<SourceSample>,
+    edits: Vec<Edit>,
+    /// The same packets as samples of the new file.
+    samples: Vec<Sample>,
+}
+
+impl KeptAudio<'_> {
+    /// The track of the new file: the source's sample description as it is.
+    fn spec(&self) -> TrackSpec<'_> {
+        TrackSpec {
+            track_id: mp4::AUDIO_TRACK_ID,
+            timescale: self.track.timescale,
+            entry: SampleEntry::Copied {
+                track: Track::Audio,
+                stsd: &self.track.stsd,
+                tkhd_size: self.track.tkhd_size,
+            },
+            edits: self.edits.clone(),
+        }
+    }
+}
+
+/// Picks the audio packets of `source` that sound during `spans`, which are
+/// in the order of the source. `None` if the source has no audio or none of
+/// it overlaps.
+fn keep_audio<'a>(source: &'a Source, spans: &[VideoSpan]) -> Result<Option<KeptAudio<'a>>, Error> {
+    let Some(a) = &source.audio else {
+        return Ok(None);
+    };
+    let Some(timescale) = spans.first().map(|s| s.timescale) else {
+        return Ok(None);
+    };
+    let cut = cut_audio(
+        a.track.samples.iter().map(|s| s.duration),
+        AudioSource {
+            media_at_zero: a.media_at_zero,
+            presentation_end: a.presentation_end,
+            rate: a.track.timescale,
+        },
+        spans,
+    )?;
+    let Some(cut) = cut else {
+        tracing::warn!("no audio overlaps the range; writing video only");
+        return Ok(None);
+    };
+    let mut kept = Vec::new();
+    for run in &cut.runs {
+        let packets = a
+            .track
+            .samples
+            .get(run.first..run.first + run.count)
+            .ok_or(Error::Internal("audio cut out of range"))?;
+        kept.extend_from_slice(packets);
+    }
+    // Chunk by the time the sound plays relative to frame zero.
+    let mut samples = Vec::with_capacity(kept.len());
+    let mut position = cut.media_position;
+    for s in &kept {
+        let rel = rescale(position - cut.target, a.track.timescale, timescale)
+            .ok_or(Error::Overflow("timestamp"))?;
+        samples.push(Sample {
+            size: s.size,
+            duration: s.duration,
+            sync: SyncPoint::Yes,
+            chunk: clip::chunk_index(rel, timescale),
+        });
+        position += i64::from(s.duration);
+    }
+    Ok(Some(KeptAudio {
+        track: &a.track,
+        kept,
+        edits: cut.edits,
+        samples,
+    }))
 }
 
 /// The source ranges that hold the samples of `chunks`, neighbours merged.
@@ -390,7 +476,7 @@ struct AudioSource {
     rate: u32,
 }
 
-/// The kept part of the video.
+/// One kept part of the video.
 #[derive(Debug, Clone, Copy)]
 struct VideoSpan {
     /// Start in the source, in `timescale` units.
@@ -399,12 +485,18 @@ struct VideoSpan {
     timescale: u32,
 }
 
+/// Neighbouring packets of the source audio.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PacketRun {
+    first: usize,
+    count: usize,
+}
+
 /// The kept part of the audio.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AudioCut {
-    /// Index of the first kept packet and how many are kept.
-    first: usize,
-    count: usize,
+    /// The kept packets in the order they are written.
+    runs: Vec<PacketRun>,
     /// Media position of the first kept packet, in the source.
     media_position: i64,
     /// Media position, in the source, that plays with the first kept frame.
@@ -412,66 +504,147 @@ struct AudioCut {
     edits: Vec<Edit>,
 }
 
-/// Picks the packets (of the given `durations`) that sound during `video`, and
-/// the edit list that aligns them. `None` if there are none.
+/// The audio of the new file while it is being picked. Its positions count
+/// like the source's from the first kept packet on, so in the first span a
+/// position here is the position in the source.
+#[derive(Debug, Clone, Copy)]
+struct Placed {
+    /// The position that plays with the first frame of the new file.
+    zero: i64,
+    /// The position of the first kept packet.
+    first: i64,
+    /// Where the next kept packet goes.
+    end: i64,
+}
+
+/// Picks the packets (of the given `durations`) that sound during the spans
+/// of `video`, and the edit list that aligns them. `None` if there are none.
+///
+/// The first packet kept is the one that holds the sound of the first frame,
+/// and the last one is the last that starts before the end of the video, or
+/// of the source's audio where that stops earlier. In between, the packets of
+/// one span end and those of the next start on the packet boundary nearest to
+/// where the spans join in the new file (see the module docs).
 fn cut_audio(
     durations: impl Iterator<Item = u32>,
     audio: AudioSource,
-    video: VideoSpan,
+    video: &[VideoSpan],
 ) -> Result<Option<AudioCut>, Error> {
-    let to_samples = |ticks: u64| -> Result<i64, Error> {
+    let Some(timescale) = video.first().map(|v| v.timescale) else {
+        return Ok(None);
+    };
+    let samples = |ticks: u64| -> Result<i64, Error> {
         i64::try_from(ticks)
             .ok()
-            .and_then(|t| rescale(t, video.timescale, audio.rate))
-            .and_then(|s| s.checked_add(audio.media_at_zero))
+            .and_then(|t| rescale(t, timescale, audio.rate))
             .ok_or(Error::Overflow("timestamp"))
     };
-    // The audio ends with the video, or earlier where the source's did.
-    let length = video
-        .duration
-        .min(audio.presentation_end.saturating_sub(video.start));
-    if length == 0 {
-        return Ok(None);
-    }
-    let target = to_samples(video.start)?;
-    let end = to_samples(video.start + length)?;
+    let in_source = |ticks: u64| -> Result<i64, Error> {
+        samples(ticks)?
+            .checked_add(audio.media_at_zero)
+            .ok_or(Error::Overflow("timestamp"))
+    };
+    // The audio of a span ends with it, or earlier where the source's did.
+    let sounding = |span: &VideoSpan| {
+        span.duration
+            .min(audio.presentation_end.saturating_sub(span.start))
+    };
 
+    let mut packets = durations.enumerate().peekable();
+    // Media position of the next packet in the source.
     let mut position = 0i64;
-    let mut first = None;
-    let mut count = 0usize;
+    let mut placed: Option<Placed> = None;
+    let mut runs: Vec<PacketRun> = Vec::new();
     let mut media = 0u64;
-    for (i, duration) in durations.enumerate() {
-        if position >= end {
+    // Where the span starts in the new file, and where its sound ends there.
+    let mut start = 0u64;
+    let mut presented = 0u64;
+    for (k, span) in video.iter().enumerate() {
+        let length = sounding(span);
+        if length == 0 {
             break;
         }
-        let next = position + i64::from(duration);
-        // The first packet kept is the one that contains `target`.
-        if first.is_some() || next > target {
-            first.get_or_insert((i, position));
-            count += 1;
-            media += u64::from(duration);
+        let target = in_source(span.start)?;
+        let end = in_source(span.start + length)?;
+        let zero = target - samples(start)?;
+        // The position in the source that goes where the audio written so
+        // far ends: the sound of this span's first frame, moved by as much
+        // as that end misses the joint.
+        let wanted = match placed {
+            Some(p) => Some(target + (p.end - (p.zero + samples(start)?))),
+            None => None,
+        };
+        while let Some(&(_, duration)) = packets.peek() {
+            let duration = i64::from(duration);
+            let before = match wanted {
+                // The nearest boundary: skip while the next one is nearer.
+                Some(wanted) => 2 * position + duration <= 2 * wanted,
+                // The first packet kept is the one that contains `target`.
+                None => position + duration <= target,
+            };
+            if !before {
+                break;
+            }
+            position += duration;
+            packets.next();
         }
-        position = next;
+        // Another span with sound follows this one.
+        let joined = length == span.duration && video.get(k + 1).is_some_and(|v| sounding(v) > 0);
+        let joint = samples(start + span.duration)?;
+        // Where the sound of this span ends in the new file.
+        let sound_end = samples(start)? + (end - target);
+        while let Some(&(index, duration)) = packets.peek() {
+            let keep = match placed {
+                // Up to the packet boundary nearest to the joint.
+                Some(p) if joined => 2 * p.end + i64::from(duration) < 2 * (p.zero + joint),
+                // Every packet that starts before the sound ends.
+                Some(p) => p.end < p.zero + sound_end,
+                None => position < end,
+            };
+            if !keep {
+                break;
+            }
+            let p = placed.get_or_insert(Placed {
+                zero,
+                first: position,
+                end: position,
+            });
+            p.end += i64::from(duration);
+            match runs.last_mut() {
+                Some(run) if run.first + run.count == index => run.count += 1,
+                _ => runs.push(PacketRun {
+                    first: index,
+                    count: 1,
+                }),
+            }
+            media += u64::from(duration);
+            position += i64::from(duration);
+            packets.next();
+        }
+        presented = start + length;
+        start += span.duration;
+        if !joined {
+            break;
+        }
     }
-    let Some((first, media_position)) = first else {
+    let Some(placed) = placed else {
         return Ok(None);
     };
     let edits = timing::audio_edits(
-        target,
-        media_position,
+        placed.zero,
+        placed.first,
         media,
-        length,
+        presented,
         audio.rate,
-        video.timescale,
+        timescale,
     )?;
     if edits.is_empty() {
         return Ok(None);
     }
     Ok(Some(AudioCut {
-        first,
-        count,
-        media_position,
-        target,
+        runs,
+        media_position: placed.first,
+        target: placed.zero,
         edits,
     }))
 }

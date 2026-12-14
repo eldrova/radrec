@@ -339,6 +339,13 @@ impl AmfPtr<ComponentVtbl> {
         unsafe { (self.vtbl().submit_input)(self.as_raw(), surface.as_raw().cast()) }
     }
 
+    /// `AMFComponent::SubmitInput` for the output of another component. The
+    /// component takes its own reference to the data if it accepts it.
+    pub(crate) fn submit_data(&self, data: &AmfPtr<DataVtbl>) -> RawResult {
+        // SAFETY: `data` is a live `AMFData*`, which is what the call takes.
+        unsafe { (self.vtbl().submit_input)(self.as_raw(), data.as_raw()) }
+    }
+
     /// `AMFComponent::QueryOutput`: the result code and the output, if any.
     pub(crate) fn query_output(&self) -> (RawResult, Option<AmfPtr<DataVtbl>>) {
         let mut data = ptr::null_mut();

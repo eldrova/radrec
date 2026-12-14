@@ -1,6 +1,7 @@
 //! What a quality level costs in memory and on disk, for the settings window's captions and
 //! warnings. The rates are averages measured on a Cyberpunk 2077 benchmark reference
-//! (2560x1440, 60 fps); fast games such as racing games can need up to twice as much.
+//! (2560x1440, 60 fps); fast games such as racing games can need up to four times as much
+//! (Extreme reached 298 Mbit/s on a scene of Forza Horizon 6, 2026-12-13).
 
 use crate::config::Quality;
 
@@ -9,8 +10,7 @@ const AUDIO_MBPS: f64 = 0.192;
 
 /// Average video bit rate of a level, in Mbit/s, measured on the Cyberpunk reference: Low,
 /// Medium, High on 2026-12-12; Ultra and Extreme encoded from the same kind of 55 s reference
-/// on 2026-12-13 (High measured 20.1 there). RAW: 223 Mbit/s on 20 s of raw benchmark frames,
-/// scaled by live / raw-clip of q 1 (574 / 611).
+/// on 2026-12-13 (High measured 20.1 there).
 pub fn video_mbps(quality: Quality) -> f64 {
     match quality {
         Quality::Low => 8.8,
@@ -18,7 +18,6 @@ pub fn video_mbps(quality: Quality) -> f64 {
         Quality::High => 20.7,
         Quality::Ultra => 37.8,
         Quality::Extreme => 70.2,
-        Quality::Raw => 210.0,
     }
 }
 
@@ -97,7 +96,6 @@ pub fn caption(quality: Quality) -> String {
         Quality::High => "Best picture for its size",
         Quality::Ultra => "Picture first",
         Quality::Extreme => "Close to the source",
-        Quality::Raw => "Practically the source",
     };
     format!(
         "{lead}: about {} Mbit/s, {} per 30 sec clip.",
@@ -108,10 +106,10 @@ pub fn caption(quality: Quality) -> String {
 
 /// The yellow warning for the levels with large files, or `None`.
 pub fn size_warning(quality: Quality) -> Option<String> {
-    matches!(quality, Quality::Extreme | Quality::Raw).then(|| {
+    (quality == Quality::Extreme).then(|| {
         format!(
             "Large files: about {} per minute, {:.0} GB per hour of recording. Fast games such as \
-             racing games can need up to twice that.",
+             racing games can need up to four times that.",
             size_text(megabytes(quality, 60)),
             gigabytes_per_hour(quality)
         )
@@ -159,9 +157,9 @@ mod tests {
         // 12.5 + 0.192 Mbit/s for 30 s = 47.6 MB.
         assert_eq!(size_text(megabytes(Quality::Medium, 30)), "48 MB");
         assert_eq!(size_text(1900.0), "1.9 GB");
-        let raw = gigabytes_per_hour(Quality::Raw);
-        // 210.2 Mbit/s for an hour = 94.6 GB.
-        assert!((94.0..95.0).contains(&raw), "{raw}");
+        let extreme = gigabytes_per_hour(Quality::Extreme);
+        // 70.4 Mbit/s for an hour = 31.7 GB.
+        assert!((31.0..32.0).contains(&extreme), "{extreme}");
     }
 
     #[test]
@@ -170,13 +168,15 @@ mod tests {
         let medium = seconds_in_memory(Quality::Medium, 4);
         assert!((2600..2800).contains(&medium), "{medium}");
         assert_eq!(replay_shortfall(Quality::Medium, 300, 4), None);
-        let raw = replay_shortfall(Quality::Raw, 300, 4).unwrap();
-        assert!(raw < 300);
+        // Extreme: 2 GiB / 8.8 MB/s = about 244 s, less than a five-minute replay.
+        let extreme = replay_shortfall(Quality::Extreme, 300, 2).unwrap();
+        assert!((230..260).contains(&extreme), "{extreme}");
         assert!(
-            memory_warning(Quality::Raw, 300, 4)
+            memory_warning(Quality::Extreme, 300, 2)
                 .unwrap()
                 .contains("shorter than 5 min")
         );
+        assert_eq!(replay_shortfall(Quality::Extreme, 300, 4), None);
         assert!(memory_warning(Quality::Medium, 300, 4).is_none());
     }
 
@@ -184,7 +184,7 @@ mod tests {
     fn only_the_large_levels_warn_about_size() {
         for quality in Quality::ALL {
             let warns = size_warning(quality).is_some();
-            assert_eq!(warns, matches!(quality, Quality::Extreme | Quality::Raw));
+            assert_eq!(warns, quality == Quality::Extreme);
         }
     }
 

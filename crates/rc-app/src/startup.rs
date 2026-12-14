@@ -57,6 +57,12 @@ pub fn editor(open: crate::editor::Open) -> anyhow::Result<()> {
     crate::editor::run(open)
 }
 
+/// Like the editor: no single-instance lock, nothing shared with the recorder.
+pub fn compressor(open: crate::compress::Open) -> anyhow::Result<()> {
+    init_logging("compressor");
+    crate::compress::run(open)
+}
+
 pub fn quit() -> anyhow::Result<()> {
     init_logging("control");
     crate::background::request_quit()

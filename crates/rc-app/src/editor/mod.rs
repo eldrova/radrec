@@ -1,41 +1,43 @@
 //! Editor mode (`--edit [<path>]`): a short-lived window process that trims a clip from the
-//! start and the end without re-encoding. It shares nothing with the background recorder: its
-//! own process at below-normal priority, its own decoders, no single-instance lock (several
-//! editors may be open). The look comes from the settings window's [`theme`].
+//! start and the end, or keeps several parts of it joined into one, without re-encoding. It
+//! shares nothing with the background recorder: its own process at below-normal priority, its
+//! own decoders, no single-instance lock (several editors may be open). The look comes from the
+//! settings window's [`theme`].
 //!
-//! The start of a trim is always a key frame (the copy starts with a decodable frame), so the
-//! left grip snaps to key frames; the end can be any frame.
+//! The start of a part is always a key frame (it starts with a decodable frame), so the left
+//! grip snaps to key frames; the end can be any frame.
 //!
 //! [`theme`]: crate::settings::theme
 
 mod audio_out;
 mod backend;
 mod media;
-mod mf;
-mod model;
-mod save;
+pub(crate) mod mf;
+pub(crate) mod model;
+mod parts;
+pub(crate) mod save;
 #[cfg(feature = "diagnostics")]
 mod script;
+mod session;
 mod thumbs;
 mod timeline;
 mod view;
-mod win;
+pub(crate) mod win;
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
-use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
+use eframe::egui;
 
 use crate::config::{self, Config};
 use crate::paths;
 use crate::settings::theme::{self, Tone};
 use audio_out::Sound;
 use backend::{MediaIndex, TrimRange, TrimSummary};
-use media::{Media, Picture};
-use model::{Frames, Selection, TimeStyle};
+use model::TimeStyle;
+use parts::{Added, Ended, Started};
 use save::{Outcome, Saving};
-use thumbs::Thumbs;
+use session::{Session, Step};
 use timeline::Grip;
 
 pub const TITLE: &str = "RadREC Editor";
@@ -83,7 +85,7 @@ pub fn run(open: Open) -> anyhow::Result<()> {
     let file = match open {
         Open::Nothing => None,
         Open::File(path) => Some(path),
-        Open::LatestClip => win::newest_video(&output.join("Clips")),
+        Open::LatestClip => latest_clip(&output),
     };
     tracing::info!(file = ?file, "editor starting");
     let viewport = egui::ViewportBuilder::default()
@@ -98,6 +100,10 @@ pub fn run(open: Open) -> anyhow::Result<()> {
         Box::new(move |cc| {
             theme::install_fonts(&cc.egui_ctx);
             theme::apply(&cc.egui_ctx);
+            // Text here is not for copying, and a press on it is a press on nothing: it
+            // selects no part, like one on the picture.
+            cc.egui_ctx
+                .all_styles_mut(|style| style.interaction.selectable_labels = false);
             let mut app = EditorApp::new(output);
             if let Some(file) = file {
                 app.open(&cc.egui_ctx, file);
@@ -111,7 +117,26 @@ pub fn run(open: Open) -> anyhow::Result<()> {
 }
 
 /// The configured output folder (the file picker starts there).
-fn output_folder() -> PathBuf {
+/// The newest clip the editor can open: copies for X are H.264 and are left out.
+fn latest_clip(output_folder: &Path) -> Option<PathBuf> {
+    win::newest_video_where(&output_folder.join("Clips"), |path| {
+        !crate::compress::is_copy_for_x(path)
+    })
+}
+
+/// What to say about a file whose key frames are further apart than a recording's: a part
+/// can start only on them. `None` for a recording (one key frame a second).
+fn sparse_keys_text(longest: std::time::Duration) -> Option<String> {
+    (longest > std::time::Duration::from_millis(1500)).then(|| {
+        format!(
+            "This file has a key frame only every {} seconds, like a compressed copy: a part \
+             can start only there. The original clip allows every second.",
+            longest.as_secs_f32().round()
+        )
+    })
+}
+
+pub(crate) fn output_folder() -> PathBuf {
     let defaults = paths::default_output_folder().unwrap_or_default();
     let folders = config::DefaultFolders {
         output: defaults.clone(),
@@ -125,144 +150,6 @@ fn output_folder() -> PathBuf {
         }
         Err(_) => defaults,
     }
-}
-
-/// An open file, ready to edit.
-struct Session {
-    path: PathBuf,
-    frames: Arc<Frames>,
-    sel: Selection,
-    playhead: usize,
-    style: TimeStyle,
-    size: [u32; 2],
-    media: Media,
-    thumbs: Thumbs,
-    thumb_textures: Vec<Option<TextureHandle>>,
-    preview: Option<TextureHandle>,
-    drag: timeline::Drag,
-    dragging: Option<Grip>,
-    layout: Option<timeline::Layout>,
-}
-
-impl Session {
-    fn new(
-        ctx: &egui::Context,
-        path: PathBuf,
-        index: &MediaIndex,
-        sound: Sound,
-    ) -> Result<Self, String> {
-        let frames = Frames::new(index).map_err(|e| match e {
-            model::Unusable::NoFrames => "This file has no video frames.".to_owned(),
-            model::Unusable::NoKeyFrame => "This file has no key frame to start from.".to_owned(),
-        })?;
-        let frames = Arc::new(frames);
-        let sel = frames.all();
-        let media = Media::start(&path, &frames, ctx, sound);
-        media.show(sel.first);
-        let thumbs = Thumbs::start(&path, &frames, ctx);
-        Ok(Self {
-            style: TimeStyle::for_duration(frames.duration()),
-            size: [index.width, index.height],
-            playhead: sel.first,
-            path,
-            sel,
-            media,
-            thumbs,
-            thumb_textures: vec![None; thumbs::COUNT],
-            preview: None,
-            drag: timeline::Drag::default(),
-            dragging: None,
-            layout: None,
-            frames,
-        })
-    }
-
-    fn take_pictures(&mut self, ctx: &egui::Context) {
-        if let Some(picture) = self.media.take_picture() {
-            let image = to_image(picture);
-            match &mut self.preview {
-                Some(texture) => texture.set(image, TextureOptions::LINEAR),
-                None => {
-                    self.preview =
-                        Some(ctx.load_texture("rc-preview", image, TextureOptions::LINEAR));
-                }
-            }
-        }
-        for picture in self.thumbs.take() {
-            let slot = picture.frame;
-            let texture = ctx.load_texture(
-                format!("rc-thumb-{slot}"),
-                to_image(picture),
-                TextureOptions::LINEAR,
-            );
-            if let Some(entry) = self.thumb_textures.get_mut(slot) {
-                *entry = Some(texture);
-            }
-        }
-    }
-
-    /// Puts the playhead on `frame` and shows it.
-    fn seek(&mut self, frame: usize) {
-        let frame = frame.min(self.frames.last_index());
-        if self.media.is_playing() {
-            self.media.pause();
-        }
-        self.playhead = frame;
-        self.media.show(frame);
-    }
-
-    fn toggle_play(&mut self) {
-        if self.media.is_playing() {
-            self.media.pause();
-            return;
-        }
-        let from = if (self.sel.first..self.sel.last).contains(&self.playhead) {
-            self.playhead
-        } else {
-            self.sel.first
-        };
-        self.playhead = from;
-        self.media.play(from, self.sel.last);
-    }
-
-    /// Back to the start of the selection; a playing video plays on from there.
-    fn restart(&mut self) {
-        if self.media.is_playing() {
-            self.playhead = self.sel.first;
-            self.media.play(self.sel.first, self.sel.last);
-        } else {
-            self.seek(self.sel.first);
-        }
-    }
-
-    fn grip_moved(&mut self, grip: Grip) {
-        let frame = match grip {
-            Grip::Start => self.sel.first,
-            Grip::End => self.sel.last,
-        };
-        self.seek(frame);
-    }
-
-    fn reset(&mut self) {
-        self.sel = self.frames.all();
-        self.seek(self.sel.first);
-    }
-
-    /// Start at the key frame nearest the playhead (never past the end).
-    fn start_at_playhead(&mut self) {
-        let t = self.frames.start(self.playhead);
-        self.sel.first = self.frames.snap_start(t, self.sel.last);
-        self.grip_moved(Grip::Start);
-    }
-
-    fn end_at_playhead(&mut self) {
-        self.sel.last = self.playhead.max(self.sel.first);
-        self.grip_moved(Grip::End);
-    }
-}
-
-fn to_image(picture: Picture) -> ColorImage {
-    ColorImage::new(picture.size, picture.pixels)
 }
 
 enum Doc {
@@ -375,7 +262,11 @@ impl EditorApp {
             {
                 self.doc = match read.and_then(|index| Session::new(ctx, path, &index, self.sound))
                 {
-                    Ok(session) => Doc::Ready(Box::new(session)),
+                    Ok(session) => {
+                        self.status = sparse_keys_text(session.frames.longest_key_distance())
+                            .map(|text| (text, Tone::Warn));
+                        Doc::Ready(Box::new(session))
+                    }
                     Err(message) => Doc::Failed { message },
                 };
             }
@@ -448,11 +339,16 @@ impl EditorApp {
             ));
             return;
         };
-        let range = TrimRange {
-            first: session.sel.first,
-            last: session.sel.last,
-        };
-        match Saving::start(&session.path, target, range, ctx) {
+        let ranges = session
+            .parts
+            .list()
+            .iter()
+            .map(|part| TrimRange {
+                first: part.first,
+                last: part.last,
+            })
+            .collect();
+        match Saving::start(&session.path, target, ranges, ctx) {
             Ok(saving) => {
                 self.status = None;
                 self.save = SaveState::Running(saving);
@@ -467,7 +363,7 @@ impl EditorApp {
             .path()
             .and_then(Path::parent)
             .map_or_else(|| self.output_folder.clone(), Path::to_owned);
-        match win::pick_video(owner, &start) {
+        match win::pick_video(owner, &start, "Open a clip to edit") {
             Ok(Some(path)) => self.open(ctx, path),
             Ok(None) => {}
             Err(e) => self.status = Some((format!("The file picker failed: {e}"), Tone::Bad)),
@@ -475,7 +371,7 @@ impl EditorApp {
     }
 
     fn open_latest(&mut self, ctx: &egui::Context) {
-        match win::newest_video(&self.output_folder.join("Clips")) {
+        match latest_clip(&self.output_folder) {
             Some(path) => self.open(ctx, path),
             None => self.status = Some(("There are no clips yet.".to_owned(), Tone::Warn)),
         }
@@ -512,6 +408,46 @@ impl EditorApp {
         }
     }
 
+    /// Keeps another part from the playhead on (the Add part button and its key).
+    fn add_part(&mut self) {
+        let Doc::Ready(s) = &mut self.doc else { return };
+        self.status = Some(added_text(s.add_part()));
+    }
+
+    /// The Start here button and its key.
+    fn start_here(&mut self) {
+        let Doc::Ready(s) = &mut self.doc else { return };
+        self.status = match s.start_at_playhead() {
+            Started::Moved => None,
+            Started::Added(added) => Some(added_text(added)),
+        };
+    }
+
+    /// The End here button and its key.
+    fn end_here(&mut self) {
+        let Doc::Ready(s) = &mut self.doc else { return };
+        self.status = match s.end_at_playhead() {
+            Ended::Moved => None,
+            Ended::NothingBefore => Some((
+                "No part starts before this place. Use Start here or Add part first.".to_owned(),
+                Tone::Warn,
+            )),
+        };
+    }
+
+    /// Drops the active part (the Remove part button and its key).
+    fn remove_part(&mut self) {
+        let Doc::Ready(s) = &mut self.doc else { return };
+        if s.sel().is_none() {
+            self.status = Some((
+                "No part is selected. Click the part to remove first.".to_owned(),
+                Tone::Warn,
+            ));
+        } else if s.remove_part() {
+            self.status = None;
+        }
+    }
+
     /// The keys listed in [`view::SHORTCUTS`].
     fn keyboard(&mut self, ctx: &egui::Context) {
         if let SaveState::Running(saving) = &self.save {
@@ -533,8 +469,20 @@ impl EditorApp {
             self.play_saved();
             return;
         }
-        let Doc::Ready(s) = &mut self.doc else { return };
         let pressed = |key: egui::Key| ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key));
+        if pressed(egui::Key::A) {
+            self.add_part();
+        }
+        if pressed(egui::Key::Delete) {
+            self.remove_part();
+        }
+        if pressed(egui::Key::Z) {
+            self.start_here();
+        }
+        if pressed(egui::Key::C) {
+            self.end_here();
+        }
+        let Doc::Ready(s) = &mut self.doc else { return };
         if pressed(egui::Key::Space) {
             s.toggle_play();
         }
@@ -542,13 +490,7 @@ impl EditorApp {
             s.restart();
         }
         if pressed(egui::Key::T) {
-            s.seek(s.sel.last);
-        }
-        if pressed(egui::Key::Z) {
-            s.start_at_playhead();
-        }
-        if pressed(egui::Key::C) {
-            s.end_at_playhead();
+            s.seek(s.range().last);
         }
         let focused = ctx.memory(|m| m.focused());
         let grip = [Grip::Start, Grip::End]
@@ -564,43 +506,23 @@ impl EditorApp {
             return;
         }
         tracing::debug!(?grip, left, right, home, end, "timeline key");
-        let f = Arc::clone(&s.frames);
+        let step = if left {
+            Step::Back
+        } else if right {
+            Step::Forward
+        } else if home {
+            Step::First
+        } else {
+            Step::Last
+        };
         match grip {
-            Some(Grip::Start) => {
-                let sel = &mut s.sel;
-                sel.first = if left {
-                    f.prev_key(sel.first)
-                } else if right {
-                    f.next_key(sel.first, sel.last)
-                } else if home {
-                    f.keys().first().copied().unwrap_or_default()
-                } else {
-                    f.key_at_or_before(sel.last)
-                };
-                s.grip_moved(Grip::Start);
-            }
-            Some(Grip::End) => {
-                let sel = &mut s.sel;
-                sel.last = if left {
-                    sel.last.saturating_sub(1).max(sel.first)
-                } else if right {
-                    (sel.last + 1).min(f.last_index())
-                } else if home {
-                    sel.first
-                } else {
-                    f.last_index()
-                };
-                s.grip_moved(Grip::End);
-            }
+            Some(grip) => s.step_grip(grip, step),
             None => {
-                let frame = if left {
-                    s.playhead.saturating_sub(1)
-                } else if right {
-                    s.playhead + 1
-                } else if home {
-                    s.sel.first
-                } else {
-                    s.sel.last
+                let frame = match step {
+                    Step::Back => s.playhead.saturating_sub(1),
+                    Step::Forward => s.playhead + 1,
+                    Step::First => s.range().first,
+                    Step::Last => s.range().last,
                 };
                 s.seek(frame);
             }
@@ -621,6 +543,28 @@ impl EditorApp {
 }
 
 /// `Saved x.mp4 (0:24.65, about 42.1 MB)`.
+/// What the status line says after a try to add a part.
+fn added_text(added: Added) -> (String, Tone) {
+    match added {
+        Added::Part => (
+            "Part added from here. Drag its grips, or set its end with End here (C).".to_owned(),
+            Tone::Good,
+        ),
+        Added::Behind => (
+            "Part added in the next free place, because this one is already kept. Drag its \
+             grips to where it should be."
+                .to_owned(),
+            Tone::Good,
+        ),
+        Added::NoRoom => (
+            "No room for a part: everything behind the playhead is kept already. End the part \
+             there first (End here or its right grip)."
+                .to_owned(),
+            Tone::Warn,
+        ),
+    }
+}
+
 fn saved_text(name: &str, summary: &TrimSummary) -> String {
     let style = TimeStyle::for_duration(summary.duration);
     format!(
@@ -637,7 +581,7 @@ fn file_name(path: &Path) -> String {
 }
 
 /// The window's handle, to own the file picker.
-fn own_window(frame: &eframe::Frame) -> Option<windows::Win32::Foundation::HWND> {
+pub(crate) fn own_window(frame: &eframe::Frame) -> Option<windows::Win32::Foundation::HWND> {
     use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
     match frame.window_handle().ok()?.as_raw() {
         RawWindowHandle::Win32(h) => Some(windows::Win32::Foundation::HWND(
@@ -690,6 +634,18 @@ impl eframe::App for EditorApp {
         if actions.save {
             self.start_save(&ctx);
         }
+        if actions.add_part {
+            self.add_part();
+        }
+        if actions.remove_part {
+            self.remove_part();
+        }
+        if actions.start_here {
+            self.start_here();
+        }
+        if actions.end_here {
+            self.end_here();
+        }
         if actions.cancel_save
             && let SaveState::Running(saving) = &self.save
         {
@@ -715,6 +671,35 @@ mod tests {
 
     fn parse(args: &[&str]) -> Open {
         parse_args(args.iter().map(ToString::to_string))
+    }
+
+    #[test]
+    fn the_latest_clip_is_one_the_editor_can_open() {
+        let dir = std::env::temp_dir().join(format!("rc-editor-latest-{}", std::process::id()));
+        let clips = dir.join("Clips").join("Game");
+        std::fs::create_dir_all(&clips).unwrap();
+        assert_eq!(latest_clip(&dir), None);
+        std::fs::write(clips.join("clip.mp4"), b"a").unwrap();
+        // Copies for X are newer, and are not what "Open latest" means.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        for copy in ["clip (x).mp4", "clip (x 1440p).mp4", "clip (x 720p 2).mp4"] {
+            std::fs::write(clips.join(copy), b"b").unwrap();
+        }
+        assert_eq!(latest_clip(&dir), Some(clips.join("clip.mp4")));
+        // A trimmed or a compressed copy is a clip like any other.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        std::fs::write(clips.join("clip (trimmed).mp4"), b"c").unwrap();
+        assert_eq!(latest_clip(&dir), Some(clips.join("clip (trimmed).mp4")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn only_a_file_with_few_key_frames_gets_a_note() {
+        let secs = std::time::Duration::from_secs_f32;
+        assert_eq!(sparse_keys_text(secs(1.0)), None);
+        assert_eq!(sparse_keys_text(secs(1.017)), None);
+        let text = sparse_keys_text(secs(5.0)).unwrap();
+        assert!(text.contains("every 5 seconds"), "{text}");
     }
 
     #[test]

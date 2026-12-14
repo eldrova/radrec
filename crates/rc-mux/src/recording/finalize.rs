@@ -12,7 +12,7 @@ use crate::Error;
 use crate::aac::{self, AacRates};
 use crate::av1::SequenceHeader;
 use crate::boxes::BoxBuf;
-use crate::mp4::{self, Edit, MoovKind, SampleEntry, TrackDesc, TrackIndex};
+use crate::mp4::{self, Created, Edit, MoovKind, SampleEntry, TrackDesc, TrackIndex};
 use crate::timing;
 
 /// The audio track of a finished recording.
@@ -81,7 +81,13 @@ pub(crate) fn final_moov(
         }
     }
     let mut bytes = BoxBuf::new();
-    mp4::write_moov(&mut bytes, video.timescale, &tracks, MoovKind::Regular)?;
+    mp4::write_moov(
+        &mut bytes,
+        video.timescale,
+        &tracks,
+        MoovKind::Regular,
+        Created::Now,
+    )?;
     Ok(FinalMoov {
         bytes,
         video_duration,

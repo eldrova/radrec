@@ -6,6 +6,8 @@
 //! - `--welcome`: the same process showing the first-start window instead (the background process
 //!   opens it once, when there is no settings file yet);
 //! - `--edit [<file> | --latest-clip]`: short-lived trim editor process (eframe/egui), any
+//!   number at once;
+//! - `--compress [<file> | --latest-clip]`: short-lived compressor process (eframe/egui), any
 //!   number at once.
 //!
 //! `--quit` asks a running background process to exit.
@@ -17,6 +19,7 @@
 
 mod autostart;
 mod background;
+mod compress;
 mod config;
 mod crash;
 mod editor;
@@ -58,6 +61,7 @@ enum Mode {
     Settings,
     Welcome,
     Edit,
+    Compress,
     Quit,
     #[cfg(feature = "diagnostics")]
     Headless,
@@ -71,6 +75,8 @@ fn parse_mode(args: impl IntoIterator<Item = String>) -> Mode {
             "--welcome" => mode = Mode::Welcome,
             // What follows `--edit` is the editor's (a file name could look like a switch).
             "--edit" => return Mode::Edit,
+            // Likewise for the compressor.
+            "--compress" => return Mode::Compress,
             "--quit" => mode = Mode::Quit,
             #[cfg(feature = "diagnostics")]
             "--headless" => mode = Mode::Headless,
@@ -92,6 +98,7 @@ fn main() -> anyhow::Result<()> {
         Mode::Settings => startup::settings(),
         Mode::Welcome => startup::welcome(),
         Mode::Edit => startup::editor(editor::parse_args(std::env::args().skip(1))),
+        Mode::Compress => startup::compressor(compress::parse_args(std::env::args().skip(1))),
         Mode::Quit => startup::quit(),
         #[cfg(feature = "diagnostics")]
         Mode::Headless => Ok(()), // returned above
@@ -100,7 +107,7 @@ fn main() -> anyhow::Result<()> {
         tracing::error!(error = format!("{e:#}"), ?mode, "fatal error");
         if matches!(
             mode,
-            Mode::Background | Mode::Settings | Mode::Welcome | Mode::Edit
+            Mode::Background | Mode::Settings | Mode::Welcome | Mode::Edit | Mode::Compress
         ) {
             startup::show_fatal_error(e);
         }
@@ -121,6 +128,7 @@ mod tests {
         assert_eq!(m(&["--quit"]), Mode::Quit);
         assert_eq!(m(&["--edit"]), Mode::Edit);
         assert_eq!(m(&["--edit", "--quit"]), Mode::Edit);
+        assert_eq!(m(&["--compress", "--quit"]), Mode::Compress);
         #[cfg(feature = "diagnostics")]
         assert_eq!(m(&["--headless", "--out", "x"]), Mode::Headless);
         // The build the user runs has no headless mode: the switch means nothing there.

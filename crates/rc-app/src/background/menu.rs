@@ -18,6 +18,8 @@ pub const EDIT_LAST_CLIP: usize = 6;
 pub const OPEN_EDITOR: usize = 7;
 pub const SCREENSHOT: usize = 8;
 pub const OPEN_SCREENSHOTS: usize = 9;
+pub const OPEN_COMPRESSOR: usize = 10;
+pub const COMPRESS_LAST_CLIP: usize = 11;
 
 /// The texts that depend on the current state.
 #[derive(Debug)]
@@ -85,6 +87,14 @@ fn fill_and_track(
             EDIT_LAST_CLIP,
             w!("Edit last clip on editor"),
         )?;
+        AppendMenuW(menu, MF_STRING, OPEN_COMPRESSOR, w!("Open compressor"))?;
+        AppendMenuW(
+            menu,
+            MF_STRING,
+            COMPRESS_LAST_CLIP,
+            w!("Compress last clip"),
+        )?;
+        AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null())?;
         AppendMenuW(menu, MF_STRING, OPEN_FOLDER, w!("Open videos folder"))?;
         AppendMenuW(
             menu,

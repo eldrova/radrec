@@ -34,7 +34,7 @@ impl Saving {
     pub fn start(
         source: &std::path::Path,
         target: PathBuf,
-        range: TrimRange,
+        ranges: Vec<TrimRange>,
         ctx: &egui::Context,
     ) -> anyhow::Result<Self> {
         let (source, ctx) = (source.to_owned(), ctx.clone());
@@ -45,7 +45,7 @@ impl Saving {
         std::thread::Builder::new()
             .name("rc-editor-save".into())
             .spawn(move || {
-                tracing::info!(src = %source.display(), dst = %dst.display(), ?range, "saving trimmed copy");
+                tracing::info!(src = %source.display(), dst = %dst.display(), ?ranges, "saving trimmed copy");
                 let mut shown = 0u32;
                 #[cfg(feature = "diagnostics")]
                 let slow = super::script::slow_save();
@@ -66,7 +66,7 @@ impl Saving {
                         Flow::Continue
                     }
                 };
-                let result = backend::trim_file(&source, &dst, range, &mut report);
+                let result = backend::trim_file(&source, &dst, &ranges, &mut report);
                 let outcome = match result {
                     Ok(summary) => {
                         tracing::info!(?summary, "trimmed copy saved");
@@ -120,7 +120,8 @@ impl Saving {
     }
 }
 
-fn thousandths(fraction: f32) -> u32 {
+/// A fraction done as thousandths, for an atomic the window reads.
+pub(crate) fn thousandths(fraction: f32) -> u32 {
     let clamped = if fraction.is_finite() {
         fraction.clamp(0.0, 1.0)
     } else {

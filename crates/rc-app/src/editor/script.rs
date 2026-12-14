@@ -7,10 +7,10 @@
 //! wait-ready              the file is open, its picture and thumbnails are shown
 //! wait-idle               nothing plays and no save runs
 //! sleep 500               milliseconds
-//! press grip-start        press the button on a target: grip-start, grip-end, strip:0.25
+//! press grip-start        press the button on a target: grip-start, grip-end, strip:0.25, picture
 //! move strip:0.40         move the pointer (the button stays as it is)
 //! release                 release the button where the pointer is
-//! key space               a key: space, left, right, home, end, escape, a letter, ctrl+s
+//! key space               a key: space, left, right, home, end, escape, delete, a letter, ctrl+s
 //! shot 1-initial          save <name>.png
 //! close                   close the window
 //! ```
@@ -33,6 +33,8 @@ enum Target {
     GripStart,
     GripEnd,
     Strip(f32),
+    /// The picture above the timeline: a place where a press hits nothing.
+    Picture,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -136,12 +138,12 @@ impl Script {
                 true
             }
             Step::Press(target) | Step::Move(target) => {
-                let Some(layout) = status.layout else {
-                    tracing::error!(?step, "test script: no timeline to point at");
+                let Some(pointer) = status.layout.and_then(|layout| point(layout, *target)) else {
+                    tracing::error!(?step, "test script: nothing there to point at");
                     self.steps.clear();
                     return;
                 };
-                self.pointer = point(layout, *target);
+                self.pointer = pointer;
                 events.push(Event::PointerMoved(self.pointer));
                 if matches!(step, Step::Press(_)) {
                     events.push(button(self.pointer, Button::Down));
@@ -203,13 +205,17 @@ fn button(pos: Pos2, state: Button) -> Event {
     }
 }
 
-fn point(layout: Layout, target: Target) -> Pos2 {
-    let y = layout.strip.center().y;
-    match target {
-        Target::GripStart => pos2(layout.start_x - 8.0, y),
-        Target::GripEnd => pos2(layout.end_x + 8.0, y),
-        Target::Strip(f) => pos2(egui::lerp(layout.strip.x_range(), f.clamp(0.0, 1.0)), y),
-    }
+/// Where `target` is in the window; `None` for a grip while no part is selected.
+fn point(layout: Layout, target: Target) -> Option<Pos2> {
+    let strip = layout.strip;
+    let y = strip.center().y;
+    Some(match target {
+        Target::GripStart => pos2(layout.grips?.0 - 8.0, y),
+        Target::GripEnd => pos2(layout.grips?.1 + 8.0, y),
+        Target::Strip(f) => pos2(egui::lerp(strip.x_range(), f.clamp(0.0, 1.0)), y),
+        // Well above the timeline and its buttons.
+        Target::Picture => pos2(strip.center().x, strip.top() - 260.0),
+    })
 }
 
 fn parse(line: &str) -> anyhow::Result<Step> {
@@ -219,6 +225,7 @@ fn parse(line: &str) -> anyhow::Result<Step> {
         Ok(match arg {
             "grip-start" => Target::GripStart,
             "grip-end" => Target::GripEnd,
+            "picture" => Target::Picture,
             _ => match arg.strip_prefix("strip:") {
                 Some(f) => Target::Strip(f.parse()?),
                 None => bail!("unknown target {arg:?}"),
@@ -244,6 +251,7 @@ fn parse(line: &str) -> anyhow::Result<Step> {
                 "home" => Key::Home,
                 "end" => Key::End,
                 "escape" => Key::Escape,
+                "delete" => Key::Delete,
                 letter => Key::from_name(&letter.to_uppercase())
                     .with_context(|| format!("unknown key {arg:?}"))?,
             };

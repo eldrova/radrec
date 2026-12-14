@@ -11,8 +11,11 @@
 //!   cut, full disk) into a regular MP4, and [`inspect_recording`] tells such
 //!   a file from a finished one. [`sweep_partial_clips`] deals with clips a
 //!   killed process left half written.
-//! * [`read_index`] / [`trim_file`]: cut the start and the end off a finished
-//!   clip or recording without re-encoding, into a new fast-start file.
+//! * [`read_index`] / [`trim_file`]: copy one part of a finished clip or
+//!   recording, or several parts joined, into a new fast-start file without
+//!   re-encoding.
+//! * [`VideoReplacement`]: write a finished file again with a new encode of
+//!   its video and its audio track untouched.
 //!
 //! # Tracks
 //!
@@ -58,6 +61,7 @@ mod av1;
 mod boxes;
 mod clip;
 mod edit;
+mod h264;
 mod mp4;
 mod recording;
 mod recovery;
@@ -70,7 +74,10 @@ use std::time::Duration;
 use rc_core::{Track, VideoCodec, VideoTrackConfig};
 
 pub use clip::{ClipAudio, ClipSummary, clip_part_path, write_clip, write_clip_file};
-pub use edit::{Flow, FrameInfo, MediaIndex, TrimRange, TrimSummary, read_index, trim_file};
+pub use edit::{
+    Flow, FrameInfo, H264Video, MediaIndex, ReplaceSummary, TrimRange, TrimSummary,
+    VideoReplacement, read_index, trim_file,
+};
 pub use recording::{
     FinishOptions, MAX_GAP, RecordingEnd, RecordingOptions, RecordingState, RecordingStats,
     RecordingSummary, RecordingWriter,
@@ -87,6 +94,8 @@ pub enum Error {
     Io(#[from] std::io::Error),
     #[error("invalid AV1 data: {0}")]
     Av1(&'static str),
+    #[error("invalid H.264 data: {0}")]
+    H264(&'static str),
     #[error("invalid AAC configuration: {0}")]
     Aac(&'static str),
     #[error("invalid track configuration: {0}")]
@@ -162,6 +171,10 @@ pub enum Error {
     /// [`trim_file`]: the progress callback asked to stop.
     #[error("cancelled")]
     Cancelled,
+    /// [`VideoReplacement`]: the new video does not have one temporal unit
+    /// for every frame of the source.
+    #[error("the new video has {got} frames, the source has {expected}")]
+    FrameCount { expected: usize, got: usize },
 }
 
 /// Validates the video config and parses its sequence header.

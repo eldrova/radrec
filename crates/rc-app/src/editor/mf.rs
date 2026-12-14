@@ -44,11 +44,11 @@ pub const AUDIO_CHANNELS: u16 = 2;
 /// preview yields to the game and to the recorder's encoder.
 const GPU_PRIORITY: i32 = -7;
 
-fn stream(constant: MF_SOURCE_READER_CONSTANTS) -> u32 {
+pub(crate) fn stream(constant: MF_SOURCE_READER_CONSTANTS) -> u32 {
     u32::from_ne_bytes(constant.0.to_ne_bytes())
 }
 
-fn to_duration(hns: i64) -> Duration {
+pub(crate) fn to_duration(hns: i64) -> Duration {
     Duration::from_nanos(u64::try_from(hns).unwrap_or(0).saturating_mul(100))
 }
 
@@ -145,7 +145,10 @@ impl Gpu {
     }
 }
 
-fn open(path: &Path, attributes: Option<&IMFAttributes>) -> anyhow::Result<IMFSourceReader> {
+pub(crate) fn open(
+    path: &Path,
+    attributes: Option<&IMFAttributes>,
+) -> anyhow::Result<IMFSourceReader> {
     let url = HSTRING::from(path.as_os_str());
     // SAFETY: `url` is a NUL-terminated wide string that outlives the call.
     unsafe { MFCreateSourceReaderFromURL(&url, attributes) }.context("opening the file")
@@ -158,7 +161,7 @@ fn seek(reader: &IMFSourceReader, t: Duration) -> anyhow::Result<()> {
 }
 
 /// One sample of a stream: its time and the sample, or the end of the stream.
-fn read(
+pub(crate) fn read(
     reader: &IMFSourceReader,
     index: u32,
 ) -> anyhow::Result<Option<(Duration, IMFSample, bool)>> {

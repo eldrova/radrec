@@ -10,6 +10,7 @@ use super::estimate;
 use super::keys::{self, HotkeyField};
 use super::programs::running_programs;
 use super::theme::{self, Icon, Press, Tone};
+use super::volume;
 use super::{COUNTDOWN, GameList, START_RECORDING, SettingsApp, win};
 use crate::config::{
     self, Quality, REMINDER_PRESETS, REPLAY_MAX_SECONDS, REPLAY_MEMORY_PRESETS, REPLAY_MIN_SECONDS,
@@ -387,26 +388,9 @@ impl SettingsApp {
                         if test.clicked() {
                             sound::play(Cue::ClipSaved, *volume);
                         }
-                        ui.spacing_mut().slider_width = 140.0;
-                        let before = *volume;
-                        let slider = ui.add(
-                            egui::Slider::new(volume, 0..=config::MAX_FEEDBACK_VOLUME)
-                                .suffix(" %")
-                                .trailing_fill(true),
-                        );
-                        if slider.drag_started() || (slider.changed() && !slider.dragged()) {
-                            *volume_before_drag = before;
-                        }
-                        // Zero means no sound: switch the notifications off instead, and keep
-                        // the last audible volume for when they are switched on again.
-                        if *volume == 0 {
-                            *volume = if *volume_before_drag > 0 {
-                                *volume_before_drag
-                            } else {
-                                config::DEFAULT_FEEDBACK_VOLUME
-                            };
-                            turned_off = true;
-                        }
+                        // Zero means no sound: the notifications are switched off instead,
+                        // once the slider is let go there.
+                        turned_off = volume::slider(ui, volume, volume_before_drag).inner;
                     });
                 },
             );
@@ -582,6 +566,18 @@ impl SettingsApp {
                         self.status =
                             Some((format!("The editor could not be opened: {e}"), Tone::Bad));
                     }
+                    if theme::button(ui, "Open compressor", Press::Allowed)
+                        .on_hover_text(
+                            "Make clips and recordings much smaller with almost no visible loss.",
+                        )
+                        .clicked()
+                        && let Err(e) = win::open_compressor()
+                    {
+                        self.status = Some((
+                            format!("The compressor could not be opened: {e}"),
+                            Tone::Bad,
+                        ));
+                    }
                     if let Some((text, tone)) = self
                         .status
                         .as_ref()
@@ -589,9 +585,14 @@ impl SettingsApp {
                     {
                         theme::status(ui, text, *tone);
                     } else if changed {
-                        ui.label(theme::muted("Unsaved changes"));
+                        ui.add(egui::Label::new(theme::muted("Unsaved changes")).wrap());
                     } else if can_save {
-                        ui.label(theme::muted("Save writes the corrected settings file."));
+                        ui.add(
+                            egui::Label::new(theme::muted(
+                                "Save writes the corrected settings file.",
+                            ))
+                            .wrap(),
+                        );
                     }
                 });
             });

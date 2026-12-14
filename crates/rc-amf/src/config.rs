@@ -347,7 +347,7 @@ impl CaqStrength {
 
 /// `AMF_VIDEO_CONVERTER_COLOR_PROFILE_ENUM` for a matrix and range, where AMF
 /// has one. The profile is how AMF names "matrix plus range" as one value.
-fn color_profile(color: ColorInfo) -> Option<i64> {
+pub(crate) fn color_profile(color: ColorInfo) -> Option<i64> {
     match (color.matrix, color.range) {
         (5 | 6, ColorRange::Limited) => Some(0),
         (1, ColorRange::Limited) => Some(1),

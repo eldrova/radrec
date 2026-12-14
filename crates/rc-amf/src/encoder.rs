@@ -1,6 +1,6 @@
 //! The AV1 encoder: textures in, `rc_core::Packet`s out.
 
-mod drain;
+pub(crate) mod drain;
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -13,7 +13,7 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12;
 
-use crate::config::{Av1EncoderConfig, Required};
+use crate::config::{Av1EncoderConfig, Required, Setting};
 use crate::error::{AmfResult, Error};
 use crate::ffi::objects::{
     DeviceProtection, create_nv12_texture, device_removed_reason, protect_device, texture_desc,
@@ -28,18 +28,18 @@ use crate::runtime::AmfRuntime;
 
 /// Most packets [`Av1Encoder::submit`] will park while making room in the
 /// encoder before it reports that the caller is not polling.
-const MAX_PENDING_PACKETS: usize = 256;
+pub(crate) const MAX_PENDING_PACKETS: usize = 256;
 
 /// How long [`Av1Encoder::finish`] waits without receiving a packet before
 /// it declares the encoder stalled.
-const FINISH_STALL_TIMEOUT: Duration = Duration::from_secs(3);
+pub(crate) const FINISH_STALL_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// How long the encoder may refuse input while producing no output before
 /// [`Av1Encoder::submit`] reports it as stalled instead of overloaded.
-const STALL_TIMEOUT: Duration = Duration::from_secs(3);
+pub(crate) const STALL_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Pause between attempts while the encoder has nothing to give or take.
-const RETRY_INTERVAL: Duration = Duration::from_millis(1);
+pub(crate) const RETRY_INTERVAL: Duration = Duration::from_millis(1);
 
 /// What kind of frame to encode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,21 +75,44 @@ pub struct EncoderStats {
     pub sequence_header_mismatches: u64,
 }
 
-/// The AMF objects of one encoding session. Both are `Some` from creation
-/// until [`Session::close`].
-struct Session {
-    component: Option<AmfPtr<ComponentVtbl>>,
-    context: Option<AmfPtr<ContextVtbl>>,
+/// The AMF objects of one encoding session, AV1 or H.264. Both are `Some`
+/// from creation until [`Session::close`].
+/// Sets `settings` on a new encoder component. Returns the names of the optional ones this
+/// runtime refused; a refused required one fails.
+pub(crate) fn apply_settings(
+    component: &AmfPtr<ComponentVtbl>,
+    settings: Vec<Setting>,
+) -> Result<Vec<&'static str>, Error> {
+    let mut ignored = Vec::new();
+    for setting in settings {
+        match (
+            component.set_property(setting.prop, &setting.value),
+            setting.required,
+        ) {
+            (Ok(()), _) => {}
+            (Err(error), Required::Yes) => return Err(error),
+            (Err(error), Required::No) => {
+                tracing::debug!(%error, "optional encoder setting ignored");
+                ignored.push(setting.prop.name);
+            }
+        }
+    }
+    Ok(ignored)
+}
+
+pub(crate) struct Session {
+    pub(crate) component: Option<AmfPtr<ComponentVtbl>>,
+    pub(crate) context: Option<AmfPtr<ContextVtbl>>,
 }
 
 impl Session {
-    fn component(&self) -> Result<&AmfPtr<ComponentVtbl>, Error> {
+    pub(crate) fn component(&self) -> Result<&AmfPtr<ComponentVtbl>, Error> {
         self.component
             .as_ref()
             .ok_or(Error::Finished("the encoder component"))
     }
 
-    fn context(&self) -> Result<&AmfPtr<ContextVtbl>, Error> {
+    pub(crate) fn context(&self) -> Result<&AmfPtr<ContextVtbl>, Error> {
         self.context
             .as_ref()
             .ok_or(Error::Finished("the encoder context"))
@@ -99,7 +122,7 @@ impl Session {
     /// terminate and release the component, then terminate and release the
     /// context. AMF destroys the input surfaces it still holds somewhere in
     /// here. Does nothing the second time.
-    fn close(&mut self) {
+    pub(crate) fn close(&mut self) {
         if let Some(component) = self.component.take() {
             // Flush discards frames still queued, so Terminate does not have
             // to encode them first.
@@ -269,20 +292,7 @@ impl Av1Encoder {
         let component = runtime.create_av1_encoder(session.context()?)?;
         let component = session.component.insert(component);
 
-        let mut ignored_settings = Vec::new();
-        for setting in config.settings() {
-            match (
-                component.set_property(setting.prop, &setting.value),
-                setting.required,
-            ) {
-                (Ok(()), _) => {}
-                (Err(error), Required::Yes) => return Err(error),
-                (Err(error), Required::No) => {
-                    tracing::debug!(%error, "optional encoder setting ignored");
-                    ignored_settings.push(setting.prop.name);
-                }
-            }
-        }
+        let ignored_settings = apply_settings(component, config.settings())?;
 
         let dimension = |value: u32| {
             i32::try_from(value).map_err(|_| Error::InvalidConfig("dimension out of range"))

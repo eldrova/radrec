@@ -577,3 +577,29 @@ pub fn banner(ui: &mut egui::Ui, tone: Tone, title: &str, lines: &[String]) {
             }
         });
 }
+
+/// While files are dragged over the window (the editor's or the compressor's).
+pub fn drop_overlay(ctx: &egui::Context) {
+    if ctx.input(|i| i.raw.hovered_files.is_empty()) {
+        return;
+    }
+    let rect = ctx.content_rect();
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Foreground,
+        egui::Id::unique("rc-drop"),
+    ));
+    painter.rect_filled(rect, 0.0, Color32::from_black_alpha(200));
+    painter.rect_stroke(
+        rect.shrink(12.0),
+        CornerRadius::same(12),
+        Stroke::new(2.0, CRIMSON_BRIGHT),
+        egui::StrokeKind::Inside,
+    );
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        "Drop an .mp4 file to open it",
+        semibold(TEXT_HEADER),
+        TEXT,
+    );
+}

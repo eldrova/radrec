@@ -201,6 +201,37 @@ impl AmfRuntime {
         context: &AmfPtr<ContextVtbl>,
     ) -> Result<AmfPtr<ComponentVtbl>, Error> {
         const CALL: &str = "AMFFactory::CreateComponent(AMFVideoEncoderHW_AV1)";
+        self.create_component(context, props::ENCODER_AV1_ID, CALL)
+    }
+
+    /// Creates AMF's video converter (the scaler) on `context`. It is not
+    /// initialised yet.
+    pub(crate) fn create_video_converter(
+        &self,
+        context: &AmfPtr<ContextVtbl>,
+    ) -> Result<AmfPtr<ComponentVtbl>, Error> {
+        const CALL: &str = "AMFFactory::CreateComponent(AMFVideoConverter)";
+        self.create_component(context, props::VIDEO_CONVERTER_ID, CALL)
+    }
+
+    /// Creates the hardware H.264 encoder component on `context`. It is not
+    /// initialised yet.
+    pub(crate) fn create_h264_encoder(
+        &self,
+        context: &AmfPtr<ContextVtbl>,
+    ) -> Result<AmfPtr<ComponentVtbl>, Error> {
+        const CALL: &str = "AMFFactory::CreateComponent(AMFVideoEncoderVCE_AVC)";
+        self.create_component(context, props::ENCODER_H264_ID, CALL)
+    }
+
+    /// `AMFFactory::CreateComponent` for the component named `id`, which
+    /// must be a NUL-terminated literal. `call` names it in errors.
+    fn create_component(
+        &self,
+        context: &AmfPtr<ContextVtbl>,
+        id: windows::core::PCWSTR,
+        call: &'static str,
+    ) -> Result<AmfPtr<ComponentVtbl>, Error> {
         let _guard = FACTORY_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         let mut component = ptr::null_mut();
         // SAFETY: the factory and `context` are valid, the id is a
@@ -209,14 +240,14 @@ impl AmfRuntime {
             (self.factory_vtbl().create_component)(
                 self.factory.as_ptr(),
                 context.as_raw(),
-                props::ENCODER_AV1_ID,
+                id,
                 &mut component,
             )
         };
-        check(CALL, result)?;
+        check(call, result)?;
         // SAFETY: on AMF_OK `component` is an `AMFComponent*` with one
         // reference owned by the caller.
-        unsafe { AmfPtr::from_raw(component) }.ok_or(Error::amf(CALL, sys::AMF_NO_INTERFACE))
+        unsafe { AmfPtr::from_raw(component) }.ok_or(Error::amf(call, sys::AMF_NO_INTERFACE))
     }
 
     /// Routes AMF's own diagnostics to the console at `level`, or turns the

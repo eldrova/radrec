@@ -291,8 +291,10 @@ impl App {
             menu::SAVE_CLIP => Self::perform(Action::SaveClip),
             menu::TOGGLE_RECORDING => Self::perform(Action::ToggleRecording),
             menu::SCREENSHOT => Self::perform(Action::Screenshot),
-            menu::OPEN_EDITOR => self.open_editor(EditorStart::Empty),
-            menu::EDIT_LAST_CLIP => self.open_editor(EditorStart::LatestClip),
+            menu::OPEN_EDITOR => self.open_tool(Tool::Editor, ToolStart::Empty),
+            menu::EDIT_LAST_CLIP => self.open_tool(Tool::Editor, ToolStart::LatestClip),
+            menu::OPEN_COMPRESSOR => self.open_tool(Tool::Compressor, ToolStart::Empty),
+            menu::COMPRESS_LAST_CLIP => self.open_tool(Tool::Compressor, ToolStart::LatestClip),
             menu::OPEN_FOLDER => self.open_folder(self.config.output_folder.clone()),
             menu::OPEN_SCREENSHOTS => self.open_folder(self.config.screenshots_folder.clone()),
             menu::SETTINGS => self.open_settings(),
@@ -443,22 +445,22 @@ impl App {
         }
     }
 
-    /// Starts an editor process, empty or on the newest clip. It finds the clip itself (the
-    /// folder walk stays off this thread), runs on its own and is not tracked: several may be
-    /// open, and quitting the recorder leaves them open.
-    fn open_editor(&mut self, start: EditorStart) {
+    /// Starts an editor or compressor process, empty or on the newest clip. It finds the clip
+    /// itself (the folder walk stays off this thread), runs on its own and is not tracked:
+    /// several may be open, and quitting the recorder leaves them open.
+    fn open_tool(&mut self, tool: Tool, start: ToolStart) {
         // SAFETY: AllowSetForegroundWindow takes only a process id (here "any"); it passes our
         // foreground right, if we have it, to the process started below.
         let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
         match std::process::Command::new(&self.exe)
+            .arg(tool.mode())
             .args(start.args())
             .spawn()
         {
-            Ok(child) => tracing::info!(pid = child.id(), "editor process started"),
+            Ok(child) => tracing::info!(pid = child.id(), ?tool, "tool process started"),
             Err(e) => {
-                tracing::error!(error = %e, "cannot start editor process");
-                self.tray
-                    .notify(paths::PRODUCT_NAME, "The editor could not be opened.");
+                tracing::error!(error = %e, ?tool, "cannot start tool process");
+                self.tray.notify(paths::PRODUCT_NAME, tool.failure());
             }
         }
     }
@@ -491,20 +493,44 @@ fn hiword_signed(v: usize) -> i16 {
     loword_signed(v >> 16)
 }
 
-/// What a new editor window opens with.
+/// A window of its own process that works on a finished file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EditorStart {
-    /// No file: the editor shows its Open button.
+enum Tool {
+    Editor,
+    Compressor,
+}
+
+impl Tool {
+    /// The command-line mode that starts it.
+    fn mode(self) -> &'static str {
+        match self {
+            Self::Editor => "--edit",
+            Self::Compressor => "--compress",
+        }
+    }
+
+    fn failure(self) -> &'static str {
+        match self {
+            Self::Editor => "The editor could not be opened.",
+            Self::Compressor => "The compressor could not be opened.",
+        }
+    }
+}
+
+/// What a new editor or compressor window opens with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolStart {
+    /// No file: the window shows its Open button.
     Empty,
     /// The newest clip in the output folder.
     LatestClip,
 }
 
-impl EditorStart {
+impl ToolStart {
     fn args(self) -> &'static [&'static str] {
         match self {
-            Self::Empty => &["--edit"],
-            Self::LatestClip => &["--edit", "--latest-clip"],
+            Self::Empty => &[],
+            Self::LatestClip => &["--latest-clip"],
         }
     }
 }

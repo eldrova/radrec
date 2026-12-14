@@ -1,6 +1,8 @@
-//! Ending a stream: the loop behind [`Av1Encoder::finish`].
+//! Ending a stream: the loop behind [`Av1Encoder::finish`] and
+//! [`H264Encoder::finish`].
 //!
 //! [`Av1Encoder::finish`]: super::Av1Encoder::finish
+//! [`H264Encoder::finish`]: crate::H264Encoder::finish
 
 use std::collections::VecDeque;
 use std::thread;
@@ -14,7 +16,7 @@ use crate::ffi::sys::{self, RawResult};
 
 /// What the end-of-stream loop needs from an encoder. It is a trait so that
 /// the loop can be run against a scripted encoder in the unit tests.
-pub(super) trait Drain {
+pub(crate) trait Drain {
     /// `AMFComponent::Drain`: tells the encoder no more input is coming.
     fn request_drain(&mut self) -> Result<RawResult, Error>;
 
@@ -37,7 +39,7 @@ pub(super) trait Drain {
 ///
 /// Fails with [`Error::DrainTimeout`] when the encoder gives nothing for
 /// `stall_timeout` before it is drained.
-pub(super) fn finish<E: Drain>(
+pub(crate) fn finish<E: Drain>(
     encoder: &mut E,
     stall_timeout: Duration,
 ) -> Result<Vec<Packet>, Error> {

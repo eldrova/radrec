@@ -67,6 +67,9 @@ pub(super) struct Source {
     /// Its timescale is also the movie timescale.
     pub video: SourceTrack,
     pub audio: Option<SourceAudio>,
+    /// When the file was made, as its movie header says: seconds since
+    /// 1904-01-01.
+    pub created: u64,
 }
 
 /// Where the sample data may be.
@@ -158,10 +161,16 @@ fn parse_moov(file: File, file_size: u64, moov: &[u8], media: MediaData) -> Resu
     if child(moov, b"mvex").is_some() {
         return Err(Error::Unfinished);
     }
-    let movie_timescale = child(moov, b"mvhd")
-        .and_then(media_timescale)
+    let mvhd = child(moov, b"mvhd").ok_or(Error::Damaged("no movie header"))?;
+    let movie_timescale = media_timescale(mvhd)
         .filter(|t| *t > 0)
         .ok_or(Error::Damaged("no movie header"))?;
+    // The field in front of the timescale, in either layout of the header.
+    let created = match mvhd.first() {
+        Some(0) => be32(mvhd, 4).map(u64::from),
+        _ => be64(mvhd, 4),
+    }
+    .ok_or(Error::Damaged("no movie header"))?;
 
     let mut video = None;
     let mut audio = None;
@@ -221,6 +230,7 @@ fn parse_moov(file: File, file_size: u64, moov: &[u8], media: MediaData) -> Resu
         height: format.height,
         video: video.track,
         audio,
+        created,
     })
 }
 

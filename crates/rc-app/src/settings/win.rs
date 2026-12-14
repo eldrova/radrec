@@ -35,12 +35,21 @@ pub fn own_window() -> Option<HWND> {
 /// Starts an empty RadREC Editor in its own process (it shows its Open button). The editor
 /// runs on its own: closing the settings window leaves it open.
 pub fn open_editor() -> anyhow::Result<()> {
+    open_tool("--edit")
+}
+
+/// Starts an empty RadREC Compressor in its own process, like [`open_editor`].
+pub fn open_compressor() -> anyhow::Result<()> {
+    open_tool("--compress")
+}
+
+fn open_tool(mode: &str) -> anyhow::Result<()> {
     let exe = std::env::current_exe()?;
     // SAFETY: AllowSetForegroundWindow takes only a process id (here "any", u32::MAX); it passes
-    // our foreground right to the editor started below so its window comes to the front.
+    // our foreground right to the process started below so its window comes to the front.
     let _ = unsafe { AllowSetForegroundWindow(u32::MAX) };
-    let child = std::process::Command::new(exe).arg("--edit").spawn()?;
-    tracing::info!(pid = child.id(), "editor process started from settings");
+    let child = std::process::Command::new(exe).arg(mode).spawn()?;
+    tracing::info!(pid = child.id(), mode, "tool process started from settings");
     Ok(())
 }
 

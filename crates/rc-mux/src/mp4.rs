@@ -2,7 +2,7 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rc_core::{AudioTrackConfig, ColorRange, SyncPoint, Track, VideoTrackConfig};
+use rc_core::{AudioTrackConfig, ColorInfo, ColorRange, SyncPoint, Track, VideoTrackConfig};
 
 use crate::Error;
 use crate::aac::{self, AacRates};
@@ -121,6 +121,8 @@ fn usize_of(v: u32) -> usize {
 
 /// `ftyp` compatible brands of a clip (`ftyp`, `moov`, `mdat`).
 pub(crate) const CLIP_BRANDS: [&[u8; 4]; 4] = [b"isom", b"iso2", b"av01", b"mp41"];
+/// `ftyp` compatible brands of an H.264 copy (`ftyp`, `moov`, `mdat`).
+pub(crate) const AVC_BRANDS: [&[u8; 4]; 4] = [b"isom", b"iso2", b"avc1", b"mp41"];
 /// `ftyp` compatible brands of a recording (fragments while recording).
 pub(crate) const RECORDING_BRANDS: [&[u8; 4]; 5] = [b"isom", b"iso6", b"iso2", b"av01", b"mp41"];
 
@@ -151,6 +153,14 @@ pub(crate) enum SampleEntry<'a> {
         asc: &'a [u8],
         rates: AacRates,
     },
+    /// H.264 with its parameter sets in the `avcC` record (`avc1`).
+    Avc {
+        width: u32,
+        height: u32,
+        color: ColorInfo,
+        /// Body of the `avcC` box.
+        avcc: &'a [u8],
+    },
     /// The sample description of another file, copied byte for byte.
     Copied {
         track: Track,
@@ -164,7 +174,7 @@ pub(crate) enum SampleEntry<'a> {
 impl SampleEntry<'_> {
     fn track(&self) -> Track {
         match self {
-            Self::Av1 { .. } => Track::Video,
+            Self::Av1 { .. } | Self::Avc { .. } => Track::Video,
             Self::Aac { .. } => Track::Audio,
             Self::Copied { track, .. } => *track,
         }
@@ -207,13 +217,45 @@ fn mp4_time() -> u64 {
 
 const UNITY_MATRIX: [u32; 9] = [0x0001_0000, 0, 0, 0, 0x0001_0000, 0, 0, 0, 0x4000_0000];
 
+/// The creation time of a movie and of its tracks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Created {
+    /// A new clip or recording: now.
+    Now,
+    /// A copy made from a file keeps the time that file was made, in seconds
+    /// since 1904-01-01, so the copy still says when it was recorded.
+    At(u64),
+}
+
+/// What the three headers of a movie say about when it was made and written.
+#[derive(Debug, Clone, Copy)]
+struct Times {
+    created: u64,
+    modified: u64,
+}
+
+impl Times {
+    /// Whether the 64-bit layout of a header is needed.
+    fn wide(self) -> bool {
+        self.created.max(self.modified) > u64::from(u32::MAX)
+    }
+}
+
 pub(crate) fn write_moov(
     b: &mut BoxBuf,
     movie_timescale: u32,
     tracks: &[TrackDesc<'_>],
     kind: MoovKind,
+    created: Created,
 ) -> Result<(), Error> {
-    let now = mp4_time();
+    let modified = mp4_time();
+    let now = Times {
+        created: match created {
+            Created::Now => modified,
+            Created::At(time) => time,
+        },
+        modified,
+    };
     let movie_duration = tracks
         .iter()
         .map(|t| timing::presentation_duration(&t.edits))
@@ -221,7 +263,7 @@ pub(crate) fn write_moov(
         .unwrap_or(0);
     b.begin(b"moov");
 
-    let v1 = movie_duration > u64::from(u32::MAX) || now > u64::from(u32::MAX);
+    let v1 = movie_duration > u64::from(u32::MAX) || now.wide();
     b.begin_full(b"mvhd", u8::from(v1), 0);
     write_times(b, u8::from(v1), now, movie_timescale, movie_duration)?;
     b.u32(0x0001_0000); // rate 1.0
@@ -259,42 +301,40 @@ pub(crate) fn write_moov(
 fn write_times(
     b: &mut BoxBuf,
     version: u8,
-    now: u64,
+    now: Times,
     timescale: u32,
     duration: u64,
 ) -> Result<(), Error> {
     if version == 1 {
-        b.u64(now);
-        b.u64(now);
+        b.u64(now.created);
+        b.u64(now.modified);
         b.u32(timescale);
         b.u64(duration);
     } else {
-        let now32 = u32::try_from(now).map_err(|_| Error::Overflow("time"))?;
-        b.u32(now32);
-        b.u32(now32);
+        b.u32(u32::try_from(now.created).map_err(|_| Error::Overflow("time"))?);
+        b.u32(u32::try_from(now.modified).map_err(|_| Error::Overflow("time"))?);
         b.u32(timescale);
         b.u32(u32::try_from(duration).map_err(|_| Error::Overflow("duration"))?);
     }
     Ok(())
 }
 
-fn write_trak(b: &mut BoxBuf, t: &TrackDesc<'_>, now: u64, kind: MoovKind) -> Result<(), Error> {
+fn write_trak(b: &mut BoxBuf, t: &TrackDesc<'_>, now: Times, kind: MoovKind) -> Result<(), Error> {
     let is_video = t.entry.track() == Track::Video;
     let duration = timing::presentation_duration(&t.edits);
     b.begin(b"trak");
 
-    let v1 = duration > u64::from(u32::MAX) || now > u64::from(u32::MAX);
+    let v1 = duration > u64::from(u32::MAX) || now.wide();
     b.begin_full(b"tkhd", u8::from(v1), 0x3); // enabled, in movie
     if v1 {
-        b.u64(now);
-        b.u64(now);
+        b.u64(now.created);
+        b.u64(now.modified);
         b.u32(t.track_id);
         b.u32(0);
         b.u64(duration);
     } else {
-        let now32 = u32::try_from(now).map_err(|_| Error::Overflow("time"))?;
-        b.u32(now32);
-        b.u32(now32);
+        b.u32(u32::try_from(now.created).map_err(|_| Error::Overflow("time"))?);
+        b.u32(u32::try_from(now.modified).map_err(|_| Error::Overflow("time"))?);
         b.u32(t.track_id);
         b.u32(0);
         b.u32(u32::try_from(duration).map_err(|_| Error::Overflow("duration"))?);
@@ -311,6 +351,10 @@ fn write_trak(b: &mut BoxBuf, t: &TrackDesc<'_>, now: u64, kind: MoovKind) -> Re
         SampleEntry::Av1 { config, .. } => {
             b.u32(fixed_16_16(config.width)?);
             b.u32(fixed_16_16(config.height)?);
+        }
+        SampleEntry::Avc { width, height, .. } => {
+            b.u32(fixed_16_16(*width)?);
+            b.u32(fixed_16_16(*height)?);
         }
         SampleEntry::Aac { .. } => {
             b.u32(0);
@@ -349,7 +393,7 @@ fn write_trak(b: &mut BoxBuf, t: &TrackDesc<'_>, now: u64, kind: MoovKind) -> Re
 
     b.begin(b"mdia");
     let media_duration = t.index.total_duration;
-    let v1 = media_duration > u64::from(u32::MAX) || now > u64::from(u32::MAX);
+    let v1 = media_duration > u64::from(u32::MAX) || now.wide();
     b.begin_full(b"mdhd", u8::from(v1), 0);
     write_times(b, u8::from(v1), now, t.timescale, media_duration)?;
     b.u16(0x55C4); // language "und"
@@ -442,6 +486,50 @@ fn write_stsd(b: &mut BoxBuf, entry: &SampleEntry<'_>) -> Result<(), Error> {
             b.u16(u16::from(config.color.transfer));
             b.u16(u16::from(config.color.matrix));
             b.u8(match config.color.range {
+                ColorRange::Full => 0x80,
+                ColorRange::Limited => 0,
+            });
+            b.end()?;
+
+            b.begin(b"pasp");
+            b.u32(1);
+            b.u32(1);
+            b.end()?;
+            b.end()?;
+        }
+        SampleEntry::Avc {
+            width,
+            height,
+            color,
+            avcc,
+        } => {
+            b.begin(b"avc1");
+            b.zeros(6);
+            b.u16(1); // data reference index
+            b.zeros(16);
+            b.u16(u16::try_from(*width).map_err(|_| Error::Overflow("width"))?);
+            b.u16(u16::try_from(*height).map_err(|_| Error::Overflow("height"))?);
+            b.u32(0x0048_0000); // 72 dpi
+            b.u32(0x0048_0000);
+            b.u32(0);
+            b.u16(1); // frame count
+            // Compressor name: a 32-byte, length-prefixed field.
+            b.u8(10);
+            b.bytes(b"AVC Coding");
+            b.zeros(21);
+            b.u16(0x0018); // depth
+            b.u16(0xFFFF); // pre_defined = -1
+
+            b.begin(b"avcC");
+            b.bytes(avcc);
+            b.end()?;
+
+            b.begin(b"colr");
+            b.bytes(b"nclx");
+            b.u16(u16::from(color.primaries));
+            b.u16(u16::from(color.transfer));
+            b.u16(u16::from(color.matrix));
+            b.u8(match color.range {
                 ColorRange::Full => 0x80,
                 ColorRange::Limited => 0,
             });

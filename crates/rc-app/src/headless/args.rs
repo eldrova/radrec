@@ -77,7 +77,6 @@ pub(super) fn parse_quality(text: &str) -> anyhow::Result<Quality> {
         "high" => Quality::High,
         "ultra" => Quality::Ultra,
         "extreme" => Quality::Extreme,
-        "raw" => Quality::Raw,
         _ => bail!("unknown quality: {text}"),
     })
 }

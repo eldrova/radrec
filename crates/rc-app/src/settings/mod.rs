@@ -8,6 +8,7 @@ mod keys;
 mod programs;
 mod sections;
 pub mod theme;
+mod volume;
 pub mod welcome;
 mod win;
 
@@ -69,8 +70,8 @@ pub fn run() -> anyhow::Result<()> {
 
     let viewport = egui::ViewportBuilder::default()
         .with_title(ipc::SETTINGS_TITLE)
-        .with_inner_size([540.0, 760.0])
-        .with_min_inner_size([480.0, 460.0])
+        .with_inner_size([620.0, 760.0])
+        .with_min_inner_size([560.0, 460.0])
         .with_maximize_button(false);
     let options = native_options(viewport, "RC_SETTINGS_AT");
     let app = SettingsApp::new(config_path, outcome);
