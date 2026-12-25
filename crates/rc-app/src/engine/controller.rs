@@ -433,19 +433,30 @@ impl<'a> Controller<'a> {
             );
         }
         let submitted = match self.router.snapshot(clip.replay_length, clip.cut) {
-            Ok(snapshot) => self.host.clips.submit(ClipJob {
-                snapshot,
-                dir: clip.dir,
-                stem: clip.stem,
-                waited,
-            }),
+            Ok(snapshot) => {
+                let duration = snapshot.clip.video_duration(snapshot.video.timescale);
+                self.host
+                    .clips
+                    .submit(ClipJob {
+                        snapshot,
+                        dir: clip.dir,
+                        stem: clip.stem,
+                        waited,
+                    })
+                    .map(|()| duration)
+            }
             Err(error) => {
                 tracing::error!(%error, "clip: nothing to save");
                 Err(ClipError::NothingBuffered)
             }
         };
         match submitted {
-            Ok(()) => self.host.jobs += 1,
+            Ok(duration) => {
+                self.host.jobs += 1;
+                self.host
+                    .events
+                    .send(EngineEvent::ClipCaptured { duration });
+            }
             Err(error) => {
                 tracing::error!(%error, "clip could not be saved");
                 self.host.operation_error(error.user_message());

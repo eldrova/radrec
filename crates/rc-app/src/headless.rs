@@ -288,17 +288,21 @@ fn print_events(events: &Receiver<EngineEvent>, lines: &Lines, feedback: Feedbac
                 audio = state.audio;
                 recording = state.recording;
             }
-            EngineEvent::ClipSaved { path, duration } => {
+            EngineEvent::ClipCaptured { duration } => {
                 lines.write(
                     "EVENT",
-                    &format!(
-                        "clip duration_ms={} path={}",
-                        duration.as_millis(),
-                        path.display()
-                    ),
+                    &format!("clip_captured duration_ms={}", duration.as_millis()),
                 );
                 cue(Cue::ClipSaved, audio);
             }
+            EngineEvent::ClipSaved { path, duration } => lines.write(
+                "EVENT",
+                &format!(
+                    "clip duration_ms={} path={}",
+                    duration.as_millis(),
+                    path.display()
+                ),
+            ),
             EngineEvent::ScreenshotSaved { path } => {
                 lines.write("EVENT", &format!("screenshot path={}", path.display()));
                 cue(Cue::ScreenshotSaved, audio);

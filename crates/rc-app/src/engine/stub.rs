@@ -119,6 +119,9 @@ fn stub_worker(mut settings: EngineSettings, events: &EventSink, rx: &Receiver<S
                 let path = settings
                     .clips_folder
                     .join(format!("Clip_{}.mp4", unix_seconds()));
+                events.send(EngineEvent::ClipCaptured {
+                    duration: settings.replay_length,
+                });
                 events.send(EngineEvent::ClipSaved {
                     path,
                     duration: settings.replay_length,

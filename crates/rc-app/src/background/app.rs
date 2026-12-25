@@ -30,9 +30,10 @@ const NIN_SELECT: u32 = WM_USER;
 const NIN_KEYSELECT: u32 = WM_USER + 1;
 /// `AllowSetForegroundWindow` argument meaning "any process".
 const ASFW_ANY: u32 = u32::MAX;
-/// Most time between a clip's key press and the event that it was saved, for telling whether
-/// the game's picture was missing from it.
-const CLIP_EVENT_DELAY: Duration = Duration::from_secs(3);
+/// Most time between a clip's key press and the event that it was cut from the replay buffer
+/// (the engine waits at most a few hundred milliseconds for the tracks to reach the press), for
+/// telling whether the game's picture was missing from it.
+const CLIP_EVENT_DELAY: Duration = Duration::from_secs(1);
 /// Timer on the background window: the next reminder of the running recording.
 pub const REMINDER_TIMER: usize = 0x5300;
 
@@ -177,8 +178,10 @@ impl App {
                     }
                     self.status.engine = state;
                 }
-                EngineEvent::ClipSaved { duration, .. } => {
-                    // The clip ended at the key press, a moment before this event.
+                EngineEvent::ClipCaptured { duration } => {
+                    // The clip ended at the key press, a moment before this event. The sound
+                    // is given now, while the clip is still being written: a failed write is
+                    // reported in the tray when it happens.
                     let missing = self
                         .status
                         .picture
@@ -194,8 +197,8 @@ impl App {
                     if missing {
                         self.tray.notify(paths::PRODUCT_NAME, CLIP_WITHOUT_PICTURE);
                     }
-                    self.clear_operation_error();
                 }
+                EngineEvent::ClipSaved { .. } => self.clear_operation_error(),
                 EngineEvent::ScreenshotSaved { .. } => {
                     if self.config.feedback_sounds {
                         feedback::give(

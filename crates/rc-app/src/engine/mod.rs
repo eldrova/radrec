@@ -213,6 +213,12 @@ pub enum ErrorSeverity {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EngineEvent {
     StateChanged(EngineState),
+    /// A clip was cut from the replay buffer and handed to the writer; it is safe in memory
+    /// and [`EngineEvent::ClipSaved`] (or an error) follows once it is on disk. Sent so the
+    /// user hears at once that the press was taken, without waiting for the disk.
+    ClipCaptured {
+        duration: Duration,
+    },
     ClipSaved {
         path: PathBuf,
         duration: Duration,
